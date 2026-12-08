@@ -4,7 +4,7 @@
   "2": "app.js",
   "3": "scripts",
   "4": "Experiments Runner & A/B Comparison Design",
-  "5": "collector.mjs",
+  "5": "server.mjs",
   "6": "renderSelectedExperiment",
   "7": "plugins",
   "8": "renderComboList",

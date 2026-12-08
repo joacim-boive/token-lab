@@ -18,10 +18,10 @@
     "semantic_hash": "a5becb1834d8842b0f1be9a05a4a8fc5"
   },
   "collector.mjs": {
-    "mtime": 1796718625.0364192,
-    "seen": 1796722757.5633368,
-    "ast_hash": "ccdcbf49edaab4f01b80ecf39eff48cf",
-    "semantic_hash": "ccdcbf49edaab4f01b80ecf39eff48cf"
+    "mtime": 1796731541.7751005,
+    "seen": 1796735520.2588959,
+    "ast_hash": "b0e8a0232664ad94c7f8d07085cecfc0",
+    "semantic_hash": ""
   },
   "doctor.config.json": {
     "mtime": 1796718423.986644,
@@ -36,15 +36,15 @@
     "semantic_hash": "4f77f68d20d08c37f553d769006bb3c4"
   },
   "public/analytics.js": {
-    "mtime": 1796722799.6374316,
-    "seen": 1796726090.723271,
-    "ast_hash": "1bb629d12f6eeca29d106b5223e99eec",
+    "mtime": 1796733870.8683004,
+    "seen": 1796735520.258899,
+    "ast_hash": "d8cf1743391602feb5885c5f288c674d",
     "semantic_hash": ""
   },
   "public/app.js": {
-    "mtime": 1796723901.8824532,
-    "seen": 1796726090.7232718,
-    "ast_hash": "d808157190655422bfbf509a475c15e5",
+    "mtime": 1796732061.374612,
+    "seen": 1796735520.258899,
+    "ast_hash": "b6c679f7b802c03bdef241bb6b4dd85d",
     "semantic_hash": ""
   },
   "runner.mjs": {
@@ -54,22 +54,22 @@
     "semantic_hash": "768376d4e0b67f5f5210ca9c9a41a0dc"
   },
   "server.mjs": {
-    "mtime": 1796722561.856738,
-    "seen": 1796722757.56334,
-    "ast_hash": "194d20af7b7acf5d3e72ce02671a9de9",
-    "semantic_hash": "194d20af7b7acf5d3e72ce02671a9de9"
+    "mtime": 1796731541.7589626,
+    "seen": 1796735520.258901,
+    "ast_hash": "30cd9a41f7a3a209d6811c6c9469da74",
+    "semantic_hash": ""
   },
   "test/analytics.test.mjs": {
-    "mtime": 1796722852.9000802,
-    "seen": 1796726090.723274,
-    "ast_hash": "157b7e28efd87502a76a4489fa4b9aaa",
+    "mtime": 1796733870.784342,
+    "seen": 1796735520.258902,
+    "ast_hash": "74950b154bc1fceb15092310c02e2bc7",
     "semantic_hash": ""
   },
   "test/collector.test.mjs": {
-    "mtime": 1796718625.035532,
-    "seen": 1796722757.563342,
-    "ast_hash": "c081510c379184d8d1898fe6c718678d",
-    "semantic_hash": "c081510c379184d8d1898fe6c718678d"
+    "mtime": 1796731554.9643445,
+    "seen": 1796735520.258902,
+    "ast_hash": "5400cae1e6ae91e48bdd4f9cc19f8dc9",
+    "semantic_hash": ""
   },
   "test/runner.test.mjs": {
     "mtime": 1796722561.8578384,

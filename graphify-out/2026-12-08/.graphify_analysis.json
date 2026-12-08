@@ -1,0 +1,473 @@
+{
+  "communities": {
+    "0": [
+      "public_analytics",
+      "public_analytics_attributepromptcosts",
+      "public_analytics_buildtimeseries",
+      "public_analytics_completed_run_statuses",
+      "public_analytics_computebranchcosts",
+      "public_analytics_computebranchtotalforsession",
+      "public_analytics_computebreakdowns",
+      "public_analytics_computeexperimentsummary",
+      "public_analytics_computeheatmaps",
+      "public_analytics_computeinsights",
+      "public_analytics_computekpis",
+      "public_analytics_computemanualcohorts",
+      "public_analytics_computerecentfeed",
+      "public_analytics_computesessionxray",
+      "public_analytics_default_rate",
+      "public_analytics_eventcost",
+      "public_analytics_finalizebreakdown",
+      "public_analytics_intensitylevel",
+      "public_analytics_localdatekey",
+      "public_analytics_mean",
+      "public_analytics_median",
+      "public_analytics_modelpricing",
+      "public_analytics_pad2",
+      "public_analytics_parselocaldatekey",
+      "public_analytics_pctdelta",
+      "public_analytics_periodbounds",
+      "public_analytics_projectname",
+      "public_analytics_pushbreakdown",
+      "public_analytics_rate_rules",
+      "public_analytics_ratiodelta",
+      "public_analytics_runpassed",
+      "public_analytics_scaledturns",
+      "public_analytics_selectdata",
+      "public_analytics_severity_rank",
+      "public_analytics_startoflocalday",
+      "public_analytics_sumevents",
+      "test_analytics_test"
+    ],
+    "1": [
+      "runner",
+      "runner_applyvariantharness",
+      "runner_buildagentinvocation",
+      "runner_buildblindjudgeprompt",
+      "runner_captail",
+      "runner_captext",
+      "runner_capturertkstats",
+      "runner_captureworktreediff",
+      "runner_clampjudgescore",
+      "runner_copyifexists",
+      "runner_createexperimentrunner_executesinglerun",
+      "runner_execfileasync",
+      "runner_extracttelemetryfromlines",
+      "runner_hydrateexperimentrow",
+      "runner_hydraterunsummary",
+      "runner_isfirstassistantevent",
+      "runner_judge_json_schema",
+      "runner_listexperiments",
+      "runner_listuntracked",
+      "runner_num",
+      "runner_parsejsonsafe",
+      "runner_parsejudgeresponse",
+      "runner_pickenum",
+      "runner_prepareisolatedcodexhome",
+      "runner_prepareisolatedcopilothome",
+      "runner_restoreharnessfiles",
+      "runner_rtk_candidate_files",
+      "runner_runblindjudge",
+      "runner_sha256",
+      "runner_snapshotfiles",
+      "runner_spawnmanaged",
+      "runner_valid_agents",
+      "runner_valid_effort",
+      "runner_valid_instructions",
+      "runner_valid_mcp",
+      "runner_valid_rtk"
+    ],
+    "2": [
+      "public_analytics_striptrailingslashes",
+      "public_app",
+      "public_app_connectstream",
+      "public_app_draftvariants",
+      "public_app_expstate",
+      "public_app_freshevents",
+      "public_app_hudstore",
+      "public_app_isliveview",
+      "public_app_istoday",
+      "public_app_load",
+      "public_app_loadexperiments",
+      "public_app_months",
+      "public_app_opts",
+      "public_app_patchlivebanner",
+      "public_app_previewcache",
+      "public_app_prevkpinums",
+      "public_app_rundetailcache",
+      "public_app_seenevents",
+      "public_app_series",
+      "public_app_shortrel",
+      "public_app_state",
+      "public_app_syncdraftvariantsfromdom",
+      "public_app_tracknewevents",
+      "public_app_ui",
+      "public_app_updatelivepill",
+      "public_app_updatestatustext",
+      "public_app_weekdays"
+    ],
+    "3": [
+      "oxfmt",
+      "oxlint",
+      "package",
+      "package_devdependencies",
+      "package_devdependencies_oxfmt",
+      "package_devdependencies_oxlint",
+      "package_devdependencies_react_doctor",
+      "package_engines",
+      "package_engines_node",
+      "package_name",
+      "package_private",
+      "package_scripts",
+      "package_scripts_bench",
+      "package_scripts_doctor",
+      "package_scripts_fmt",
+      "package_scripts_fmt_check",
+      "package_scripts_lint",
+      "package_scripts_lint_fix",
+      "package_scripts_start",
+      "package_scripts_test",
+      "package_type",
+      "package_version",
+      "react_doctor"
+    ],
+    "4": [
+      "runner_appendrepeatround",
+      "runner_buildrunschedule",
+      "runner_createexperimentrecord",
+      "runner_deleteexperiment",
+      "runner_getexperiment",
+      "runner_getexperimentrun",
+      "runner_normalizeexperimentspec",
+      "runner_rateexperimentrun",
+      "runner_resolvebasecommit",
+      "server",
+      "server_createapp",
+      "server_createapp_broadcast",
+      "server_createapp_close",
+      "server_createapp_refresh",
+      "server_json",
+      "server_readjsonbody",
+      "server_root",
+      "server_vscodedefault",
+      "server_walkvscode",
+      "test_runner_test",
+      "test_runner_test_execfileasync",
+      "test_runner_test_inittemprepo",
+      "test_runner_test_writestub"
+    ],
+    "5": [
+      "collector",
+      "collector_addtouched",
+      "collector_cleantext",
+      "collector_collect",
+      "collector_edit_tools",
+      "collector_fields",
+      "collector_fingerprint",
+      "collector_num",
+      "collector_parsecodex",
+      "collector_parsecopilot",
+      "collector_parsevscodecopilot",
+      "collector_previewsession",
+      "collector_readworkspaceyaml",
+      "collector_reqstub",
+      "collector_uritopath",
+      "collector_walk",
+      "collector_workspaceproject",
+      "runner_readusagefallback",
+      "test_collector_test",
+      "test_collector_test_count",
+      "test_collector_test_line"
+    ],
+    "6": [
+      "public_app_deltabadge",
+      "public_app_esc",
+      "public_app_experimentsview",
+      "public_app_fmtdeltabadge",
+      "public_app_fmtdur",
+      "public_app_kpicard",
+      "public_app_loadrundetail",
+      "public_app_rendercapspills",
+      "public_app_renderdiffhtml",
+      "public_app_renderinsightcta",
+      "public_app_renderinsightspanel",
+      "public_app_rendermanualcohortssection",
+      "public_app_renderrundrawer",
+      "public_app_renderselectedexperiment",
+      "public_app_rendersettingchips",
+      "public_app_statuspill"
+    ],
+    "7": [
+      "oxlintrc",
+      "oxlintrc_categories",
+      "oxlintrc_categories_correctness",
+      "oxlintrc_categories_suspicious",
+      "oxlintrc_env",
+      "oxlintrc_env_es2024",
+      "oxlintrc_env_node",
+      "oxlintrc_overrides",
+      "oxlintrc_plugins",
+      "oxlintrc_schema",
+      "ref_import",
+      "ref_node",
+      "ref_oxc",
+      "ref_promise",
+      "ref_unicorn"
+    ],
+    "8": [
+      "runner_createexperimentrunner",
+      "runner_createexperimentrunner_cancel",
+      "runner_createexperimentrunner_close",
+      "runner_createexperimentrunner_enqueue",
+      "runner_createexperimentrunner_judgeexperiment",
+      "runner_createexperimentrunner_pump",
+      "runner_createexperimentrunner_runexperiment",
+      "runner_createexperimentrunner_waitforidle",
+      "runner_detectcapabilities",
+      "runner_hydraterunfull",
+      "runner_probebinary",
+      "runner_resolvebinaries"
+    ],
+    "9": [
+      "public_app_animatekpis",
+      "public_app_branchesview",
+      "public_app_clearhudprefix",
+      "public_app_currentfilters",
+      "public_app_fmt",
+      "public_app_hidehud",
+      "public_app_render",
+      "public_app_renderbranchrows",
+      "public_app_renderchips",
+      "public_app_showhud",
+      "public_app_sortedfilteredbranches"
+    ],
+    "10": [
+      "public_app_compact",
+      "public_app_overviewview",
+      "public_app_registerhud",
+      "public_app_renderconsumerspanel",
+      "public_app_renderexperimentscatter",
+      "public_app_renderheatmappanel",
+      "public_app_rendertelemetrybar",
+      "public_app_rendertimeserieschart",
+      "public_app_renderxraychart",
+      "public_app_strategytable",
+      "public_app_usd"
+    ],
+    "11": [
+      "oxfmtrc",
+      "oxfmtrc_ignorepatterns",
+      "oxfmtrc_printwidth",
+      "oxfmtrc_schema",
+      "oxfmtrc_semi",
+      "oxfmtrc_singlequote",
+      "oxfmtrc_tabwidth",
+      "oxfmtrc_trailingcomma",
+      "oxfmtrc_usetabs",
+      "ref_pnpm_lock_yaml"
+    ],
+    "12": [
+      "public_analytics_downsample",
+      "public_analytics_modelof",
+      "public_app_fmtdate",
+      "public_app_openedit",
+      "public_app_rendersessionrows",
+      "public_app_rowsparksvg",
+      "public_app_sessionsview",
+      "public_app_sortedfilteredsessions",
+      "public_app_sparklinesvg"
+    ],
+    "13": [
+      "bench",
+      "bench_fmtdelta",
+      "bench_fmtdur",
+      "bench_opendb",
+      "bench_printsummary",
+      "runner_initexperimentschema"
+    ],
+    "14": [
+      "public_app_buildpresetvariants",
+      "public_app_defaultagent",
+      "public_app_makeel",
+      "public_app_makeselect",
+      "public_app_openexpmodal",
+      "public_app_renderdraftvariants"
+    ],
+    "15": [
+      "public_app_fmttime",
+      "public_app_loadsessionpreview",
+      "public_app_renderdrawer",
+      "public_app_renderpreviewhtml",
+      "public_app_vscodeurl"
+    ],
+    "16": [
+      "doctor_config",
+      "doctor_config_schema"
+    ]
+  },
+  "cohesion": {
+    "0": 0.15015015015015015,
+    "1": 0.1253968253968254,
+    "2": 0.1111111111111111,
+    "3": 0.08695652173913043,
+    "4": 0.18181818181818182,
+    "5": 0.21428571428571427,
+    "6": 0.225,
+    "7": 0.13333333333333333,
+    "8": 0.24242424242424243,
+    "9": 0.2727272727272727,
+    "10": 0.43636363636363634,
+    "11": 0.2,
+    "12": 0.25,
+    "13": 0.5333333333333333,
+    "14": 0.4666666666666667,
+    "15": 0.7,
+    "16": 1.0
+  },
+  "gods": [
+    {
+      "id": "public_app_esc",
+      "label": "esc()",
+      "degree": 32
+    },
+    {
+      "id": "server_createapp",
+      "label": "createApp()",
+      "degree": 22
+    },
+    {
+      "id": "public_app_overviewview",
+      "label": "overviewView()",
+      "degree": 20
+    },
+    {
+      "id": "public_app_renderdrawer",
+      "label": "renderDrawer()",
+      "degree": 19
+    },
+    {
+      "id": "runner_createexperimentrunner_executesinglerun",
+      "label": "executeSingleRun()",
+      "degree": 17
+    },
+    {
+      "id": "public_analytics_projectname",
+      "label": "projectName()",
+      "degree": 16
+    },
+    {
+      "id": "public_app_compact",
+      "label": "compact()",
+      "degree": 16
+    },
+    {
+      "id": "public_app_usd",
+      "label": "usd()",
+      "degree": 16
+    },
+    {
+      "id": "public_analytics_sumevents",
+      "label": "sumEvents()",
+      "degree": 15
+    },
+    {
+      "id": "public_app_renderselectedexperiment",
+      "label": "renderSelectedExperiment()",
+      "degree": 15
+    }
+  ],
+  "surprises": [
+    {
+      "source": "printSummary()",
+      "target": "computeExperimentSummary()",
+      "source_files": [
+        "bench.mjs",
+        "public/analytics.js"
+      ],
+      "confidence": "EXTRACTED",
+      "relation": "calls",
+      "why": "connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "extractTelemetryFromLines()",
+      "target": "eventCost()",
+      "source_files": [
+        "runner.mjs",
+        "public/analytics.js"
+      ],
+      "confidence": "EXTRACTED",
+      "relation": "calls",
+      "why": "connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "readUsageFallback()",
+      "target": "eventCost()",
+      "source_files": [
+        "runner.mjs",
+        "public/analytics.js"
+      ],
+      "confidence": "EXTRACTED",
+      "relation": "calls",
+      "why": "connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "readUsageFallback()",
+      "target": "sumEvents()",
+      "source_files": [
+        "runner.mjs",
+        "public/analytics.js"
+      ],
+      "confidence": "EXTRACTED",
+      "relation": "calls",
+      "why": "connects across different repos/directories; bridges separate communities"
+    },
+    {
+      "source": "createApp()",
+      "target": "listExperiments()",
+      "source_files": [
+        "server.mjs",
+        "runner.mjs"
+      ],
+      "confidence": "EXTRACTED",
+      "relation": "calls",
+      "why": "connects across different repos/directories; bridges separate communities"
+    }
+  ],
+  "questions": [
+    {
+      "type": "bridge_node",
+      "question": "Why does `createExperimentRunner()` connect `Community 8` to `Community 1`, `Community 4`, `Community 13`?",
+      "why": "High betweenness centrality (0.035) - this node is a cross-community bridge."
+    },
+    {
+      "type": "bridge_node",
+      "question": "Why does `computeExperimentSummary()` connect `Community 0` to `Community 2`, `Community 13`, `Community 6`?",
+      "why": "High betweenness centrality (0.031) - this node is a cross-community bridge."
+    },
+    {
+      "type": "bridge_node",
+      "question": "Why does `createApp()` connect `Community 4` to `Community 0`, `Community 1`, `Community 5`, `Community 8`, `Community 13`?",
+      "why": "High betweenness centrality (0.030) - this node is a cross-community bridge."
+    },
+    {
+      "type": "isolated_nodes",
+      "question": "What connects `COMPLETED_RUN_STATUSES`, `DEFAULT_RATE`, `RATE_RULES` to the rest of the system?",
+      "why": "63 weakly-connected nodes found - possible documentation gaps or missing edges."
+    },
+    {
+      "type": "low_cohesion",
+      "question": "Should `Community 1` be split into smaller, more focused modules?",
+      "why": "Cohesion score 0.1253968253968254 - nodes in this community are weakly interconnected."
+    },
+    {
+      "type": "low_cohesion",
+      "question": "Should `Community 2` be split into smaller, more focused modules?",
+      "why": "Cohesion score 0.1111111111111111 - nodes in this community are weakly interconnected."
+    },
+    {
+      "type": "low_cohesion",
+      "question": "Should `Community 3` be split into smaller, more focused modules?",
+      "why": "Cohesion score 0.08695652173913043 - nodes in this community are weakly interconnected."
+    }
+  ]
+}

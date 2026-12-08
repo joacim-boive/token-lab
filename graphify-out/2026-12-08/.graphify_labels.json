@@ -1,0 +1,19 @@
+{
+  "0": "analytics.js",
+  "1": "runner.mjs",
+  "2": "app.js",
+  "3": "scripts",
+  "4": "Experiments Runner & A/B Comparison Design",
+  "5": "collector.mjs",
+  "6": "renderSelectedExperiment",
+  "7": "plugins",
+  "8": "renderComboList",
+  "9": "render",
+  "10": "esc",
+  "11": ".oxfmtrc.json",
+  "12": "renderSessionRows",
+  "13": "Token Lab — v0.1",
+  "14": "copilot-instructions.md",
+  "15": "renderDrawer",
+  "16": "doctor.config.json"
+}
