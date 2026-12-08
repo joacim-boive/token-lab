@@ -270,6 +270,38 @@ async function workspaceProject(file) {
   }
 }
 
+const CHAT_BRANCH_MAX_AGE_MS = 15 * 60 * 1000;
+
+async function readGitBranch(dir, requireWorktree = false) {
+  if (!dir || dir === 'unknown') return '';
+  let cur = dir;
+  for (let i = 0; i < 20; i++) {
+    const dotGit = path.join(cur, '.git');
+    try {
+      const st = await stat(dotGit);
+      let gitDir;
+      if (st.isDirectory()) {
+        if (requireWorktree) return '';
+        gitDir = dotGit;
+      } else if (st.isFile()) {
+        const raw = await readFile(dotGit, 'utf8');
+        const m = /^gitdir:\s*(.+)/m.exec(raw);
+        if (!m) return '';
+        gitDir = path.resolve(cur, m[1].trim());
+      } else {
+        return '';
+      }
+      const head = (await readFile(path.join(gitDir, 'HEAD'), 'utf8')).trim();
+      return head.startsWith('ref: refs/heads/') ? cleanText(head.slice(16), 100) : '';
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return '';
+      cur = parent;
+    }
+  }
+  return '';
+}
+
 export async function parseVscodeCopilot(file, projectOverride) {
   let id = null,
     started = 0,
@@ -366,6 +398,14 @@ export async function parseVscodeCopilot(file, projectOverride) {
       req.resolvedModel || (req.modelId ? req.modelId.replace(/^copilot\//, '') : 'unknown');
     events.push({ time, model, input, cached: 0, output, reasoning: 0 });
   }
+  let branch = '';
+  try {
+    const { mtimeMs } = await stat(file);
+    const isRecent = Date.now() - mtimeMs <= CHAT_BRANCH_MAX_AGE_MS;
+    branch = await readGitBranch(project, !isRecent);
+  } catch {
+    branch = '';
+  }
   return {
     id: id ?? file,
     provider: 'copilot-chat',
@@ -376,7 +416,7 @@ export async function parseVscodeCopilot(file, projectOverride) {
     warnings,
     turns: requests.length,
     title,
-    branch: ''
+    branch
   };
 }
 

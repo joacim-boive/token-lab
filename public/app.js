@@ -123,9 +123,10 @@ let prevKpiNums = {};
 let sse = null;
 let sseLiveParam = null;
 let sseConnected = false;
+let lastLiveMinute = 0;
 
-const isToday = () => $('period').value === 'today';
-const isLiveView = () => isToday() && !ui.customDay;
+const isLivePeriod = () => $('period').value === 'live1h' || $('period').value === 'today';
+const isLiveView = () => isLivePeriod() && !ui.customDay;
 
 function registerHud(payload, prefix = 'h') {
   const id = prefix + ++hudSeq;
@@ -140,6 +141,7 @@ function clearHudPrefix(prefix) {
 }
 
 const PERIOD_OPTIONS = [
+  ['live1h', 'Live (1h)'],
   ['today', 'Today (live)'],
   ['7', 'Last 7 days'],
   ['30', 'Last 30 days'],
@@ -472,7 +474,7 @@ function animateKpis() {
   prevKpiNums = nextVals;
 }
 
-function renderTimeSeriesChart(buckets, intraday) {
+function renderTimeSeriesChart(buckets, intraday, slotMins = 15) {
   if (!buckets.length || buckets.every((b) => b.stats.total === 0)) {
     return '<div class="empty">No matching token events in this period. Pick a wider period or clear filters.</div>';
   }
@@ -527,7 +529,7 @@ function renderTimeSeriesChart(buckets, intraday) {
         const x0 = i === 0 ? 0 : (xs[i - 1] + xi) / 2;
         const x1 = i === n - 1 ? W : (xi + xs[i + 1]) / 2;
         const hid = registerHud({
-          title: `${b.label} (15m slot)`,
+          title: `${b.label} (${slotMins}m slot)`,
           stats: b.stats,
           foot: `${b.count} events · est. ${usd(b.stats.cost)}`
         });
@@ -865,6 +867,7 @@ function renderInsightsPanel(insights) {
 
 function overviewView(sel, filters, reveal) {
   const now = Date.now();
+  lastLiveMinute = Math.floor(now / 60000);
   const kpis = computeKpis(sel, state.sessions, now);
   const buckets = buildTimeSeries(sel.events, sel.bounds, now);
   const breakdowns = computeBreakdowns(sel.sessions, state.sessions, 8, filters, now);
@@ -928,13 +931,16 @@ function overviewView(sel, filters, reveal) {
     })}
   </div>`;
 
+  const slotMins = Math.round((sel.bounds.slotMs || 15 * 60 * 1000) / 60000);
   const chartTitle = sel.bounds.customDay
     ? `Intraday tokens · ${sel.bounds.customDay}`
-    : sel.bounds.isLive
-      ? 'Live token consumption today'
-      : 'Daily token consumption';
+    : slotMins === 1
+      ? 'Live token consumption (last 60 min)'
+      : sel.bounds.isLive
+        ? 'Live token consumption today'
+        : 'Daily token consumption';
   const chartSub = sel.bounds.intraday
-    ? '15-min intervals · hover for HUD breakdown'
+    ? `${slotMins}-min intervals · hover for HUD breakdown`
     : 'Hover for breakdown · click any day bar to zoom into 15-min view';
 
   const navMeta = $('nav-meta');
@@ -956,7 +962,7 @@ function overviewView(sel, filters, reveal) {
           </div>
           ${sel.bounds.customDay ? '<button type="button" class="ghost sm" data-clear="customDay">← Back to period</button>' : ''}
         </div>
-        ${renderTimeSeriesChart(buckets, sel.bounds.intraday)}
+        ${renderTimeSeriesChart(buckets, sel.bounds.intraday, slotMins)}
         <div class="legend">${SERIES.map(([n, c]) => `<span><i class="swatch" style="background:${c}"></i>${n}</span>`).join('')}</div>
       </div>
       ${renderConsumersPanel(breakdowns, filters)}
@@ -2621,6 +2627,18 @@ function connectStream() {
       try {
         updateStatusText(JSON.parse(ev.data).scan);
       } catch {}
+      const curMin = Math.floor(Date.now() / 60000);
+      if (
+        ui.tab === 'overview' &&
+        $('period').value === 'live1h' &&
+        !ui.customDay &&
+        curMin !== lastLiveMinute &&
+        !$('edit').open &&
+        !$('exp-modal').open
+      ) {
+        lastLiveMinute = curMin;
+        render();
+      }
     });
     es.addEventListener('update', () => {
       updateLivePill(true);

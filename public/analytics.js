@@ -1,4 +1,6 @@
 const DAY_MS = 86400000;
+const HOUR_MS = 60 * 60 * 1000;
+const MIN_MS = 60 * 1000;
 const SLOT_MS = 15 * 60 * 1000;
 const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
 
@@ -149,10 +151,28 @@ export function periodBounds(period, now = Date.now(), customDay = null) {
         prevEnd: isSameDay ? now - DAY_MS : start,
         intraday: true,
         isLive: isSameDay,
+        trimLeading: isSameDay,
+        slotMs: SLOT_MS,
+        windowMs: DAY_MS,
         customDay,
         compareLabel: isSameDay ? 'vs yesterday (same time)' : 'vs prior day'
       };
     }
+  }
+  if (period === 'live1h') {
+    const start = Math.floor(now / MIN_MS) * MIN_MS - 59 * MIN_MS;
+    return {
+      start,
+      end: Infinity,
+      prevStart: start - HOUR_MS,
+      prevEnd: now - HOUR_MS,
+      intraday: true,
+      isLive: true,
+      slotMs: MIN_MS,
+      windowMs: HOUR_MS,
+      customDay: null,
+      compareLabel: 'vs prior hour'
+    };
   }
   if (period === 'today') {
     const start = startOfLocalDay(now);
@@ -163,6 +183,9 @@ export function periodBounds(period, now = Date.now(), customDay = null) {
       prevEnd: now - DAY_MS,
       intraday: true,
       isLive: true,
+      trimLeading: true,
+      slotMs: SLOT_MS,
+      windowMs: DAY_MS,
       customDay: null,
       compareLabel: 'vs yesterday (same time)'
     };
@@ -261,22 +284,39 @@ export function selectData(
 export function buildTimeSeries(events, bounds, now = Date.now()) {
   const map = new Map();
   if (bounds.intraday) {
-    const dayStart = bounds.start;
+    const slotMs = bounds.slotMs || SLOT_MS;
+    const totalSlots = Math.max(1, Math.round((bounds.windowMs || DAY_MS) / slotMs));
+    const maxSlot = totalSlots - 1;
+    const origin = bounds.start;
     const endSlot = bounds.isLive
-      ? Math.min(95, Math.floor((Math.max(dayStart, now) - dayStart) / SLOT_MS))
-      : 95;
-    for (let i = 0; i <= endSlot; i++) {
-      const h = Math.floor(i / 4);
-      const m = (i % 4) * 15;
-      const key = `${pad2(h)}:${pad2(m)}`;
-      map.set(key, { key, label: key, start: dayStart + i * SLOT_MS, events: [] });
+      ? Math.min(maxSlot, Math.floor((Math.max(origin, now) - origin) / slotMs))
+      : maxSlot;
+    let startSlot = 0;
+    if (bounds.trimLeading && events.length) {
+      let minIdx = endSlot;
+      for (const e of events) {
+        const idx = Math.max(0, Math.min(maxSlot, Math.floor((e.time - origin) / slotMs)));
+        if (idx < minIdx) minIdx = idx;
+      }
+      startSlot = minIdx;
+    }
+    const labelFor = (t) => {
+      const d = new Date(t);
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    };
+    for (let i = startSlot; i <= endSlot; i++) {
+      const start = origin + i * slotMs;
+      const label = labelFor(start);
+      map.set(start, { key: label, label, start, events: [] });
     }
     for (const e of events) {
-      const idx = Math.max(0, Math.min(95, Math.floor((e.time - dayStart) / SLOT_MS)));
-      const key = `${pad2(Math.floor(idx / 4))}:${pad2((idx % 4) * 15)}`;
-      if (!map.has(key))
-        map.set(key, { key, label: key, start: dayStart + idx * SLOT_MS, events: [] });
-      map.get(key).events.push(e);
+      const idx = Math.max(0, Math.min(maxSlot, Math.floor((e.time - origin) / slotMs)));
+      const start = origin + idx * slotMs;
+      if (!map.has(start)) {
+        const label = labelFor(start);
+        map.set(start, { key: label, label, start, events: [] });
+      }
+      map.get(start).events.push(e);
     }
   } else {
     for (const e of events) {
@@ -301,7 +341,7 @@ export function buildTimeSeries(events, bounds, now = Date.now()) {
   }
 
   return [...map.values()]
-    .toSorted((a, b) => a.key.localeCompare(b.key))
+    .toSorted((a, b) => a.start - b.start)
     .map((b) => ({
       key: b.key,
       label: b.label,

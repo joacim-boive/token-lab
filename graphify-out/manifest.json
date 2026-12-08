@@ -1,9 +1,9 @@
 {
   ".oxfmtrc.json": {
-    "mtime": 1796718423.986599,
-    "seen": 1796722757.563332,
-    "ast_hash": "27a0b47045dafc393bc1eb175cd19fe3",
-    "semantic_hash": "27a0b47045dafc393bc1eb175cd19fe3"
+    "mtime": 1796722798.0592978,
+    "seen": 1796726090.7232609,
+    "ast_hash": "a9deba03ba337afa8f1afa54ef6a1311",
+    "semantic_hash": ""
   },
   ".oxlintrc.json": {
     "mtime": 1796718423.9865003,
@@ -36,16 +36,16 @@
     "semantic_hash": "4f77f68d20d08c37f553d769006bb3c4"
   },
   "public/analytics.js": {
-    "mtime": 1796722561.8594046,
-    "seen": 1796722757.563339,
-    "ast_hash": "3fc23985c9dfa40aa01fc01b509702ba",
-    "semantic_hash": "3fc23985c9dfa40aa01fc01b509702ba"
+    "mtime": 1796722799.6374316,
+    "seen": 1796726090.723271,
+    "ast_hash": "1bb629d12f6eeca29d106b5223e99eec",
+    "semantic_hash": ""
   },
   "public/app.js": {
-    "mtime": 1796722633.7826192,
-    "seen": 1796722757.563339,
-    "ast_hash": "aaa12737faeb457c345fbaa8226db15b",
-    "semantic_hash": "aaa12737faeb457c345fbaa8226db15b"
+    "mtime": 1796723901.8824532,
+    "seen": 1796726090.7232718,
+    "ast_hash": "d808157190655422bfbf509a475c15e5",
+    "semantic_hash": ""
   },
   "runner.mjs": {
     "mtime": 1796722622.8995945,
@@ -60,10 +60,10 @@
     "semantic_hash": "194d20af7b7acf5d3e72ce02671a9de9"
   },
   "test/analytics.test.mjs": {
-    "mtime": 1796722561.8570423,
-    "seen": 1796722757.5633411,
-    "ast_hash": "4434c47a4f7c8503b96dc58d42076cfa",
-    "semantic_hash": "4434c47a4f7c8503b96dc58d42076cfa"
+    "mtime": 1796722852.9000802,
+    "seen": 1796726090.723274,
+    "ast_hash": "157b7e28efd87502a76a4489fa4b9aaa",
+    "semantic_hash": ""
   },
   "test/collector.test.mjs": {
     "mtime": 1796718625.035532,
@@ -76,5 +76,29 @@
     "seen": 1796722757.563342,
     "ast_hash": "62180034b4a109bfde28d0e52ad46743",
     "semantic_hash": "62180034b4a109bfde28d0e52ad46743"
+  },
+  ".github/copilot-instructions.md": {
+    "mtime": 1796722740.484459,
+    "seen": 1796726090.7232761,
+    "ast_hash": "ec2dc0dc7bef63488889f34de2f5584d",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1796722561.8586624,
+    "seen": 1796726090.723277,
+    "ast_hash": "3b54f09a617d28fb527198d41346b7f2",
+    "semantic_hash": ""
+  },
+  "docs/plans/2026-12-08-experiments-runner-design.md": {
+    "mtime": 1796721511.9749556,
+    "seen": 1796726090.723278,
+    "ast_hash": "ef27873da8e3ef75c22e3ffb6564ede9",
+    "semantic_hash": ""
+  },
+  "public/index.html": {
+    "mtime": 1796723851.700086,
+    "seen": 1796726090.723279,
+    "ast_hash": "df5b5659cf962cce4973a83c79e84681",
+    "semantic_hash": ""
   }
 }

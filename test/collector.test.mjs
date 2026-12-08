@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -377,6 +377,54 @@ test('titles, branches and on-demand session previews for copilot and copilot-ch
 
     const pMiss = await previewSession(path.join(d, 'gone.jsonl'), 'copilot');
     assert.equal(pMiss.missing, true);
+  } finally {
+    await rm(d, { recursive: true, force: true });
+  }
+});
+
+test('copilot-chat detects git branch for recent repo sessions and worktrees', async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), 'token-lab-branch-'));
+  try {
+    const repo = path.join(d, 'repo');
+    const sub = path.join(repo, 'apps', 'portal');
+    await mkdir(path.join(repo, '.git'), { recursive: true });
+    await mkdir(sub, { recursive: true });
+    await writeFile(
+      path.join(repo, '.git', 'HEAD'),
+      'ref: refs/heads/feature/179209-portfoliosimulation-from-be\n'
+    );
+
+    const chatFile = path.join(d, 'chat.jsonl');
+    await writeFile(
+      chatFile,
+      JSON.stringify({ kind: 0, v: { sessionId: 'b1', creationDate: Date.now(), requests: [] } })
+    );
+
+    // Recent session in subdirectory of a normal repo resolves branch
+    const recent = await parseVscodeCopilot(chatFile, sub);
+    assert.equal(recent.branch, 'feature/179209-portfoliosimulation-from-be');
+
+    // Detached HEAD returns empty string
+    await writeFile(path.join(repo, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
+    const detached = await parseVscodeCopilot(chatFile, repo);
+    assert.equal(detached.branch, '');
+
+    // Stale session in normal repo skips branch detection
+    await writeFile(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+    await utimes(chatFile, oldTime, oldTime);
+    const staleRepo = await parseVscodeCopilot(chatFile, repo);
+    assert.equal(staleRepo.branch, '');
+
+    // Stale session in a git worktree still resolves branch via gitdir pointer
+    const wt = path.join(d, 'wt');
+    const wtGitDir = path.join(repo, '.git', 'worktrees', 'wt');
+    await mkdir(wt, { recursive: true });
+    await mkdir(wtGitDir, { recursive: true });
+    await writeFile(path.join(wt, '.git'), `gitdir: ${wtGitDir}\n`);
+    await writeFile(path.join(wtGitDir, 'HEAD'), 'ref: refs/heads/fix/worktree-branch\n');
+    const staleWt = await parseVscodeCopilot(chatFile, wt);
+    assert.equal(staleWt.branch, 'fix/worktree-branch');
   } finally {
     await rm(d, { recursive: true, force: true });
   }

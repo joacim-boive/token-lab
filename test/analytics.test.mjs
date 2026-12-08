@@ -217,6 +217,74 @@ test('heatmaps compute streaks, peak hour and customDay intraday zoom', () => {
   assert.equal(feed[0].total, 42000);
 });
 
+test('live1h period builds 60 rolling 1-min buckets in chronological order across midnight', () => {
+  const now = new Date('2026-12-08T00:15:42').getTime();
+  const inWindowOld = new Date('2026-12-07T23:20:10').getTime();
+  const inWindowNow = new Date('2026-12-08T00:15:10').getTime();
+  const tooOld = new Date('2026-12-07T23:10:00').getTime();
+  const events = [
+    { time: tooOld, model: 'gpt-6-sol', input: 5000, cached: 0, output: 500, reasoning: 0 },
+    {
+      time: inWindowOld,
+      model: 'gpt-6-sol',
+      input: 10000,
+      cached: 2000,
+      output: 1000,
+      reasoning: 0
+    },
+    {
+      time: inWindowNow,
+      model: 'gpt-6-sol',
+      input: 20000,
+      cached: 5000,
+      output: 2000,
+      reasoning: 0
+    }
+  ];
+
+  const sel = selectData(
+    [
+      { id: 's', provider: 'copilot', project: '/p', started: tooOld, turns: 3, quotas: [], events }
+    ],
+    { period: 'live1h' },
+    now
+  );
+  assert.equal(sel.bounds.intraday, true);
+  assert.equal(sel.bounds.isLive, true);
+  assert.equal(sel.bounds.slotMs, 60000);
+  assert.equal(sel.events.length, 2);
+
+  const ts = buildTimeSeries(sel.events, sel.bounds, now);
+  assert.equal(ts.length, 60);
+  assert.equal(ts[0].label, '23:16');
+  assert.equal(ts.at(-1).label, '00:15');
+  assert.equal(ts.find((b) => b.label === '23:20').stats.total, 11000);
+  assert.equal(ts.at(-1).stats.total, 22000);
+});
+
+test('today period trims leading empty slots before first event', () => {
+  const now = new Date('2026-12-08T13:43:00').getTime();
+  const first = new Date('2026-12-08T13:05:00').getTime();
+  const second = new Date('2026-12-08T13:32:00').getTime();
+  const events = [
+    { time: first, model: 'gpt-6-sol', input: 10000, cached: 0, output: 1000, reasoning: 0 },
+    { time: second, model: 'gpt-6-sol', input: 20000, cached: 0, output: 2000, reasoning: 0 }
+  ];
+
+  const sel = selectData(
+    [{ id: 's', provider: 'copilot', project: '/p', started: first, turns: 2, quotas: [], events }],
+    { period: 'today' },
+    now
+  );
+  const ts = buildTimeSeries(sel.events, sel.bounds, now);
+  assert.equal(ts.length, 3);
+  assert.equal(ts[0].label, '13:00');
+  assert.equal(ts.at(-1).label, '13:30');
+  assert.equal(ts[0].stats.total, 11000);
+  assert.equal(ts[1].stats.total, 0);
+  assert.equal(ts[2].stats.total, 22000);
+});
+
 test('computeInsights flags bloat, model switches, reasoning tax and copilot-chat caveat without false cache blame', () => {
   const now = new Date('2026-12-08T12:00:00Z').getTime();
   const sessions = [

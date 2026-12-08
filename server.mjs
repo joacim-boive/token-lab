@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
 
   const saved = db.prepare('SELECT modified,size FROM sessions WHERE file=?');
   const up = db.prepare(
-    'INSERT INTO sessions(id,file,project,started,modified,size,events,quotas,warnings,turns,provider,title,branch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET file=excluded.file,project=excluded.project,started=excluded.started,modified=excluded.modified,size=excluded.size,events=excluded.events,quotas=excluded.quotas,warnings=excluded.warnings,turns=excluded.turns,provider=excluded.provider,title=excluded.title,branch=excluded.branch WHERE excluded.modified>=sessions.modified'
+    "INSERT INTO sessions(id,file,project,started,modified,size,events,quotas,warnings,turns,provider,title,branch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET file=excluded.file,project=excluded.project,started=excluded.started,modified=excluded.modified,size=excluded.size,events=excluded.events,quotas=excluded.quotas,warnings=excluded.warnings,turns=excluded.turns,provider=excluded.provider,title=excluded.title,branch=COALESCE(NULLIF(excluded.branch,''),sessions.branch) WHERE excluded.modified>=sessions.modified"
   );
 
   let scanning = false;
