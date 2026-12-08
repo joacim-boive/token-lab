@@ -1,8 +1,8 @@
 import {
-  sumEvents,
   median,
   modelOf,
   projectName,
+  filterOptions,
   stripTrailingSlashes,
   localDateKey,
   selectData,
@@ -16,6 +16,9 @@ import {
   computeSessionXray,
   computeRecentFeed,
   computeInsights,
+  computeExperimentSummary,
+  computeManualCohorts,
+  runPassed,
   downsample
 } from './analytics.js';
 
@@ -85,6 +88,7 @@ const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 let state = { sessions: [], scan: {}, version: 0 };
+let expState = { experiments: [], activeId: null, capabilities: null };
 const ui = {
   tab: 'overview',
   breakdownTab: 'models',
@@ -92,18 +96,26 @@ const ui = {
   showAllInsights: false,
   customDay: null,
   drawerSessionId: null,
+  drawerRunId: null,
+  runDrawerTab: 'diff',
   xrayMode: 'turn',
   sessionSearch: '',
   sessionSort: { key: 'started', dir: -1 },
   branchSearch: '',
   hideDefaultBranches: false,
-  branchSort: { key: 'cost', dir: -1 }
+  branchSort: { key: 'cost', dir: -1 },
+  selectedExpId: null,
+  expLiveProgress: null,
+  manualCrossModel: false,
+  judgingExpId: null
 };
 
 let editing = null;
 let hudStore = new Map();
 let hudSeq = 0;
 let previewCache = new Map();
+let runDetailCache = new Map();
+let draftVariants = [];
 let seenEvents = new Set();
 let freshEvents = new Set();
 let initializedEvents = false;
@@ -127,26 +139,159 @@ function clearHudPrefix(prefix) {
   }
 }
 
+const PERIOD_OPTIONS = [
+  ['today', 'Today (live)'],
+  ['7', 'Last 7 days'],
+  ['30', 'Last 30 days'],
+  ['90', 'Last 90 days'],
+  ['0', 'All time']
+];
+const PERIOD_LABELS = Object.fromEntries(PERIOD_OPTIONS);
+
+const COMBO_CFG = {
+  period: {
+    allLabel: null,
+    format: (x) => PERIOD_LABELS[x] || x,
+    sub: () => ''
+  },
+  provider: {
+    allLabel: 'All providers',
+    format: (x) => x,
+    sub: () => ''
+  },
+  project: {
+    allLabel: 'All projects',
+    searchId: 'project-search',
+    format: (x) => projectName(x),
+    sub: (x) => (x && x !== projectName(x) ? x : '')
+  },
+  branch: {
+    allLabel: 'All branches',
+    searchId: 'branch-search-filter',
+    format: (x) => x,
+    sub: () => ''
+  },
+  model: {
+    allLabel: 'All models',
+    searchId: 'model-search',
+    format: (x) => x,
+    sub: () => ''
+  }
+};
+const comboState = {
+  period: { items: PERIOD_OPTIONS.map(([v]) => v), open: false, query: '', hi: 0 },
+  provider: { items: [], open: false, query: '', hi: 0 },
+  project: { items: [], open: false, query: '', hi: 0 },
+  branch: { items: [], open: false, query: '', hi: 0 },
+  model: { items: [], open: false, query: '', hi: 0 }
+};
+
+function syncComboTrigger(id) {
+  const cfg = COMBO_CFG[id];
+  const trig = $(`${id}-trigger`);
+  if (!cfg || !trig) return;
+  const val = $(id).value;
+  trig.textContent = val ? cfg.format(val) : cfg.allLabel || '';
+  trig.title = val ? (cfg.sub(val) ? val : cfg.format(val)) : cfg.allLabel || '';
+  trig.classList.toggle('has-value', Boolean(cfg.allLabel && val));
+}
+
+function comboEntries(id) {
+  const cfg = COMBO_CFG[id];
+  const st = comboState[id];
+  const matched = cfg.searchId ? filterOptions(st.items, st.query, cfg.format) : st.items;
+  const entries = [];
+  if (cfg.allLabel && !st.query.trim()) entries.push({ value: '', label: cfg.allLabel, sub: '' });
+  for (const x of matched) {
+    entries.push({ value: x, label: cfg.format(x), sub: cfg.sub(x) });
+  }
+  return entries;
+}
+
+function renderComboList(id) {
+  const listEl = $(`${id}-list`);
+  if (!listEl) return;
+  const st = comboState[id];
+  const cur = $(id).value;
+  const entries = comboEntries(id);
+  if (!entries.length) {
+    st.hi = 0;
+    listEl.innerHTML = '<div class="combo-empty">No matches</div>';
+    return;
+  }
+  st.hi = Math.max(0, Math.min(st.hi, entries.length - 1));
+  listEl.innerHTML = entries
+    .map((entry, idx) => {
+      const cls = [
+        'combo-opt',
+        entry.value === cur ? 'selected' : '',
+        idx === st.hi ? 'highlighted' : ''
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return `<button type="button" role="option" aria-selected="${entry.value === cur}" class="${cls}" data-combo-id="${id}" data-combo-val="${esc(entry.value)}" title="${esc(entry.value || entry.label)}">
+        <span class="combo-opt-label">${esc(entry.label)}</span>
+        ${entry.sub ? `<span class="combo-opt-sub">${esc(entry.sub)}</span>` : ''}
+      </button>`;
+    })
+    .join('');
+}
+
+function closeCombo(id, restoreFocus = false) {
+  const st = comboState[id];
+  if (!st || !st.open) return;
+  st.open = false;
+  st.query = '';
+  const pop = $(`${id}-popover`);
+  const trig = $(`${id}-trigger`);
+  if (pop) pop.hidden = true;
+  if (trig) {
+    trig.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) trig.focus();
+  }
+}
+
+function closeAllCombos(except = null) {
+  for (const id of Object.keys(comboState)) {
+    if (id !== except) closeCombo(id);
+  }
+}
+
+function openCombo(id) {
+  closeAllCombos(id);
+  const st = comboState[id];
+  const cfg = COMBO_CFG[id];
+  st.open = true;
+  st.query = '';
+  const cur = $(id).value;
+  const idx = comboEntries(id).findIndex((e) => e.value === cur);
+  st.hi = idx >= 0 ? idx : 0;
+  const search = cfg.searchId ? $(cfg.searchId) : null;
+  if (search) search.value = '';
+  renderComboList(id);
+  const pop = $(`${id}-popover`);
+  const trig = $(`${id}-trigger`);
+  if (pop) pop.hidden = false;
+  if (trig) trig.setAttribute('aria-expanded', 'true');
+  search?.focus();
+}
+
+function selectComboValue(id, val) {
+  $(id).value = val;
+  if (id === 'period') ui.customDay = null;
+  syncComboTrigger(id);
+  closeCombo(id, true);
+  connectStream();
+  render();
+}
+
 function opts(id, items) {
+  if (!comboState[id]) return;
   const el = $(id);
-  const old = el.value;
-  const label =
-    id === 'model'
-      ? 'models'
-      : id === 'provider'
-        ? 'providers'
-        : id === 'branch'
-          ? 'branches'
-          : 'projects';
-  el.innerHTML =
-    `<option value="">All ${label}</option>` +
-    items
-      .map(
-        (x) =>
-          `<option value="${esc(x)}">${esc(id === 'project' ? `${projectName(x)} — ${x}` : x)}</option>`
-      )
-      .join('');
-  el.value = items.includes(old) ? old : '';
+  comboState[id].items = items;
+  if (el.value && !items.includes(el.value)) el.value = '';
+  syncComboTrigger(id);
+  if (comboState[id].open) renderComboList(id);
 }
 
 function updateStatusText(scan) {
@@ -932,51 +1077,422 @@ function branchesView(sel) {
     </div>`;
 }
 
+function fmtDeltaBadge(pct, { invertGood = true } = {}) {
+  if (pct === null || pct === undefined || !Number.isFinite(pct)) return '';
+  const sign = pct > 0 ? '+' : '';
+  const cls =
+    Math.abs(pct) < 0.05
+      ? ''
+      : invertGood
+        ? pct < 0
+          ? 'positive'
+          : 'negative'
+        : pct > 0
+          ? 'positive'
+          : 'negative';
+  return `<span class="delta-sub ${cls}">${sign}${pct.toFixed(1)}%</span>`;
+}
+
+function statusPill(status) {
+  const cls =
+    status === 'done'
+      ? 'copilot'
+      : status === 'running'
+        ? 'running'
+        : status === 'failed' || status === 'error' || status === 'timeout'
+          ? 'fail'
+          : status === 'cancelled'
+            ? 'warn'
+            : '';
+  return `<span class="pill-badge ${cls}">${esc(status)}</span>`;
+}
+
+function renderCapsPills(caps) {
+  if (!caps) return '';
+  return ['copilot', 'claude', 'codex', 'rtk']
+    .map((k) => {
+      const c = caps[k];
+      const ok = Boolean(c?.available);
+      return `<span class="cap-pill ${ok ? 'ok' : 'miss'}" title="${esc(ok ? c.version : 'Not found on PATH')}">${ok ? '✓' : '×'} ${k}</span>`;
+    })
+    .join('');
+}
+
+function renderSettingChips(cfg = {}, isBase = false) {
+  const chips = [];
+  if (isBase) chips.push('<span class="setting-chip base">BASE</span>');
+  if (cfg.agent) chips.push(`<span class="setting-chip">${esc(cfg.agent)}</span>`);
+  if (cfg.model) chips.push(`<span class="setting-chip">${esc(cfg.model)}</span>`);
+  if (cfg.effort && cfg.effort !== 'default') {
+    chips.push(`<span class="setting-chip">effort:${esc(cfg.effort)}</span>`);
+  }
+  if (cfg.rtk && cfg.rtk !== 'off') {
+    chips.push(`<span class="setting-chip rtk">rtk:${esc(cfg.rtk)}</span>`);
+  }
+  if (cfg.instructions && cfg.instructions !== 'project') {
+    chips.push(`<span class="setting-chip">instr:${esc(cfg.instructions)}</span>`);
+  }
+  if (cfg.mcp === 'default') chips.push('<span class="setting-chip">mcp:on</span>');
+  return `<div class="setting-chips">${chips.join('')}</div>`;
+}
+
+function renderExperimentScatter(summary) {
+  const pts = summary.variants
+    .map((v) => ({
+      v,
+      x: v.tokensPerSuccess ?? v.medianTokens,
+      y: v.medianDurationMs
+    }))
+    .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.y) && p.y >= 0);
+  if (pts.length < 2) return '';
+
+  const W = 720;
+  const H = 210;
+  const pad = { l: 64, r: 24, t: 18, b: 32 };
+  const maxX = Math.max(...pts.map((p) => p.x)) * 1.15;
+  const maxY = Math.max(...pts.map((p) => p.y), 1000) * 1.15;
+  const sx = (x) => pad.l + (x / maxX) * (W - pad.l - pad.r);
+  const sy = (y) => H - pad.b - (y / maxY) * (H - pad.t - pad.b);
+
+  const circles = pts
+    .map((p) => {
+      const cx = sx(p.x);
+      const cy = sy(p.y);
+      const q = p.v.humanScore ?? p.v.judgeScore ?? 3.5;
+      const r = 6 + Math.max(0, Math.min(5, q)) * 1.3;
+      const fill =
+        p.v.passRate === 100 ? 'var(--accent)' : p.v.passRate > 0 ? 'var(--amber)' : 'var(--coral)';
+      const hid = registerHud({
+        title: p.v.label,
+        subtitle: `Pass ${p.v.passedRuns}/${p.v.completedRuns} · ${fmtDur(p.y)}${p.v.judgeScore ? ` · Judge ${p.v.judgeScore.toFixed(1)}/5` : ''}`,
+        stats: {
+          uncached: Math.max(0, (p.v.medianInput || 0) - (p.v.medianCached || 0)),
+          cached: p.v.medianCached || 0,
+          input: p.v.medianInput || 0,
+          cacheRate: p.v.cacheRate || 0,
+          visibleOutput: Math.max(0, (p.v.medianOutput || 0) - (p.v.medianReasoning || 0)),
+          reasoning: p.v.medianReasoning || 0,
+          total: p.v.medianTokens || 0
+        },
+        foot: `Est. ${usd(p.v.medianCostUsd)} · Tok/pass ${p.v.tokensPerSuccess ? fmt(p.v.tokensPerSuccess) : '—'}`
+      });
+      return `<g data-hud="${hid}" style="cursor:pointer">
+        ${p.v.isEffectiveBaseline ? `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${(r + 4).toFixed(1)}" fill="none" stroke="var(--blue)" stroke-width="1.5" stroke-dasharray="3 2" />` : ''}
+        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="${fill}" fill-opacity="0.82" stroke="var(--bg)" stroke-width="1.5" />
+        <text x="${(cx + r + 5).toFixed(1)}" y="${(cy + 4).toFixed(1)}" fill="var(--text)" font-size="11" font-family="var(--font-mono)">${esc(p.v.label)}</text>
+      </g>`;
+    })
+    .join('');
+
+  return `<div class="exp-scatter">
+    <div class="panel-head" style="margin-bottom:6px">
+      <h3>Speed vs Tokens trade-off</h3>
+      <span class="muted">Lower-left = faster &amp; fewer tokens · dot size = quality · dashed ring = baseline</span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+      <line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${H - pad.b}" stroke="var(--border-hi)" />
+      <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="var(--border-hi)" />
+      <text x="${pad.l - 8}" y="${pad.t + 6}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">${esc(fmtDur(maxY))}</text>
+      <text x="${pad.l - 8}" y="${H - pad.b + 3}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">0s</text>
+      <text x="${W - pad.r}" y="${H - 8}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">${esc(compact(maxX))} tok/pass →</text>
+      <text x="${pad.l}" y="${H - 8}" text-anchor="start" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">0</text>
+      ${circles}
+    </svg>
+  </div>`;
+}
+
+function renderSelectedExperiment(exp) {
+  const sum = computeExperimentSummary(exp, exp.runs || []);
+  const isRunning = exp.status === 'running' || exp.status === 'queued';
+  const live =
+    ui.expLiveProgress && ui.expLiveProgress.experimentId === exp.id ? ui.expLiveProgress : null;
+  const activeRun = (exp.runs || []).find((r) => r.status === 'running');
+
+  const liveBanner = isRunning
+    ? `<div class="exp-live-banner" id="exp-live-banner">
+        <div>
+          <span class="live-pill active" style="margin-right:8px"><i class="dot"></i>${esc(exp.status.toUpperCase())}</span>
+          <span id="exp-live-label">${esc(live?.variantLabel || activeRun?.variant_label || 'Starting…')}</span>
+          · <span id="exp-live-phase">${esc(live?.phase || 'queued')}</span>
+          ${live?.elapsedMs ? ` · <span id="exp-live-elapsed">${esc(fmtDur(live.elapsedMs))}</span>` : ''}
+          · <span class="muted">${sum.completedRuns}/${sum.totalRuns} runs</span>
+        </div>
+        <div class="exp-live-tail" id="exp-live-tail">${esc(live?.tail || 'Preparing isolated git worktree…')}</div>
+      </div>`
+    : exp.status === 'error' && exp.error
+      ? `<p class="warning" style="color:var(--coral);margin-bottom:12px">${esc(exp.error)}</p>`
+      : '';
+
+  const matrixRows = sum.variants
+    .map((v) => {
+      const hid = registerHud({
+        title: v.label,
+        subtitle: `Median across ${v.completedRuns} completed run${v.completedRuns === 1 ? '' : 's'}`,
+        stats: {
+          uncached: Math.max(0, (v.medianInput || 0) - (v.medianCached || 0)),
+          cached: v.medianCached || 0,
+          input: v.medianInput || 0,
+          cacheRate: v.cacheRate || 0,
+          visibleOutput: Math.max(0, (v.medianOutput || 0) - (v.medianReasoning || 0)),
+          reasoning: v.medianReasoning || 0,
+          total: v.medianTokens || 0
+        },
+        foot:
+          v.medianTokPerSec !== null
+            ? `${v.medianTokPerSec.toFixed(1)} out tok/s · ${v.medianTurns ?? 0} turns · ${v.medianToolCalls ?? 0} tool calls`
+            : `${v.medianTurns ?? 0} turns · ${v.medianToolCalls ?? 0} tool calls`
+      });
+      const rtkCell =
+        v.rtkSavedTokens !== null
+          ? `<span class="positive">-${compact(v.rtkSavedTokens)}</span><span class="delta-sub">${(v.rtkSavedPct || 0).toFixed(0)}% · ${Math.round(v.rtkCommands || 0)} cmds</span>`
+          : '—';
+      const qualParts = [];
+      if (v.medianDiffFiles !== null) {
+        qualParts.push(
+          `<span class="mono">+${Math.round(v.medianDiffAdded || 0)}/-${Math.round(v.medianDiffDeleted || 0)} · ${Math.round(v.medianDiffFiles)}f</span>`
+        );
+      }
+      if (v.judgeScore !== null) {
+        qualParts.push(
+          `<span class="pill-badge copilot" title="Blind LLM judge">AI ${v.judgeScore.toFixed(1)}/5</span>`
+        );
+      }
+      if (v.humanScore !== null) {
+        qualParts.push(
+          `<span class="pill-badge" title="Manual score">★ ${v.humanScore.toFixed(1)}/5</span>`
+        );
+      }
+      return `<tr>
+        <td>
+          <strong>${esc(v.label)}</strong>
+          ${renderSettingChips(v.config, v.isEffectiveBaseline)}
+        </td>
+        <td class="num">
+          ${v.passedRuns}/${v.completedRuns}${v.totalRuns > v.completedRuns ? ` <small class="muted">(${v.totalRuns})</small>` : ''}
+        </td>
+        <td class="num">
+          ${v.medianDurationMs === null ? '—' : fmtDur(v.medianDurationMs)}
+          ${v.isEffectiveBaseline ? '<span class="delta-sub">baseline</span>' : fmtDeltaBadge(v.deltaDurationPct)}
+        </td>
+        <td class="num" data-hud="${hid}">
+          ${v.medianTokens === null ? '—' : fmt(v.medianTokens)}
+          ${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaTokensPct)}
+        </td>
+        <td class="num">
+          ${v.tokensPerSuccess === null ? '—' : fmt(v.tokensPerSuccess)}
+          ${v.isEffectiveBaseline ? '<span class="delta-sub">baseline</span>' : fmtDeltaBadge(v.deltaTokensPerSuccessPct)}
+        </td>
+        <td class="num">
+          ${v.medianCostUsd === null ? '—' : usd(v.medianCostUsd)}
+          ${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaCostPct)}
+        </td>
+        <td class="num">${rtkCell}</td>
+        <td>${qualParts.length ? qualParts.join(' ') : '<span class="muted">—</span>'}</td>
+      </tr>`;
+    })
+    .join('');
+
+  const runRows = (exp.runs || [])
+    .map((r) => {
+      const ok = runPassed(r, exp);
+      const verifyBadge = !exp.verify_cmd
+        ? '<span class="muted">n/a</span>'
+        : r.verify_exit_code === null
+          ? '<span class="muted">—</span>'
+          : r.verify_exit_code === 0
+            ? '<span class="pill-badge copilot">PASS</span>'
+            : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})</span>`;
+      return `<tr class="session-row" data-inspect-run="${esc(r.id)}">
+        <td class="num">${r.order_index + 1}</td>
+        <td><strong>${esc(r.variant_label)}</strong> <small class="muted">#${r.repeat_index + 1}</small></td>
+        <td>${statusPill(r.status)}</td>
+        <td>${verifyBadge}</td>
+        <td class="num">${r.duration_ms != null ? fmtDur(r.duration_ms) : '—'}</td>
+        <td class="num">${r.total_tokens ? fmt(r.total_tokens) : '—'}</td>
+        <td class="num">${r.est_cost_usd != null ? usd(r.est_cost_usd) : '—'}</td>
+        <td class="num">${r.diff_files ? `+${r.diff_added}/-${r.diff_deleted} (${r.diff_files}f)` : '—'}</td>
+        <td class="num">${r.judge_score != null ? `${r.judge_score.toFixed(1)}/5` : '—'}</td>
+        <td class="num">${r.human_score != null ? `★ ${r.human_score}/5` : '—'}</td>
+        <td><button type="button" class="mini-btn" data-inspect-run="${esc(r.id)}">${ok ? 'Diff →' : 'Inspect →'}</button></td>
+      </tr>`;
+    })
+    .join('');
+
+  return `<div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>${esc(exp.name)} ${statusPill(exp.status)}</h2>
+        <div class="panel-sub mono">${esc(projectName(exp.repo))} · ${esc(exp.base_ref)} (${esc(exp.base_sha.slice(0, 8))})${exp.verify_cmd ? ` · verify: ${esc(exp.verify_cmd)}` : ''}</div>
+      </div>
+      <div class="exp-presets">
+        ${
+          isRunning
+            ? `<button type="button" class="mini-btn danger" data-exp-cancel="${esc(exp.id)}">Stop</button>`
+            : `<button type="button" class="mini-btn" data-exp-rerun="${esc(exp.id)}">+1 Repeat</button>
+               <button type="button" class="mini-btn" data-exp-judge="${esc(exp.id)}" ${ui.judgingExpId === exp.id ? 'disabled' : ''}>${ui.judgingExpId === exp.id ? 'Judging…' : 'Run Blind Judge'}</button>
+               <button type="button" class="mini-btn" data-exp-clone="${esc(exp.id)}">Clone</button>`
+        }
+        <button type="button" class="mini-btn danger" data-exp-delete="${esc(exp.id)}">Delete</button>
+      </div>
+    </div>
+
+    <details class="exp-prompt-details">
+      <summary>Task prompt${exp.setup_cmd ? ` · setup: ${esc(exp.setup_cmd)}` : ''}</summary>
+      <pre>${esc(exp.prompt)}</pre>
+    </details>
+
+    ${liveBanner}
+
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Variant &amp; Settings</th>
+            <th class="num">Passed</th>
+            <th class="num">Speed (med)</th>
+            <th class="num">Tokens (med)</th>
+            <th class="num">Tokens / pass*</th>
+            <th class="num">Est. $</th>
+            <th class="num">RTK saved</th>
+            <th>Quality &amp; Diff</th>
+          </tr>
+        </thead>
+        <tbody>${matrixRows}</tbody>
+      </table>
+    </div>
+    <p class="muted" style="margin-top:8px">*Failed runs charge their tokens to the variant. Hover Med Tokens for fresh/cached/output/reasoning breakdown. Click any run below to inspect diff, check logs, judge rubric, and add manual 1–5 rating.</p>
+
+    ${renderExperimentScatter(sum)}
+
+    <div class="drawer-section">
+      <h3>Individual runs (${(exp.runs || []).length})</h3>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th class="num">#</th>
+              <th>Variant</th>
+              <th>Status</th>
+              <th>Verify</th>
+              <th class="num">Speed</th>
+              <th class="num">Tokens</th>
+              <th class="num">Est. $</th>
+              <th class="num">Diff</th>
+              <th class="num">AI Judge</th>
+              <th class="num">Human</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>${runRows}</tbody>
+        </table>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderManualCohortsSection(sessions) {
+  const cohorts = computeManualCohorts(sessions, { crossModel: ui.manualCrossModel });
+  return `<div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>Manual tagged cohorts</h2>
+        <div class="panel-sub">Sessions labelled in the Sessions tab with matching Task ID + Pass/Fail outcome.</div>
+      </div>
+      <label class="toggle-check">
+        <input type="checkbox" id="manual-cross-model" ${ui.manualCrossModel ? 'checked' : ''} />
+        Compare across models
+      </label>
+    </div>
+    ${
+      cohorts.length
+        ? cohorts
+            .map(
+              (c) => `<div style="margin-top:14px">
+              <div class="panel-head" style="margin-bottom:6px">
+                <h3>${esc(c.task)}</h3>
+                <span class="muted">${esc(c.projectLabel)} · ${esc(c.modelLabel)}</span>
+              </div>
+              <div class="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Strategy</th>
+                      <th class="num">Runs</th>
+                      <th class="num">Passed</th>
+                      <th class="num">Med Speed</th>
+                      <th class="num">Med Tokens</th>
+                      <th class="num">Est. $</th>
+                      <th class="num">Tokens / pass*</th>
+                      <th class="num">vs baseline*</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${c.stats
+                      .map(
+                        (x) => `<tr>
+                        <td>${esc(x.name)}</td>
+                        <td class="num">${x.n}</td>
+                        <td class="num">${x.passed}/${x.n}</td>
+                        <td class="num">${x.medDurationMs != null ? fmtDur(x.medDurationMs) : '—'}</td>
+                        <td class="num">${fmt(x.med)}</td>
+                        <td class="num">${usd(x.medCost)}</td>
+                        <td class="num">${x.per === null ? '—' : fmt(x.per)}</td>
+                        <td class="num ${x.deltaPct < 0 ? 'positive' : x.deltaPct > 0 ? 'negative' : ''}">${x.deltaPct === null ? '—' : (x.deltaPct > 0 ? '+' : '') + x.deltaPct.toFixed(1) + '%'}</td>
+                      </tr>`
+                      )
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>`
+            )
+            .join('')
+        : '<div class="empty">No manually tagged experiment sessions yet. Open Sessions to label a baseline and candidate, or click <strong>+ New Experiment</strong> above to run an automated A/B matrix.</div>'
+    }
+  </div>`;
+}
+
 function experimentsView({ sessions }) {
-  const eligible = sessions.filter(
-    (s) => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome)
-  );
-  const cohorts = Map.groupBy(eligible, (s) => JSON.stringify([s.task, modelOf(s)]));
-  return (
-    `<div class="panel">
-      <h2>Controlled comparisons</h2>
-      <p>Tag sessions with the same globally unique task ID (including across worktrees), use the same starting commit, model, reasoning level and tests. Full-session totals used, regardless of selected period.</p>
-      <p class="warning">Manual experiment tracking. One session = one run. Mixed-model sessions are grouped separately. No statistical significance claims.</p>
-    </div>` +
-    ([...cohorts]
-      .map(([, ss]) => {
-        const task = ss[0].task;
-        const model = modelOf(ss[0]);
-        const project = [...new Set(ss.map((s) => projectName(s.project)))].join(' · ');
-        const groups = Map.groupBy(ss, (s) => s.strategy);
-        const stats = [...groups].map(([name, rs]) => {
-          const values = rs.map((s) => sumEvents(s.events).total);
-          const passed = rs.filter((s) => s.outcome === 'pass').length;
-          return {
-            name,
-            n: rs.length,
-            passed,
-            med: median(values),
-            min: Math.min(...values),
-            max: Math.max(...values),
-            per: passed ? values.reduce((a, b) => a + b, 0) / passed : null
-          };
-        });
-        const baseline = stats.find((x) => x.name.toLowerCase() === 'baseline');
-        return `<div class="panel">
-        <div class="panel-head"><div><h2>${esc(task)}</h2><div class="panel-sub">${esc(project)} · ${esc(model)}</div></div></div>
-        <div class="scroll"><table><thead><tr><th>Strategy</th><th class="num">Runs</th><th class="num">Passed</th><th class="num">Median</th><th class="num">Range</th><th class="num">Tokens / success</th><th class="num">vs baseline*</th></tr></thead><tbody>${stats
-          .map((x) => {
-            const delta = baseline?.per && x.per !== null ? (x.per / baseline.per - 1) * 100 : null;
-            return `<tr><td>${esc(x.name)}</td><td class="num">${x.n}</td><td class="num">${x.passed}/${x.n}</td><td class="num">${fmt(x.med)}</td><td class="num">${fmt(x.min)}–${fmt(x.max)}</td><td class="num">${x.per === null ? '—' : fmt(x.per)}</td><td class="num ${delta < 0 ? 'positive' : delta > 0 ? 'negative' : ''}">${delta === null ? '—' : (delta > 0 ? '+' : '') + delta.toFixed(1) + '%'}</td></tr>`;
-          })
-          .join('')}</tbody></table></div>
-        <p class="muted">*All run tokens divided by successful runs; failed runs are charged to the strategy. Untested runs excluded. ${stats.some((x) => x.n < 5) ? 'Small sample: repeat runs before drawing conclusions.' : ''}</p>
-      </div>`;
-      })
-      .join('') ||
-      '<div class="panel empty">No assessed experiment runs yet. Open Sessions to tag a baseline and candidate.</div>')
-  );
+  const exps = expState.experiments || [];
+  if (exps.length && !exps.some((e) => e.id === ui.selectedExpId)) {
+    ui.selectedExpId = exps[0].id;
+  }
+  const selected = exps.find((e) => e.id === ui.selectedExpId) || null;
+
+  const listHtml = exps.length
+    ? `<div class="exp-list">${exps
+        .map((e) => {
+          const sum = computeExperimentSummary(e, e.runs || []);
+          return `<button type="button" class="exp-card ${e.id === selected?.id ? 'selected' : ''}" data-select-exp="${esc(e.id)}">
+            <div class="exp-card-title">${esc(e.name)}</div>
+            <div class="exp-card-meta">
+              <span>${esc(projectName(e.repo))}</span>
+              ${statusPill(e.status)}
+            </div>
+            <div class="exp-card-meta">
+              <span>${e.variants.length} var · ${sum.passedRuns}/${sum.totalRuns} pass</span>
+              <span>${fmtDate(e.created_at)}</span>
+            </div>
+          </button>`;
+        })
+        .join('')}</div>`
+    : '<p class="muted" style="margin-top:10px">No automated A/B experiments yet. Launch one with <strong>+ New Experiment</strong> (or <code>node bench.mjs run spec.json</code>) to compare models, effort, RTK, MCP, and instruction styles side by side.</p>';
+
+  return `<div class="panel">
+      <div class="exp-top-bar">
+        <div>
+          <h2>A/B Experiment Runner</h2>
+          <div class="panel-sub">Execute the same task in isolated git worktrees to measure speed, tokens, RTK savings &amp; quality.</div>
+        </div>
+        <div class="exp-presets">
+          <div class="exp-caps">${renderCapsPills(expState.capabilities)}</div>
+          <button type="button" class="primary" id="open-exp-modal">+ New Experiment</button>
+        </div>
+      </div>
+      ${listHtml}
+    </div>
+    ${selected ? renderSelectedExperiment(selected) : ''}
+    ${renderManualCohortsSection(sessions)}`;
 }
 
 function sortedFilteredSessions(sessions) {
@@ -1271,10 +1787,174 @@ async function loadSessionPreview(session) {
   }
 }
 
+function renderDiffHtml(patch) {
+  if (!patch) return '<div class="empty">No file changes recorded for this run.</div>';
+  const lines = patch.split(/\r?\n/).map((line) => {
+    const cls =
+      line.startsWith('diff --git') || line.startsWith('+++') || line.startsWith('---')
+        ? 'hdr'
+        : line.startsWith('@@')
+          ? 'hunk'
+          : line.startsWith('+')
+            ? 'add'
+            : line.startsWith('-')
+              ? 'del'
+              : '';
+    return `<span class="diff-line ${cls}">${esc(line)}</span>`;
+  });
+  return `<div class="diff-box">${lines.join('')}</div>`;
+}
+
+async function loadRunDetail(runId) {
+  try {
+    const r = await fetch(`/api/experiments/runs/${encodeURIComponent(runId)}`);
+    if (!r.ok) throw Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    runDetailCache.set(runId, data.run);
+    if (ui.drawerRunId === runId) renderDrawer();
+  } catch (err) {
+    runDetailCache.set(runId, { error: err.message });
+    if (ui.drawerRunId === runId) renderDrawer();
+  }
+}
+
+function renderRunDrawer() {
+  const drawer = $('drawer');
+  const backdrop = $('drawer-backdrop');
+  const runId = ui.drawerRunId;
+  const cached = runDetailCache.get(runId);
+
+  if (!cached) {
+    $('drawer-body').innerHTML = `<div class="drawer-head">
+      <div><h2 id="drawer-title">Loading run…</h2></div>
+      <div class="drawer-actions"><button type="button" id="drawer-close">Close</button></div>
+    </div><div class="empty">Fetching diff, verify output &amp; judge details…</div>`;
+    drawer.hidden = false;
+    backdrop.hidden = false;
+    void loadRunDetail(runId);
+    return;
+  }
+  if (cached.error && !cached.id) {
+    $('drawer-body').innerHTML = `<div class="drawer-head">
+      <div><h2 id="drawer-title">Run unavailable</h2></div>
+      <div class="drawer-actions"><button type="button" id="drawer-close">Close</button></div>
+    </div><div class="empty">${esc(cached.error)}</div>`;
+    drawer.hidden = false;
+    backdrop.hidden = false;
+    return;
+  }
+
+  const run = cached;
+  const exp = (expState.experiments || []).find((e) => e.id === run.experiment_id);
+  const cfg = run.config || {};
+  const judge = run.judge || null;
+  const rtk = run.rtk_stats || null;
+
+  const judgeHtml = !judge
+    ? '<div class="empty">Not judged yet. Click <strong>Run Blind Judge</strong> on the experiment to grade this diff with a read-only rubric.</div>'
+    : judge.error
+      ? `<p class="warning" style="color:var(--coral)">Judge error: ${esc(judge.error)}</p>`
+      : `<div>
+          <div class="judge-grid">
+            <div class="mini-kpi"><div class="k">Overall</div><div class="v positive">${judge.overall}/5</div></div>
+            <div class="mini-kpi"><div class="k">Correctness</div><div class="v">${judge.correctness}/5</div></div>
+            <div class="mini-kpi"><div class="k">Completeness</div><div class="v">${judge.completeness}/5</div></div>
+            <div class="mini-kpi"><div class="k">Cleanliness</div><div class="v">${judge.cleanliness}/5</div></div>
+          </div>
+          <div class="work-box">
+            <p style="color:var(--text);margin-bottom:8px">${esc(judge.summary || '')}</p>
+            ${
+              judge.issues?.length
+                ? `<ul style="margin:6px 0 0 18px;color:var(--amber)">${judge.issues.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>`
+                : '<p class="muted">No issues flagged.</p>'
+            }
+            <p class="muted" style="margin-top:8px">Judge: ${esc(judge.judgeAgent || '')} (${esc(judge.judgeModel || '')})${judge.usage?.total ? ` · judge tokens: ${fmt(judge.usage.total)} (${usd(judge.usage.estCostUsd)}) — tracked separately` : ''}</p>
+          </div>
+        </div>`;
+
+  const tabBody =
+    ui.runDrawerTab === 'diff'
+      ? renderDiffHtml(run.diff_patch)
+      : ui.runDrawerTab === 'verify'
+        ? `<div class="diff-box">${esc(run.verify_output || '(no verification output)')}</div>`
+        : judgeHtml;
+
+  const rateBtns = [1, 2, 3, 4, 5]
+    .map(
+      (n) =>
+        `<button type="button" class="mini-btn ${run.human_score === n ? 'active' : ''}" data-rate-score="${n}">★ ${n}</button>`
+    )
+    .join('');
+
+  $('drawer-body').innerHTML = `
+    <div class="drawer-head">
+      <div>
+        <div class="eyebrow">EXPERIMENT RUN · #${run.order_index + 1} · REPEAT ${run.repeat_index + 1}</div>
+        <h2 id="drawer-title">${esc(run.variant_label)} ${statusPill(run.status)}</h2>
+        ${renderSettingChips(cfg, run.is_baseline)}
+      </div>
+      <div class="drawer-actions">
+        ${run.diff_patch ? `<button type="button" class="mini-btn" data-copy="${esc(run.diff_patch)}">Copy diff</button>` : ''}
+        <button type="button" id="drawer-close">Close</button>
+      </div>
+    </div>
+
+    ${run.error ? `<p class="warning" style="color:var(--coral);margin-bottom:12px">${esc(run.error)}</p>` : ''}
+
+    <div class="drawer-kpis">
+      <div class="mini-kpi">
+        <div class="k">Speed</div>
+        <div class="v">${run.duration_ms != null ? fmtDur(run.duration_ms) : '—'}</div>
+        <div class="s">${run.first_token_ms != null ? `TTFT ${fmtDur(run.first_token_ms)}` : `${run.turns} turns · ${run.tool_calls} tools`}</div>
+      </div>
+      <div class="mini-kpi">
+        <div class="k">Tokens</div>
+        <div class="v">${fmt(run.total_tokens)}</div>
+        <div class="s">${run.input_tokens ? `${((run.cached_tokens / run.input_tokens) * 100).toFixed(0)}% cache · ` : ''}${usd(run.est_cost_usd)}</div>
+      </div>
+      <div class="mini-kpi">
+        <div class="k">Verify</div>
+        <div class="v">${run.verify_exit_code === null ? '—' : run.verify_exit_code === 0 ? 'PASS' : `EXIT ${run.verify_exit_code}`}</div>
+        <div class="s">${run.verify_duration_ms != null ? fmtDur(run.verify_duration_ms) : exp?.verify_cmd ? 'not run' : 'no check cmd'}</div>
+      </div>
+      <div class="mini-kpi">
+        <div class="k">Diff${rtk ? ' · RTK' : ''}</div>
+        <div class="v">+${run.diff_added}/-${run.diff_deleted}</div>
+        <div class="s">${run.diff_files} files${rtk ? ` · RTK -${compact(rtk.savedTokens)} (${(rtk.savingsPct || 0).toFixed(0)}%)` : ''}</div>
+      </div>
+    </div>
+
+    <div class="rate-bar">
+      <span class="muted mono">Manual rating:</span>
+      <div class="rate-stars">${rateBtns}</div>
+      <input type="text" id="run-rate-notes" value="${esc(run.human_notes || '')}" placeholder="Notes on code quality…" />
+      <button type="button" class="mini-btn" id="run-rate-save" data-rate-run="${esc(run.id)}">Save</button>
+    </div>
+
+    <div class="panel-head" style="margin-bottom:10px">
+      <div class="seg">
+        <button type="button" class="${ui.runDrawerTab === 'diff' ? 'active' : ''}" data-run-tab="diff">Diff (${run.diff_files})</button>
+        <button type="button" class="${ui.runDrawerTab === 'verify' ? 'active' : ''}" data-run-tab="verify">Verify log</button>
+        <button type="button" class="${ui.runDrawerTab === 'judge' ? 'active' : ''}" data-run-tab="judge">Blind Judge${judge?.overall ? ` (${judge.overall}/5)` : ''}</button>
+      </div>
+      ${run.worktree_path ? `<span class="muted mono" style="font-size:11px">${esc(run.worktree_path)}</span>` : ''}
+    </div>
+
+    ${tabBody}
+  `;
+
+  drawer.hidden = false;
+  backdrop.hidden = false;
+}
+
 function renderDrawer() {
   const drawer = $('drawer');
   const backdrop = $('drawer-backdrop');
   clearHudPrefix('d');
+  if (ui.drawerRunId) {
+    renderRunDrawer();
+    return;
+  }
   if (!ui.drawerSessionId) {
     drawer.hidden = true;
     backdrop.hidden = true;
@@ -1430,6 +2110,7 @@ function render({ reveal = false } = {}) {
 
   const filters = currentFilters();
   const sel = selectData(state.sessions, filters);
+  for (const id of Object.keys(comboState)) syncComboTrigger(id);
   renderChips();
 
   $('content').innerHTML =
@@ -1449,7 +2130,346 @@ function render({ reveal = false } = {}) {
     }
   }
   if (ui.tab === 'overview') animateKpis();
-  if (ui.drawerSessionId) renderDrawer();
+  if (ui.drawerSessionId || ui.drawerRunId) renderDrawer();
+}
+
+function defaultAgent() {
+  const c = expState.capabilities;
+  if (c?.copilot?.available) return 'copilot';
+  if (c?.claude?.available) return 'claude';
+  if (c?.codex?.available) return 'codex';
+  return 'copilot';
+}
+
+function buildPresetVariants(kind) {
+  const ag = defaultAgent();
+  const rtkAvail = Boolean(expState.capabilities?.rtk?.available);
+  if (kind === 'rtk') {
+    return [
+      {
+        label: 'Baseline (RTK off)',
+        isBaseline: true,
+        agent: ag,
+        model: '',
+        effort: 'default',
+        rtk: 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      },
+      {
+        label: 'RTK Standard',
+        isBaseline: false,
+        agent: ag,
+        model: '',
+        effort: 'default',
+        rtk: rtkAvail ? 'on' : 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      },
+      {
+        label: 'RTK Ultra',
+        isBaseline: false,
+        agent: ag,
+        model: '',
+        effort: 'default',
+        rtk: rtkAvail ? 'ultra' : 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      }
+    ];
+  }
+  if (kind === 'models') {
+    return [
+      {
+        label: 'Claude Sonnet 4.6',
+        isBaseline: true,
+        agent: ag,
+        model: 'claude-sonnet-4-6',
+        effort: 'medium',
+        rtk: 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      },
+      {
+        label: 'GPT-5.4',
+        isBaseline: false,
+        agent: ag,
+        model: 'gpt-5.4',
+        effort: 'medium',
+        rtk: 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      }
+    ];
+  }
+  if (kind === 'effort') {
+    return [
+      {
+        label: 'Effort Low',
+        isBaseline: true,
+        agent: ag,
+        model: '',
+        effort: 'low',
+        rtk: 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      },
+      {
+        label: 'Effort High',
+        isBaseline: false,
+        agent: ag,
+        model: '',
+        effort: 'high',
+        rtk: 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      }
+    ];
+  }
+  if (kind === 'mcp') {
+    return [
+      {
+        label: 'MCP Off',
+        isBaseline: true,
+        agent: ag,
+        model: '',
+        effort: 'default',
+        rtk: 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'off'
+      },
+      {
+        label: 'MCP Default',
+        isBaseline: false,
+        agent: ag,
+        model: '',
+        effort: 'default',
+        rtk: 'off',
+        instructions: 'project',
+        customInstructions: '',
+        mcp: 'default'
+      }
+    ];
+  }
+  return [
+    {
+      label: 'No Instructions',
+      isBaseline: true,
+      agent: ag,
+      model: '',
+      effort: 'default',
+      rtk: 'off',
+      instructions: 'none',
+      customInstructions: '',
+      mcp: 'off'
+    },
+    {
+      label: 'Caveman Concise',
+      isBaseline: false,
+      agent: ag,
+      model: '',
+      effort: 'default',
+      rtk: 'off',
+      instructions: 'custom',
+      customInstructions:
+        'Be terse and surgical. Minimal diff, no filler prose, no unrequested refactors.',
+      mcp: 'off'
+    }
+  ];
+}
+
+function syncDraftVariantsFromDom() {
+  const container = $('exp-variants');
+  if (!container) return;
+  const cards = [...container.querySelectorAll('.var-card')];
+  if (!cards.length) return;
+  draftVariants = cards.map((card, i) => ({
+    label: card.querySelector('[data-vf="label"]')?.value || `Variant ${i + 1}`,
+    isBaseline: Boolean(card.querySelector('[data-vf="isBaseline"]')?.checked),
+    agent: card.querySelector('[data-vf="agent"]')?.value || 'copilot',
+    model: card.querySelector('[data-vf="model"]')?.value || '',
+    effort: card.querySelector('[data-vf="effort"]')?.value || 'default',
+    rtk: card.querySelector('[data-vf="rtk"]')?.value || 'off',
+    instructions: card.querySelector('[data-vf="instructions"]')?.value || 'project',
+    customInstructions: card.querySelector('[data-vf="customInstructions"]')?.value || '',
+    mcp: card.querySelector('[data-vf="mcp"]')?.value || 'off'
+  }));
+}
+
+function makeEl(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === false || v === null || v === undefined) continue;
+    if (k === 'className') node.className = v;
+    else if (k === 'textContent') node.textContent = v;
+    else if (k === 'value') node.value = v;
+    else if (k === 'checked') node.checked = Boolean(v);
+    else if (k === 'disabled') node.disabled = Boolean(v);
+    else if (k.startsWith('data-')) node.setAttribute(k, String(v));
+    else node.setAttribute(k, String(v));
+  }
+  for (const ch of children) {
+    if (ch) node.append(ch);
+  }
+  return node;
+}
+
+function makeSelect(field, title, current, options) {
+  const sel = makeEl('select', { 'data-vf': field, title });
+  for (const [val, label] of options) {
+    const o = makeEl('option', { value: val, textContent: label });
+    if (val === current) o.selected = true;
+    sel.append(o);
+  }
+  return sel;
+}
+
+function renderDraftVariants() {
+  const container = $('exp-variants');
+  if (!container) return;
+  const caps = expState.capabilities || {};
+
+  const cards = draftVariants.map((v, i) => {
+    const baseLabel = makeEl(
+      'label',
+      {
+        title: 'Baseline variant',
+        style: 'margin:0;flex-direction:row;align-items:center;gap:4px'
+      },
+      [
+        makeEl('input', {
+          type: 'radio',
+          name: 'expBaselineRadio',
+          'data-vf': 'isBaseline',
+          checked: v.isBaseline
+        }),
+        makeEl('span', { className: 'mono', style: 'font-size:10px', textContent: 'BASE' })
+      ]
+    );
+
+    const row = makeEl('div', { className: 'var-row' }, [
+      baseLabel,
+      makeEl('input', { 'data-vf': 'label', value: v.label, placeholder: 'Label' }),
+      makeSelect('agent', 'Agent CLI', v.agent, [
+        ['copilot', caps.copilot?.available === false ? 'copilot (missing)' : 'copilot'],
+        ['claude', caps.claude?.available === false ? 'claude (missing)' : 'claude'],
+        ['codex', caps.codex?.available === false ? 'codex (missing)' : 'codex']
+      ]),
+      makeEl('input', {
+        'data-vf': 'model',
+        list: 'known-models',
+        value: v.model,
+        placeholder: 'Model (default)'
+      }),
+      makeSelect('effort', 'Reasoning effort', v.effort, [
+        ['default', 'effort: auto'],
+        ['low', 'low'],
+        ['medium', 'medium'],
+        ['high', 'high'],
+        ['xhigh', 'xhigh']
+      ]),
+      makeSelect('rtk', 'RTK compression', v.rtk, [
+        ['off', 'RTK: off'],
+        ['on', 'RTK: on'],
+        ['ultra', 'RTK: ultra']
+      ]),
+      makeSelect('instructions', 'Instructions mode', v.instructions, [
+        ['project', 'instr: project'],
+        ['none', 'instr: none'],
+        ['custom', 'instr: custom']
+      ]),
+      makeSelect('mcp', 'MCP servers', v.mcp, [
+        ['off', 'MCP: off'],
+        ['default', 'MCP: on']
+      ]),
+      makeEl('div', { style: 'display:flex;gap:4px' }, [
+        makeEl('button', {
+          type: 'button',
+          className: 'mini-btn',
+          'data-var-dup': i,
+          title: 'Duplicate',
+          textContent: '⧉'
+        }),
+        makeEl('button', {
+          type: 'button',
+          className: 'mini-btn danger',
+          'data-var-del': i,
+          title: 'Remove',
+          disabled: draftVariants.length <= 1,
+          textContent: '×'
+        })
+      ])
+    ]);
+
+    const card = makeEl(
+      'div',
+      { className: `var-card${v.isBaseline ? ' is-base' : ''}`, 'data-var-idx': i },
+      [row]
+    );
+    if (v.instructions === 'custom') {
+      card.append(
+        makeEl('textarea', {
+          className: 'var-custom-instr',
+          'data-vf': 'customInstructions',
+          rows: '2',
+          placeholder: 'Custom instructions appended for this variant (excluded from git diff)…',
+          value: v.customInstructions || ''
+        })
+      );
+    }
+    return card;
+  });
+
+  container.replaceChildren(...cards);
+}
+
+function openExpModal(cloneFrom = null) {
+  const f = $('expform');
+  const repos = [
+    ...new Set(state.sessions.map((s) => s.project).filter((p) => p && p !== 'unknown'))
+  ].toSorted();
+  const models = [
+    ...new Set(state.sessions.flatMap((s) => (s.events || []).map((e) => e.model)).filter(Boolean))
+  ].toSorted();
+  $('known-repos').innerHTML = repos.map((r) => `<option value="${esc(r)}"></option>`).join('');
+  $('known-models').innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join('');
+  $('exp-caps-pills').innerHTML = renderCapsPills(expState.capabilities);
+  $('exp-form-error').textContent = '';
+
+  if (cloneFrom) {
+    f.elements.name.value = `${cloneFrom.name} (copy)`;
+    f.elements.repo.value = cloneFrom.repo || '';
+    f.elements.baseRef.value = cloneFrom.base_ref || 'HEAD';
+    f.elements.repeats.value = cloneFrom.repeats || 1;
+    f.elements.timeoutSec.value = cloneFrom.timeout_sec || 600;
+    f.elements.prompt.value = cloneFrom.prompt || '';
+    f.elements.setupCmd.value = cloneFrom.setup_cmd || '';
+    f.elements.verifyCmd.value = cloneFrom.verify_cmd || '';
+    f.elements.judgeEnabled.checked = Boolean(cloneFrom.judge?.enabled);
+    f.elements.judgeAgent.value = cloneFrom.judge?.agent || defaultAgent();
+    f.elements.judgeModel.value = cloneFrom.judge?.model || '';
+    f.elements.keepWorktrees.checked = Boolean(cloneFrom.keep_worktrees);
+    draftVariants = (cloneFrom.variants || []).map((v) => ({ ...v }));
+  } else {
+    f.reset();
+    f.elements.baseRef.value = 'HEAD';
+    f.elements.repeats.value = 1;
+    f.elements.timeoutSec.value = 600;
+    f.elements.repo.value = $('project').value || repos[0] || '';
+    f.elements.judgeAgent.value = defaultAgent();
+    draftVariants = buildPresetVariants('rtk');
+  }
+  $('exp-judge-fields').style.display = f.elements.judgeEnabled.checked ? '' : 'none';
+  renderDraftVariants();
+  $('exp-modal').showModal();
 }
 
 function openEdit(id) {
@@ -1546,6 +2566,36 @@ async function load({ forceRender = false, reveal = false } = {}) {
   }
 }
 
+async function loadExperiments({ includeCaps = false } = {}) {
+  try {
+    const reqs = [fetch('/api/experiments')];
+    if (includeCaps || !expState.capabilities) reqs.push(fetch('/api/experiments/capabilities'));
+    const [expRes, capsRes] = await Promise.all(reqs);
+    if (expRes.ok) {
+      const data = await expRes.json();
+      expState.experiments = data.experiments || [];
+      expState.activeId = data.activeId || null;
+    }
+    if (capsRes?.ok) {
+      expState.capabilities = await capsRes.json();
+    }
+    if (ui.tab === 'experiments') render();
+    else if (ui.drawerRunId) renderDrawer();
+  } catch {}
+}
+
+function patchLiveBanner(ev) {
+  const banner = $('exp-live-banner');
+  if (!banner || ev.experimentId !== ui.selectedExpId) return false;
+  const phaseEl = $('exp-live-phase');
+  const tailEl = $('exp-live-tail');
+  const elapEl = $('exp-live-elapsed');
+  if (phaseEl && ev.phase) phaseEl.textContent = ev.phase;
+  if (tailEl && ev.tail) tailEl.textContent = ev.tail;
+  if (elapEl && Number.isFinite(ev.elapsedMs)) elapEl.textContent = fmtDur(ev.elapsedMs);
+  return true;
+}
+
 function connectStream() {
   const wantLive = isLiveView() ? '1' : '0';
   if (sse && sseLiveParam === wantLive) return;
@@ -1574,7 +2624,27 @@ function connectStream() {
     });
     es.addEventListener('update', () => {
       updateLivePill(true);
-      if (!$('edit').open) void load();
+      if (!$('edit').open && !$('exp-modal').open) void load();
+    });
+    es.addEventListener('experiment', (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.kind === 'run_progress') {
+          ui.expLiveProgress = { ...ui.expLiveProgress, ...d };
+          if (!patchLiveBanner(d) && ui.tab === 'experiments') render();
+          return;
+        }
+        if (d.kind === 'run_started') {
+          ui.expLiveProgress = { ...d, phase: 'setup', elapsedMs: 0, tail: 'Starting worktree…' };
+        } else if (
+          d.kind === 'experiment_done' &&
+          ui.expLiveProgress?.experimentId === d.experimentId
+        ) {
+          ui.expLiveProgress = null;
+        }
+        if (d.runId) runDetailCache.delete(d.runId);
+        if (!$('exp-modal').open) void loadExperiments();
+      } catch {}
     });
     es.addEventListener('error', () => {
       sseConnected = false;
@@ -1594,6 +2664,24 @@ document.addEventListener('pointermove', (e) => {
 });
 
 document.addEventListener('click', (e) => {
+  const comboTrig = e.target.closest?.('.combo-trigger');
+  if (comboTrig) {
+    const id = comboTrig.closest('.combo')?.dataset.combo;
+    if (id && comboState[id]) {
+      if (comboState[id].open) closeCombo(id);
+      else openCombo(id);
+    }
+    return;
+  }
+
+  const comboOpt = e.target.closest?.('[data-combo-opt], [data-combo-val]');
+  if (comboOpt && comboOpt.dataset.comboId) {
+    selectComboValue(comboOpt.dataset.comboId, comboOpt.dataset.comboVal ?? '');
+    return;
+  }
+
+  if (!e.target.closest?.('.combo')) closeAllCombos();
+
   const editBtn = e.target.closest?.('[data-edit]');
   if (editBtn) {
     e.stopPropagation();
@@ -1624,7 +2712,190 @@ document.addEventListener('click', (e) => {
   const closeBtn = e.target.closest?.('#drawer-close');
   if (closeBtn || e.target === $('drawer-backdrop')) {
     ui.drawerSessionId = null;
+    ui.drawerRunId = null;
     renderDrawer();
+    return;
+  }
+
+  if (e.target.closest?.('#open-exp-modal')) {
+    openExpModal();
+    return;
+  }
+
+  const selectExp = e.target.closest?.('[data-select-exp]');
+  if (selectExp) {
+    ui.selectedExpId = selectExp.dataset.selectExp;
+    render();
+    return;
+  }
+
+  const presetBtn = e.target.closest?.('[data-exp-preset]');
+  if (presetBtn) {
+    draftVariants = buildPresetVariants(presetBtn.dataset.expPreset);
+    renderDraftVariants();
+    return;
+  }
+
+  if (e.target.closest?.('#exp-add-variant')) {
+    syncDraftVariantsFromDom();
+    draftVariants.push({
+      label: `Variant ${draftVariants.length + 1}`,
+      isBaseline: false,
+      agent: defaultAgent(),
+      model: '',
+      effort: 'default',
+      rtk: 'off',
+      instructions: 'project',
+      customInstructions: '',
+      mcp: 'off'
+    });
+    renderDraftVariants();
+    return;
+  }
+
+  const varDup = e.target.closest?.('[data-var-dup]');
+  if (varDup) {
+    syncDraftVariantsFromDom();
+    const idx = Number(varDup.dataset.varDup);
+    const copy = {
+      ...draftVariants[idx],
+      isBaseline: false,
+      label: `${draftVariants[idx].label} (2)`
+    };
+    draftVariants.splice(idx + 1, 0, copy);
+    renderDraftVariants();
+    return;
+  }
+
+  const varDel = e.target.closest?.('[data-var-del]');
+  if (varDel) {
+    syncDraftVariantsFromDom();
+    if (draftVariants.length <= 1) return;
+    const idx = Number(varDel.dataset.varDel);
+    draftVariants.splice(idx, 1);
+    if (!draftVariants.some((v) => v.isBaseline)) draftVariants[0].isBaseline = true;
+    renderDraftVariants();
+    return;
+  }
+
+  const cancelExp = e.target.closest?.('[data-exp-cancel]');
+  if (cancelExp) {
+    const id = cancelExp.dataset.expCancel;
+    void fetch(`/api/experiments/${encodeURIComponent(id)}/cancel`, { method: 'POST' }).then(() =>
+      loadExperiments()
+    );
+    return;
+  }
+
+  const rerunExp = e.target.closest?.('[data-exp-rerun]');
+  if (rerunExp) {
+    const id = rerunExp.dataset.expRerun;
+    void fetch(`/api/experiments/${encodeURIComponent(id)}/rerun`, { method: 'POST' }).then(() =>
+      loadExperiments()
+    );
+    return;
+  }
+
+  const cloneExp = e.target.closest?.('[data-exp-clone]');
+  if (cloneExp) {
+    const exp = expState.experiments.find((x) => x.id === cloneExp.dataset.expClone);
+    if (exp) openExpModal(exp);
+    return;
+  }
+
+  const judgeExp = e.target.closest?.('[data-exp-judge]');
+  if (judgeExp) {
+    const id = judgeExp.dataset.expJudge;
+    ui.judgingExpId = id;
+    render();
+    void (async () => {
+      try {
+        const exp = expState.experiments.find((x) => x.id === id);
+        const r = await fetch(`/api/experiments/${encodeURIComponent(id)}/judge`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            agent: exp?.judge?.agent || defaultAgent(),
+            model: exp?.judge?.model || ''
+          })
+        });
+        if (!r.ok) {
+          const err = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+          $('status').textContent = `Judge failed: ${err.error}`;
+        }
+        runDetailCache.clear();
+      } finally {
+        ui.judgingExpId = null;
+        await loadExperiments();
+      }
+    })();
+    return;
+  }
+
+  const delExp = e.target.closest?.('[data-exp-delete]');
+  if (delExp) {
+    const id = delExp.dataset.expDelete;
+    void fetch(`/api/experiments/${encodeURIComponent(id)}`, { method: 'DELETE' }).then(() => {
+      if (ui.selectedExpId === id) ui.selectedExpId = null;
+      return loadExperiments();
+    });
+    return;
+  }
+
+  const inspectRun = e.target.closest?.('[data-inspect-run]');
+  if (inspectRun) {
+    e.stopPropagation();
+    ui.drawerSessionId = null;
+    ui.drawerRunId = inspectRun.dataset.inspectRun;
+    ui.runDrawerTab = 'diff';
+    renderDrawer();
+    return;
+  }
+
+  const runTabBtn = e.target.closest?.('[data-run-tab]');
+  if (runTabBtn) {
+    ui.runDrawerTab = runTabBtn.dataset.runTab;
+    renderDrawer();
+    return;
+  }
+
+  const rateScoreBtn = e.target.closest?.('[data-rate-score]');
+  if (rateScoreBtn && ui.drawerRunId) {
+    const score = Number(rateScoreBtn.dataset.rateScore);
+    const notes = $('run-rate-notes')?.value ?? '';
+    void (async () => {
+      const r = await fetch(`/api/experiments/runs/${encodeURIComponent(ui.drawerRunId)}/rate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ humanScore: score, humanNotes: notes })
+      });
+      if (r.ok) {
+        const data = await r.json();
+        runDetailCache.set(ui.drawerRunId, data.run);
+        await loadExperiments();
+        renderDrawer();
+      }
+    })();
+    return;
+  }
+
+  const rateSaveBtn = e.target.closest?.('#run-rate-save');
+  if (rateSaveBtn && ui.drawerRunId) {
+    const cur = runDetailCache.get(ui.drawerRunId);
+    const notes = $('run-rate-notes')?.value ?? '';
+    void (async () => {
+      const r = await fetch(`/api/experiments/runs/${encodeURIComponent(ui.drawerRunId)}/rate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ humanScore: cur?.human_score ?? null, humanNotes: notes })
+      });
+      if (r.ok) {
+        const data = await r.json();
+        runDetailCache.set(ui.drawerRunId, data.run);
+        await loadExperiments();
+        renderDrawer();
+      }
+    })();
     return;
   }
 
@@ -1763,13 +3034,21 @@ document.addEventListener('click', (e) => {
 
   const xrayEl = e.target.closest?.('[data-xray]');
   if (xrayEl) {
+    ui.drawerRunId = null;
     ui.drawerSessionId = xrayEl.dataset.xray;
     renderDrawer();
   }
 });
 
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'session-search') {
+  if (e.target.classList?.contains('combo-search')) {
+    const id = e.target.closest('.combo')?.dataset.combo;
+    if (id && comboState[id]) {
+      comboState[id].query = e.target.value;
+      comboState[id].hi = 0;
+      renderComboList(id);
+    }
+  } else if (e.target.id === 'session-search') {
     ui.sessionSearch = e.target.value;
     const tbody = $('sessions-tbody');
     if (tbody) {
@@ -1790,15 +3069,103 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'hide-default-branches') {
     ui.hideDefaultBranches = e.target.checked;
     render();
+  } else if (e.target.id === 'manual-cross-model') {
+    ui.manualCrossModel = e.target.checked;
+    render();
+  } else if (e.target.name === 'judgeEnabled') {
+    $('exp-judge-fields').style.display = e.target.checked ? '' : 'none';
+  } else if (e.target.dataset?.vf === 'instructions' || e.target.dataset?.vf === 'isBaseline') {
+    syncDraftVariantsFromDom();
+    renderDraftVariants();
   }
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && ui.drawerSessionId && !$('edit').open) {
+  const openId = Object.keys(comboState).find((k) => comboState[k].open);
+  if (openId) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeCombo(openId, true);
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const entries = comboEntries(openId);
+      if (!entries.length) return;
+      const delta = e.key === 'ArrowDown' ? 1 : -1;
+      comboState[openId].hi = (comboState[openId].hi + delta + entries.length) % entries.length;
+      renderComboList(openId);
+      $(`${openId}-list`)?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (
+      e.key === 'Enter' &&
+      (e.target.classList?.contains('combo-search') || e.target.id === `${openId}-trigger`)
+    ) {
+      e.preventDefault();
+      const entries = comboEntries(openId);
+      const picked = entries[comboState[openId].hi];
+      if (picked) selectComboValue(openId, picked.value);
+      return;
+    }
+  }
+  if (
+    e.key === 'Escape' &&
+    (ui.drawerSessionId || ui.drawerRunId) &&
+    !$('edit').open &&
+    !$('exp-modal').open
+  ) {
     ui.drawerSessionId = null;
+    ui.drawerRunId = null;
     renderDrawer();
   }
 });
+
+$('expform').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  syncDraftVariantsFromDom();
+  const f = e.currentTarget;
+  const errEl = $('exp-form-error');
+  errEl.textContent = '';
+  const submitBtn = $('exp-submit');
+  submitBtn.disabled = true;
+  try {
+    const payload = {
+      name: f.elements.name.value,
+      repo: f.elements.repo.value,
+      baseRef: f.elements.baseRef.value || 'HEAD',
+      repeats: Number(f.elements.repeats.value) || 1,
+      timeoutSec: Number(f.elements.timeoutSec.value) || 600,
+      prompt: f.elements.prompt.value,
+      setupCmd: f.elements.setupCmd.value,
+      verifyCmd: f.elements.verifyCmd.value,
+      keepWorktrees: f.elements.keepWorktrees.checked,
+      variants: draftVariants.map((v, i) => ({ ...v, id: `v-${i + 1}` })),
+      judge: {
+        enabled: f.elements.judgeEnabled.checked,
+        agent: f.elements.judgeAgent.value,
+        model: f.elements.judgeModel.value
+      }
+    };
+    const r = await fetch('/api/experiments', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await r.json();
+    if (!r.ok) throw Error(data.error || `HTTP ${r.status}`);
+    ui.selectedExpId = data.experiment.id;
+    $('exp-modal').close();
+    await loadExperiments();
+    render();
+  } catch (err) {
+    errEl.textContent = err.message;
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
+
+$('exp-cancel').addEventListener('click', () => $('exp-modal').close());
 
 $('tagform').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1830,16 +3197,9 @@ $('tabs').addEventListener('click', (e) => {
   if (!b) return;
   ui.tab = b.dataset.tab;
   document.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('active', x === b));
+  if (ui.tab === 'experiments') void loadExperiments();
   render({ reveal: true });
 });
-
-for (const id of ['period', 'provider', 'project', 'branch', 'model']) {
-  $(id).addEventListener('change', () => {
-    if (id === 'period') ui.customDay = null;
-    connectStream();
-    render();
-  });
-}
 
 $('refresh').addEventListener('click', async () => {
   try {
@@ -1851,15 +3211,19 @@ $('refresh').addEventListener('click', async () => {
 });
 
 /* Boot */
-await load({ forceRender: true, reveal: true });
+await Promise.all([
+  load({ forceRender: true, reveal: true }),
+  loadExperiments({ includeCaps: true })
+]);
 connectStream();
 
 // Fallback poller when SSE is unavailable or old server instance is still running.
 let ticks = 0;
 setInterval(async () => {
-  if ($('edit').open || sseConnected) return;
+  if ($('edit').open || $('exp-modal').open || sseConnected) return;
   const live = isLiveView();
   if (!live && ++ticks % 3) return;
   if (live) await fetch('/api/refresh', { method: 'POST' }).catch(() => {});
   void load();
+  if (ui.tab === 'experiments') void loadExperiments();
 }, 5000);

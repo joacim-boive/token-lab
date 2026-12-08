@@ -1,0 +1,80 @@
+{
+  ".oxfmtrc.json": {
+    "mtime": 1796718423.986599,
+    "seen": 1796722757.563332,
+    "ast_hash": "27a0b47045dafc393bc1eb175cd19fe3",
+    "semantic_hash": "27a0b47045dafc393bc1eb175cd19fe3"
+  },
+  ".oxlintrc.json": {
+    "mtime": 1796718423.9865003,
+    "seen": 1796722757.563335,
+    "ast_hash": "2a4c226dd99ea280e9b3f46072919f21",
+    "semantic_hash": "2a4c226dd99ea280e9b3f46072919f21"
+  },
+  "bench.mjs": {
+    "mtime": 1796722561.8565068,
+    "seen": 1796722757.563336,
+    "ast_hash": "a5becb1834d8842b0f1be9a05a4a8fc5",
+    "semantic_hash": "a5becb1834d8842b0f1be9a05a4a8fc5"
+  },
+  "collector.mjs": {
+    "mtime": 1796718625.0364192,
+    "seen": 1796722757.5633368,
+    "ast_hash": "ccdcbf49edaab4f01b80ecf39eff48cf",
+    "semantic_hash": "ccdcbf49edaab4f01b80ecf39eff48cf"
+  },
+  "doctor.config.json": {
+    "mtime": 1796718423.986644,
+    "seen": 1796722757.5633368,
+    "ast_hash": "ca9516572e9d879f23f92bd4ace5dd19",
+    "semantic_hash": "ca9516572e9d879f23f92bd4ace5dd19"
+  },
+  "package.json": {
+    "mtime": 1796722508.3363082,
+    "seen": 1796722757.563338,
+    "ast_hash": "4f77f68d20d08c37f553d769006bb3c4",
+    "semantic_hash": "4f77f68d20d08c37f553d769006bb3c4"
+  },
+  "public/analytics.js": {
+    "mtime": 1796722561.8594046,
+    "seen": 1796722757.563339,
+    "ast_hash": "3fc23985c9dfa40aa01fc01b509702ba",
+    "semantic_hash": "3fc23985c9dfa40aa01fc01b509702ba"
+  },
+  "public/app.js": {
+    "mtime": 1796722633.7826192,
+    "seen": 1796722757.563339,
+    "ast_hash": "aaa12737faeb457c345fbaa8226db15b",
+    "semantic_hash": "aaa12737faeb457c345fbaa8226db15b"
+  },
+  "runner.mjs": {
+    "mtime": 1796722622.8995945,
+    "seen": 1796722757.56334,
+    "ast_hash": "768376d4e0b67f5f5210ca9c9a41a0dc",
+    "semantic_hash": "768376d4e0b67f5f5210ca9c9a41a0dc"
+  },
+  "server.mjs": {
+    "mtime": 1796722561.856738,
+    "seen": 1796722757.56334,
+    "ast_hash": "194d20af7b7acf5d3e72ce02671a9de9",
+    "semantic_hash": "194d20af7b7acf5d3e72ce02671a9de9"
+  },
+  "test/analytics.test.mjs": {
+    "mtime": 1796722561.8570423,
+    "seen": 1796722757.5633411,
+    "ast_hash": "4434c47a4f7c8503b96dc58d42076cfa",
+    "semantic_hash": "4434c47a4f7c8503b96dc58d42076cfa"
+  },
+  "test/collector.test.mjs": {
+    "mtime": 1796718625.035532,
+    "seen": 1796722757.563342,
+    "ast_hash": "c081510c379184d8d1898fe6c718678d",
+    "semantic_hash": "c081510c379184d8d1898fe6c718678d"
+  },
+  "test/runner.test.mjs": {
+    "mtime": 1796722561.8578384,
+    "seen": 1796722757.563342,
+    "ast_hash": "62180034b4a109bfde28d0e52ad46743",
+    "semantic_hash": "62180034b4a109bfde28d0e52ad46743"
+  }
+}

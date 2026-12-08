@@ -37,40 +37,158 @@
       </div>
 
       <section class="filters">
-        <label
-          >Period
-          <select id="period">
-            <option value="today">Today (live)</option>
-            <option value="7">Last 7 days</option>
-            <option value="30" selected>Last 30 days</option>
-            <option value="90">Last 90 days</option>
-            <option value="0">All time</option>
-          </select>
-        </label>
-        <label
-          >Provider
-          <select id="provider">
-            <option value="">All providers</option>
-          </select>
-        </label>
-        <label
-          >Project
-          <select id="project">
-            <option value="">All projects</option>
-          </select>
-        </label>
-        <label
-          >Branch
-          <select id="branch">
-            <option value="">All branches</option>
-          </select>
-        </label>
-        <label
-          >Model
-          <select id="model">
-            <option value="">All models</option>
-          </select>
-        </label>
+        <div class="filter-field">
+          <span class="filter-label" id="period-label">Period</span>
+          <div class="combo" data-combo="period">
+            <input type="hidden" id="period" value="30" />
+            <button
+              type="button"
+              class="combo-trigger"
+              id="period-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="period-popover"
+              aria-labelledby="period-label period-trigger"
+            >
+              Last 30 days
+            </button>
+            <div class="combo-popover" id="period-popover" hidden>
+              <div
+                class="combo-list"
+                id="period-list"
+                role="listbox"
+                aria-labelledby="period-label"
+              ></div>
+            </div>
+          </div>
+        </div>
+        <div class="filter-field">
+          <span class="filter-label" id="provider-label">Provider</span>
+          <div class="combo" data-combo="provider">
+            <input type="hidden" id="provider" value="" />
+            <button
+              type="button"
+              class="combo-trigger"
+              id="provider-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="provider-popover"
+              aria-labelledby="provider-label provider-trigger"
+            >
+              All providers
+            </button>
+            <div class="combo-popover" id="provider-popover" hidden>
+              <div
+                class="combo-list"
+                id="provider-list"
+                role="listbox"
+                aria-labelledby="provider-label"
+              ></div>
+            </div>
+          </div>
+        </div>
+        <div class="filter-field">
+          <span class="filter-label" id="project-label">Project</span>
+          <div class="combo" data-combo="project">
+            <input type="hidden" id="project" value="" />
+            <button
+              type="button"
+              class="combo-trigger"
+              id="project-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="project-popover"
+              aria-labelledby="project-label project-trigger"
+            >
+              All projects
+            </button>
+            <div class="combo-popover" id="project-popover" hidden>
+              <input
+                type="search"
+                class="combo-search"
+                id="project-search"
+                placeholder="Filter projects…"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Filter projects"
+              />
+              <div
+                class="combo-list"
+                id="project-list"
+                role="listbox"
+                aria-labelledby="project-label"
+              ></div>
+            </div>
+          </div>
+        </div>
+        <div class="filter-field">
+          <span class="filter-label" id="branch-label">Branch</span>
+          <div class="combo" data-combo="branch">
+            <input type="hidden" id="branch" value="" />
+            <button
+              type="button"
+              class="combo-trigger"
+              id="branch-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="branch-popover"
+              aria-labelledby="branch-label branch-trigger"
+            >
+              All branches
+            </button>
+            <div class="combo-popover" id="branch-popover" hidden>
+              <input
+                type="search"
+                class="combo-search"
+                id="branch-search-filter"
+                placeholder="Filter branches…"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Filter branches"
+              />
+              <div
+                class="combo-list"
+                id="branch-list"
+                role="listbox"
+                aria-labelledby="branch-label"
+              ></div>
+            </div>
+          </div>
+        </div>
+        <div class="filter-field">
+          <span class="filter-label" id="model-label">Model</span>
+          <div class="combo" data-combo="model">
+            <input type="hidden" id="model" value="" />
+            <button
+              type="button"
+              class="combo-trigger"
+              id="model-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="model-popover"
+              aria-labelledby="model-label model-trigger"
+            >
+              All models
+            </button>
+            <div class="combo-popover" id="model-popover" hidden>
+              <input
+                type="search"
+                class="combo-search"
+                id="model-search"
+                placeholder="Filter models…"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Filter models"
+              />
+              <div
+                class="combo-list"
+                id="model-list"
+                role="listbox"
+                aria-labelledby="model-label"
+              ></div>
+            </div>
+          </div>
+        </div>
       </section>
       <div id="active-chips" class="chips" hidden></div>
 
@@ -137,6 +255,124 @@
           <button class="primary" type="submit">Save</button>
         </div>
         <div id="formerror" role="alert"></div>
+      </form>
+    </dialog>
+
+    <dialog id="exp-modal" class="exp-modal">
+      <form id="expform">
+        <div class="exp-modal-head">
+          <div>
+            <h2>New A/B Experiment</h2>
+            <p class="muted">
+              Runs each variant sequentially in a clean detached <code>git worktree</code> pinned to
+              the same commit.
+            </p>
+          </div>
+          <div id="exp-caps-pills" class="exp-caps"></div>
+        </div>
+
+        <div class="exp-grid-2">
+          <label
+            >Experiment name
+            <input name="name" required placeholder="e.g. Fix parser edge case" />
+          </label>
+          <label
+            >Git repository path
+            <input name="repo" list="known-repos" required placeholder="/path/to/local/git/repo" />
+            <datalist id="known-repos"></datalist>
+          </label>
+        </div>
+
+        <div class="exp-grid-3">
+          <label
+            >Starting commit / ref
+            <input name="baseRef" value="HEAD" placeholder="HEAD or commit SHA" />
+          </label>
+          <label
+            >Repeats per variant
+            <input name="repeats" type="number" min="1" max="10" value="1" />
+          </label>
+          <label
+            >Timeout (seconds / run)
+            <input name="timeoutSec" type="number" min="15" max="3600" value="600" />
+          </label>
+        </div>
+
+        <label
+          >Task prompt
+          <textarea
+            name="prompt"
+            rows="4"
+            required
+            placeholder="Describe the exact coding task every variant will execute…"
+          ></textarea>
+        </label>
+
+        <div class="exp-grid-2">
+          <label
+            >Setup command (optional, excluded from timer)
+            <input name="setupCmd" placeholder="e.g. pnpm install --frozen-lockfile" />
+          </label>
+          <label
+            >Verification command (pass/fail check)
+            <input name="verifyCmd" placeholder="e.g. pnpm test && pnpm run lint" />
+          </label>
+        </div>
+
+        <div class="exp-section-head">
+          <h3>Variants to compare</h3>
+          <div class="exp-presets">
+            <span class="muted">Presets:</span>
+            <button type="button" class="mini-btn" data-exp-preset="rtk">
+              RTK Off / On / Ultra
+            </button>
+            <button type="button" class="mini-btn" data-exp-preset="models">Model A vs B</button>
+            <button type="button" class="mini-btn" data-exp-preset="effort">
+              Effort Low vs High
+            </button>
+            <button type="button" class="mini-btn" data-exp-preset="mcp">MCP Off vs Default</button>
+            <button type="button" class="mini-btn" data-exp-preset="style">
+              Instructions: None vs Caveman
+            </button>
+          </div>
+        </div>
+        <datalist id="known-models"></datalist>
+        <div id="exp-variants" class="exp-variants"></div>
+        <div style="margin-top: 8px">
+          <button type="button" id="exp-add-variant" class="mini-btn">+ Add variant</button>
+        </div>
+
+        <div class="exp-judge-box">
+          <label class="check" style="margin-top: 0">
+            <input type="checkbox" name="judgeEnabled" /> Enable blind LLM quality judge (1–5
+            rubric, read-only, separate token tracking)
+          </label>
+          <div class="exp-grid-2" id="exp-judge-fields">
+            <label
+              >Judge agent CLI
+              <select name="judgeAgent">
+                <option value="copilot">copilot</option>
+                <option value="claude">claude</option>
+                <option value="codex">codex</option>
+              </select>
+            </label>
+            <label
+              >Judge model (optional)
+              <input name="judgeModel" list="known-models" placeholder="e.g. claude-sonnet-4-6" />
+            </label>
+          </div>
+        </div>
+
+        <label class="check">
+          <input type="checkbox" name="keepWorktrees" /> Keep temporary worktrees on disk after runs
+          finish
+        </label>
+
+        <div class="actions">
+          <button type="button" id="exp-cancel">Cancel</button>
+          <button class="primary" type="submit" id="exp-submit">Start Experiment</button>
+        </div>
+        <div id="exp-form-error" role="alert"></div>
       </form>
     </dialog>
   </body>

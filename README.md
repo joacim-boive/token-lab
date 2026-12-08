@@ -11,7 +11,23 @@ npm start
 
 Open http://localhost:4317. It imports `~/.codex/sessions`, `~/.copilot/session-state`, and VS Code Copilot Chat (`workspaceStorage/*/chatSessions`) automatically and streams live updates over Server-Sent Events (`/api/events`), checking for changed logs every 15 seconds (every 3 seconds while **Today (live)** is open). Stop with Ctrl+C. `CODEX_HOME`, `CODEX_SESSIONS`, `COPILOT_HOME`, `COPILOT_SESSIONS`, `VSCODE_STORAGE`, `TOKEN_LAB_DATA`, and `PORT` environment variables override paths/port. SQLite data persists in `~/.token-lab/usage.sqlite`. The app listens only on 127.0.0.1. No source transcripts or prompt text are stored in the database; project paths, session IDs, session titles/branches, usage counters and optional configuration file hashes are stored locally (Session X-Ray reads prompt snippets and touched file paths on demand directly from local log files without saving them to SQLite). Imported sessions remain in the database even if the original logs are deleted. To reset, stop the app and back up/remove the database directory. Keep it private; do not commit it to Git.
 
-## First benchmark
+## Automated A/B Experiments (`Experiments` tab & `bench.mjs`)
+
+Run the same coding prompt across multiple configurations (agent CLI `copilot`/`claude`/`codex`, model, reasoning effort, RTK `off`/`on`/`ultra`, custom instructions, and MCP `off`/`default`) in isolated detached `git worktree`s pinned to one commit SHA:
+
+- **Web UI**: Open **Experiments** → click **+ New Experiment**, choose a preset (e.g. _RTK Off / On / Ultra_, _Model A vs B_, _Effort Low vs High_) or customize variants, set an optional setup command and verification command (e.g. `pnpm test`), and optionally enable the read-only blind LLM quality judge (`1–5` rubric). Live progress streams over SSE; click any run to inspect its `git diff`, verify log, judge breakdown, and add manual `1–5` ratings.
+- **CLI**: Run the exact same engine headlessly (saving into `~/.token-lab/usage.sqlite` so results appear in the UI immediately):
+
+```sh
+node bench.mjs caps
+node bench.mjs run ./experiment.json
+node bench.mjs list
+node bench.mjs show <experimentId>
+```
+
+Global hooks (such as `~/.claude/settings.json` or `~/.copilot/` hooks) are isolated so `"off"` baselines are not contaminated by RTK or MCP servers. Harness-injected files (`RTK.md`, `.github/hooks/rtk-rewrite.json`, etc.) are stripped before diff capture and verification.
+
+## First benchmark (manual session tagging)
 
 1. Run a small fixed coding task in a fresh Codex session with no optimisation, from a known commit. Record the model and reasoning level. Run acceptance tests and close the session.
 2. In Sessions, label it `Baseline`, give it a globally unique task ID (e.g. `battlecraft-physics-v1`), and select Passed or Failed. Only select Passed when acceptance tests pass.

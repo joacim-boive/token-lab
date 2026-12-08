@@ -12,6 +12,20 @@ import {
   previewSession,
   fingerprint
 } from './collector.mjs';
+import {
+  appendRepeatRound,
+  createExperimentRecord,
+  createExperimentRunner,
+  deleteExperiment,
+  getExperiment,
+  getExperimentRun,
+  initExperimentSchema,
+  listExperiments,
+  normalizeExperimentSpec,
+  rateExperimentRun,
+  resolveBaseCommit,
+  resolveBinaries
+} from './runner.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const vscodeDefault = () =>
@@ -30,6 +44,26 @@ const json = (res, x, status = 200) => {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(x));
 };
+
+async function readJsonBody(req, maxBytes = 64000) {
+  let body = '';
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > maxBytes) {
+      const err = new Error('Payload too large');
+      err.status = 413;
+      throw err;
+    }
+  }
+  if (!body.trim()) return {};
+  try {
+    return JSON.parse(body);
+  } catch {
+    const err = new Error('Invalid JSON body');
+    err.status = 400;
+    throw err;
+  }
+}
 
 async function* walkVscode(dir) {
   let list;
@@ -61,6 +95,8 @@ async function* walkVscode(dir) {
 
 export async function createApp({
   dataDir = process.env.TOKEN_LAB_DATA ?? path.join(os.homedir(), '.token-lab'),
+  runnerBins = {},
+  killGraceMs = 4000,
   sources = [
     {
       provider: 'codex',
@@ -106,7 +142,11 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
   } catch {}
   const uv = db.prepare('PRAGMA user_version').get()?.user_version ?? 0;
   if (uv < 3) {
-    db.exec('UPDATE sessions SET modified = -1; PRAGMA user_version = 3;');
+    db.exec('UPDATE sessions SET modified = -1;');
+  }
+  initExperimentSchema(db);
+  if (uv < 4) {
+    db.exec('PRAGMA user_version = 4;');
   }
 
   const saved = db.prepare('SELECT modified,size FROM sessions WHERE file=?');
@@ -129,6 +169,13 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
       }
     }
   }
+
+  const bins = resolveBinaries(runnerBins);
+  const expRunner = createExperimentRunner(db, {
+    emit: (ev) => broadcast('experiment', ev),
+    bins,
+    killGraceMs
+  });
 
   async function refresh() {
     if (scanning) return scan;
@@ -201,7 +248,12 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
       const host = req.headers.host ?? '';
       if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host))
         return json(res, { error: 'Local access only' }, 403);
-      if (req.method === 'POST' && req.headers.origin && req.headers.origin !== `http://${host}`)
+      if (
+        req.method !== 'GET' &&
+        req.method !== 'HEAD' &&
+        req.headers.origin &&
+        req.headers.origin !== `http://${host}`
+      )
         return json(res, { error: 'Invalid origin' }, 403);
 
       if (req.method === 'GET' && u.pathname === '/api/data') {
@@ -244,12 +296,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         return json(res, { ...scan, version });
       }
       if (req.method === 'POST' && u.pathname === '/api/tag') {
-        let body = '';
-        for await (const chunk of req) {
-          body += chunk;
-          if (body.length > 20000) return json(res, { error: 'Payload too large' }, 413);
-        }
-        const b = JSON.parse(body);
+        const b = await readJsonBody(req, 20000);
         const s = db.prepare('SELECT project FROM sessions WHERE id=?').get(b.id);
         if (!s) return json(res, { error: 'Unknown session' }, 404);
         const old = db.prepare('SELECT revision FROM tags WHERE id=?').get(b.id);
@@ -272,6 +319,91 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         version++;
         broadcast('update', { version, changed: 1, scan: { ...scan, scanning, source } });
         return json(res, { ok: true, version });
+      }
+      if (req.method === 'GET' && u.pathname === '/api/experiments/capabilities') {
+        return json(res, await expRunner.capabilities());
+      }
+      if (req.method === 'GET' && u.pathname === '/api/experiments') {
+        return json(res, {
+          experiments: listExperiments(db),
+          activeId: expRunner.activeId()
+        });
+      }
+      if (req.method === 'POST' && u.pathname === '/api/experiments') {
+        const raw = await readJsonBody(req, 128000);
+        let spec;
+        let baseSha;
+        try {
+          spec = normalizeExperimentSpec(raw);
+          baseSha = await resolveBaseCommit(spec.repo, spec.baseRef, bins.git);
+        } catch (err) {
+          return json(res, { error: err.message }, 400);
+        }
+        const exp = createExperimentRecord(db, spec, baseSha);
+        broadcast('experiment', { kind: 'experiment_created', experimentId: exp.id });
+        void expRunner.enqueue(exp.id);
+        return json(res, { experiment: exp }, 201);
+      }
+      const runRateMatch = /^\/api\/experiments\/runs\/([^/]+)\/rate$/.exec(u.pathname);
+      if (req.method === 'POST' && runRateMatch) {
+        const b = await readJsonBody(req, 20000);
+        const runId = decodeURIComponent(runRateMatch[1]);
+        const updated = rateExperimentRun(db, runId, {
+          humanScore: b.humanScore,
+          humanNotes: b.humanNotes
+        });
+        if (!updated) return json(res, { error: 'Unknown run' }, 404);
+        broadcast('experiment', {
+          kind: 'run_rated',
+          experimentId: updated.experiment_id,
+          runId: updated.id
+        });
+        return json(res, { run: updated });
+      }
+      const runGetMatch = /^\/api\/experiments\/runs\/([^/]+)$/.exec(u.pathname);
+      if (req.method === 'GET' && runGetMatch) {
+        const run = getExperimentRun(db, decodeURIComponent(runGetMatch[1]));
+        if (!run) return json(res, { error: 'Unknown run' }, 404);
+        return json(res, { run });
+      }
+      const expActionMatch = /^\/api\/experiments\/([^/]+)\/(cancel|rerun|judge)$/.exec(u.pathname);
+      if (req.method === 'POST' && expActionMatch) {
+        const expId = decodeURIComponent(expActionMatch[1]);
+        const action = expActionMatch[2];
+        if (!getExperiment(db, expId)) return json(res, { error: 'Unknown experiment' }, 404);
+        if (action === 'cancel') {
+          const cancelled = await expRunner.cancel(expId);
+          return json(res, { ok: true, cancelled });
+        }
+        if (action === 'rerun') {
+          const exp = appendRepeatRound(db, expId);
+          broadcast('experiment', { kind: 'experiment_queued', experimentId: expId });
+          void expRunner.enqueue(expId);
+          return json(res, { experiment: exp });
+        }
+        const b = await readJsonBody(req, 20000);
+        try {
+          const results = await expRunner.judgeExperiment(expId, b);
+          return json(res, { ok: true, results });
+        } catch (err) {
+          return json(res, { error: err.message }, 400);
+        }
+      }
+      const expIdMatch = /^\/api\/experiments\/([^/]+)$/.exec(u.pathname);
+      if (expIdMatch) {
+        const expId = decodeURIComponent(expIdMatch[1]);
+        if (req.method === 'GET') {
+          const exp = getExperiment(db, expId);
+          if (!exp) return json(res, { error: 'Unknown experiment' }, 404);
+          return json(res, { experiment: exp, activeId: expRunner.activeId() });
+        }
+        if (req.method === 'DELETE') {
+          await expRunner.cancel(expId);
+          const ok = deleteExperiment(db, expId);
+          if (!ok) return json(res, { error: 'Unknown experiment' }, 404);
+          broadcast('experiment', { kind: 'experiment_deleted', experimentId: expId });
+          return json(res, { ok: true });
+        }
       }
       if (req.method === 'GET' && u.pathname === '/favicon.ico') {
         const icon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#13181c"/><circle cx="16" cy="16" r="7" fill="#8fe8ad"/></svg>`;
@@ -297,7 +429,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
       }
       return json(res, { error: 'Not found' }, 404);
     } catch (e) {
-      json(res, { error: e.message }, 500);
+      json(res, { error: e.message }, e.status || 500);
     }
   });
 
@@ -320,9 +452,10 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
   }, 25000);
   pingTimer.unref();
 
-  function close() {
+  async function close() {
     clearInterval(pollTimer);
     clearInterval(pingTimer);
+    await expRunner.close();
     for (const c of sseClients) {
       try {
         c.res.end();
@@ -333,7 +466,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
     return new Promise((resolve) => server.close(() => resolve()));
   }
 
-  return { server, refresh, close, source, sseClients };
+  return { server, refresh, close, source, sseClients, runner: expRunner };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

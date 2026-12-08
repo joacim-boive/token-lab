@@ -49,6 +49,18 @@ export function projectName(p) {
   return parts.at(-1) || p;
 }
 
+export function filterOptions(items, query, format = (x) => x) {
+  const q = String(query || '')
+    .trim()
+    .toLowerCase();
+  if (!q) return items;
+  const terms = q.split(/\s+/);
+  return items.filter((item) => {
+    const hay = `${item} ${format(item)}`.toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  });
+}
+
 export function modelPricing(model) {
   const name = String(model || '');
   for (const r of RATE_RULES) {
@@ -1149,4 +1161,291 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
 
   insights.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9));
   return insights;
+}
+
+const COMPLETED_RUN_STATUSES = new Set(['done', 'failed', 'timeout']);
+
+function mean(values) {
+  if (!values.length) return null;
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+function ratioDelta(val, base) {
+  if (!Number.isFinite(val) || !Number.isFinite(base) || base <= 0) return null;
+  return (val / base - 1) * 100;
+}
+
+export function runPassed(run, experiment = null) {
+  if (!run || run.status !== 'done') return false;
+  const hasVerify = Boolean(String(experiment?.verify_cmd ?? experiment?.verifyCmd ?? '').trim());
+  if (hasVerify) return run.verify_exit_code === 0;
+  return run.verify_exit_code == null || run.verify_exit_code === 0;
+}
+
+export function computeExperimentSummary(experiment, runs = []) {
+  const configuredVariants = Array.isArray(experiment?.variants)
+    ? experiment.variants
+    : typeof experiment?.variants_json === 'string'
+      ? JSON.parse(experiment.variants_json || '[]')
+      : [];
+
+  const order = new Map();
+  for (let i = 0; i < configuredVariants.length; i++) {
+    order.set(configuredVariants[i].id, i);
+  }
+
+  const byVariant = new Map();
+  for (const v of configuredVariants) {
+    byVariant.set(v.id, {
+      variantId: v.id,
+      label: v.label || v.id,
+      isBaseline: Boolean(v.isBaseline),
+      config: v,
+      runs: []
+    });
+  }
+  for (const r of runs) {
+    const vid = r.variant_id || r.variantId;
+    let bucket = byVariant.get(vid);
+    if (!bucket) {
+      const cfg =
+        r.config && typeof r.config === 'object'
+          ? r.config
+          : typeof r.config_json === 'string'
+            ? JSON.parse(r.config_json || '{}')
+            : {};
+      bucket = {
+        variantId: vid,
+        label: r.variant_label || cfg.label || vid,
+        isBaseline: Boolean(r.is_baseline || cfg.isBaseline),
+        config: cfg,
+        runs: []
+      };
+      byVariant.set(vid, bucket);
+    }
+    bucket.runs.push(r);
+  }
+
+  const variants = [...byVariant.values()]
+    .toSorted((a, b) => (order.get(a.variantId) ?? 9999) - (order.get(b.variantId) ?? 9999))
+    .map((bucket) => {
+      const sortedRuns = bucket.runs.toSorted(
+        (a, b) => (a.repeat_index ?? 0) - (b.repeat_index ?? 0)
+      );
+      const completed = sortedRuns.filter((r) => COMPLETED_RUN_STATUSES.has(r.status));
+      const passed = completed.filter((r) => runPassed(r, experiment));
+      const durations = completed
+        .map((r) => r.duration_ms)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const firstTokens = completed
+        .map((r) => r.first_token_ms)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const totals = completed
+        .map((r) => r.total_tokens)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const inputs = completed
+        .map((r) => r.input_tokens)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const cacheds = completed
+        .map((r) => r.cached_tokens)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const outputs = completed
+        .map((r) => r.output_tokens)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const reasonings = completed
+        .map((r) => r.reasoning_tokens)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const costs = completed
+        .map((r) => r.est_cost_usd)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const turns = completed.map((r) => r.turns).filter((x) => Number.isFinite(x) && x >= 0);
+      const toolCalls = completed
+        .map((r) => r.tool_calls)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const tokPerSecs = completed
+        .filter((r) => Number.isFinite(r.duration_ms) && r.duration_ms > 0 && r.output_tokens > 0)
+        .map((r) => r.output_tokens / (r.duration_ms / 1000));
+      const diffFiles = completed
+        .map((r) => r.diff_files)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const diffAdded = completed
+        .map((r) => r.diff_added)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const diffDeleted = completed
+        .map((r) => r.diff_deleted)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+
+      const rtkParsed = completed
+        .map((r) => {
+          if (r.rtk_stats && typeof r.rtk_stats === 'object') return r.rtk_stats;
+          if (typeof r.rtk_stats_json === 'string' && r.rtk_stats_json) {
+            try {
+              return JSON.parse(r.rtk_stats_json);
+            } catch {
+              return null;
+            }
+          }
+          return null;
+        })
+        .filter(Boolean);
+      const rtkSavedTokens = median(
+        rtkParsed.map((x) => x.savedTokens).filter((n) => Number.isFinite(n) && n >= 0)
+      );
+      const rtkSavedPct = median(
+        rtkParsed.map((x) => x.savingsPct).filter((n) => Number.isFinite(n) && n >= 0)
+      );
+      const rtkCommands = median(
+        rtkParsed.map((x) => x.commands).filter((n) => Number.isFinite(n) && n >= 0)
+      );
+
+      const judgeScores = sortedRuns
+        .map((r) => r.judge_score)
+        .filter((x) => Number.isFinite(x) && x > 0);
+      const humanScores = sortedRuns
+        .map((r) => r.human_score)
+        .filter((x) => Number.isFinite(x) && x > 0);
+
+      const totalTokensSum = totals.reduce((a, b) => a + b, 0);
+      const totalCostSum = costs.reduce((a, b) => a + b, 0);
+      const inputSum = inputs.reduce((a, b) => a + b, 0);
+      const cachedSum = cacheds.reduce((a, b) => a + b, 0);
+
+      return {
+        variantId: bucket.variantId,
+        label: bucket.label,
+        isBaseline: bucket.isBaseline,
+        config: bucket.config,
+        totalRuns: sortedRuns.length,
+        completedRuns: completed.length,
+        passedRuns: passed.length,
+        failedRuns: completed.length - passed.length,
+        runningRuns: sortedRuns.filter((r) => r.status === 'running').length,
+        passRate: completed.length ? (passed.length / completed.length) * 100 : null,
+        medianDurationMs: median(durations),
+        minDurationMs: durations.length ? Math.min(...durations) : null,
+        maxDurationMs: durations.length ? Math.max(...durations) : null,
+        medianFirstTokenMs: median(firstTokens),
+        medianTurns: median(turns),
+        medianToolCalls: median(toolCalls),
+        medianTokPerSec: median(tokPerSecs),
+        medianTokens: median(totals),
+        minTokens: totals.length ? Math.min(...totals) : null,
+        maxTokens: totals.length ? Math.max(...totals) : null,
+        medianInput: median(inputs),
+        medianCached: median(cacheds),
+        medianOutput: median(outputs),
+        medianReasoning: median(reasonings),
+        cacheRate: inputSum ? (cachedSum / inputSum) * 100 : 0,
+        tokensPerSuccess: passed.length ? totalTokensSum / passed.length : null,
+        medianCostUsd: median(costs),
+        costPerSuccess: passed.length && costs.length ? totalCostSum / passed.length : null,
+        rtkSavedTokens,
+        rtkSavedPct,
+        rtkCommands,
+        medianDiffFiles: median(diffFiles),
+        medianDiffAdded: median(diffAdded),
+        medianDiffDeleted: median(diffDeleted),
+        judgeScore: mean(judgeScores),
+        humanScore: mean(humanScores),
+        runs: sortedRuns
+      };
+    });
+
+  const baseline =
+    variants.find((v) => v.isBaseline) ||
+    variants.find((v) => v.label.toLowerCase() === 'baseline') ||
+    variants[0] ||
+    null;
+
+  for (const v of variants) {
+    const isRef = baseline && v.variantId === baseline.variantId;
+    v.isEffectiveBaseline = Boolean(isRef);
+    v.deltaDurationPct = isRef ? 0 : ratioDelta(v.medianDurationMs, baseline?.medianDurationMs);
+    v.deltaTokensPct = isRef ? 0 : ratioDelta(v.medianTokens, baseline?.medianTokens);
+    v.deltaTokensPerSuccessPct = isRef
+      ? 0
+      : ratioDelta(v.tokensPerSuccess, baseline?.tokensPerSuccess);
+    v.deltaCostPct = isRef ? 0 : ratioDelta(v.medianCostUsd, baseline?.medianCostUsd);
+    v.deltaJudge = isRef
+      ? 0
+      : v.judgeScore != null && baseline?.judgeScore != null
+        ? v.judgeScore - baseline.judgeScore
+        : null;
+    v.deltaHuman = isRef
+      ? 0
+      : v.humanScore != null && baseline?.humanScore != null
+        ? v.humanScore - baseline.humanScore
+        : null;
+  }
+
+  return {
+    variants,
+    baselineId: baseline?.variantId ?? null,
+    totalRuns: runs.length,
+    completedRuns: runs.filter((r) => COMPLETED_RUN_STATUSES.has(r.status)).length,
+    passedRuns: runs.filter((r) => runPassed(r, experiment)).length,
+    runningRuns: runs.filter((r) => r.status === 'running').length
+  };
+}
+
+export function computeManualCohorts(sessions, { crossModel = false } = {}) {
+  const eligible = sessions.filter(
+    (s) => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome)
+  );
+  const grouped = Map.groupBy(eligible, (s) =>
+    crossModel ? JSON.stringify([s.task]) : JSON.stringify([s.task, modelOf(s)])
+  );
+
+  return [...grouped.values()].map((ss) => {
+    const task = ss[0].task;
+    const models = [...new Set(ss.map((s) => modelOf(s)))].toSorted();
+    const projects = [...new Set(ss.map((s) => projectName(s.project)))];
+    const stratGroups = Map.groupBy(ss, (s) =>
+      crossModel ? `${s.strategy} · ${modelOf(s)}` : s.strategy
+    );
+    const stats = [...stratGroups].map(([name, rs]) => {
+      const totals = rs.map((s) => sumEvents(s.events).total);
+      const costs = rs.map((s) => sumEvents(s.events).cost);
+      const durations = rs
+        .map((s) => {
+          const times = (s.events || []).map((e) => e.time).filter(Number.isFinite);
+          if (!times.length) return null;
+          const start =
+            Number.isFinite(s.started) && s.started > 0 ? s.started : Math.min(...times);
+          return Math.max(0, Math.max(...times) - start);
+        })
+        .filter((d) => d !== null);
+      const passed = rs.filter((s) => s.outcome === 'pass').length;
+      return {
+        name,
+        strategy: rs[0].strategy,
+        model: modelOf(rs[0]),
+        n: rs.length,
+        passed,
+        med: median(totals),
+        min: Math.min(...totals),
+        max: Math.max(...totals),
+        medCost: median(costs),
+        medDurationMs: median(durations),
+        per: passed ? totals.reduce((a, b) => a + b, 0) / passed : null
+      };
+    });
+    const baseline =
+      stats.find((x) => x.strategy.toLowerCase() === 'baseline') ||
+      stats.find((x) => x.name.toLowerCase() === 'baseline') ||
+      null;
+    for (const x of stats) {
+      x.deltaPct = baseline?.per && x.per !== null ? (x.per / baseline.per - 1) * 100 : null;
+      x.deltaDurationPct = ratioDelta(x.medDurationMs, baseline?.medDurationMs);
+    }
+    return {
+      task,
+      modelLabel: crossModel
+        ? `${models.length} model${models.length === 1 ? '' : 's'}`
+        : models[0],
+      models,
+      projectLabel: projects.join(' · '),
+      stats
+    };
+  });
 }

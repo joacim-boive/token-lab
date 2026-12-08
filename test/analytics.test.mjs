@@ -6,6 +6,8 @@ import path from 'node:path';
 import http from 'node:http';
 import {
   selectData,
+  projectName,
+  filterOptions,
   computeKpis,
   computeBreakdowns,
   computeBranchCosts,
@@ -15,6 +17,8 @@ import {
   computeSessionXray,
   computeRecentFeed,
   computeInsights,
+  computeExperimentSummary,
+  computeManualCohorts,
   buildTimeSeries,
   localDateKey
 } from '../public/analytics.js';
@@ -425,6 +429,21 @@ test('branch feature costs, branch filter and per-prompt cost attribution', () =
   assert.ok(Math.abs(attr.items[0].cost + attr.items[1].cost - attr.sessionCost) < 1e-9);
 });
 
+test('filterOptions matches case-insensitive multi-term queries against raw and formatted labels', () => {
+  const branches = ['main', 'feat/auth-refresh', 'fix/token-filter', 'chore/deps'];
+  assert.deepEqual(filterOptions(branches, ''), branches);
+  assert.deepEqual(filterOptions(branches, '  AUTH feat '), ['feat/auth-refresh']);
+  assert.deepEqual(filterOptions(branches, 'nope'), []);
+
+  const projects = ['/Users/dev/Repos/token-lab', '/Users/dev/Work/billing-api'];
+  assert.deepEqual(filterOptions(projects, 'token lab', projectName), [
+    '/Users/dev/Repos/token-lab'
+  ]);
+  assert.deepEqual(filterOptions(projects, 'work api', projectName), [
+    '/Users/dev/Work/billing-api'
+  ]);
+});
+
 test('server serves /analytics.js and streams SSE ready + update on log change', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'token-lab-srv-'));
   const dataDir = path.join(dir, 'data');
@@ -547,4 +566,156 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
     await app.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('computeExperimentSummary aggregates speed, tokens/success, RTK savings and quality deltas', () => {
+  const experiment = {
+    id: 'exp-1',
+    verify_cmd: 'pnpm test',
+    variants: [
+      { id: 'v-base', label: 'Baseline', isBaseline: true, agent: 'copilot', model: 'gpt-5.4' },
+      { id: 'v-rtk', label: 'With RTK', isBaseline: false, agent: 'copilot', model: 'gpt-5.4' },
+      { id: 'v-fail', label: 'Cheap Mini', isBaseline: false, agent: 'claude', model: 'haiku' }
+    ]
+  };
+  const runs = [
+    {
+      id: 'r1',
+      variant_id: 'v-base',
+      repeat_index: 0,
+      status: 'done',
+      duration_ms: 40000,
+      first_token_ms: 1200,
+      input_tokens: 80000,
+      cached_tokens: 40000,
+      output_tokens: 20000,
+      reasoning_tokens: 5000,
+      total_tokens: 100000,
+      est_cost_usd: 0.4,
+      turns: 4,
+      tool_calls: 8,
+      verify_exit_code: 0,
+      diff_files: 2,
+      diff_added: 40,
+      diff_deleted: 10,
+      judge_score: 4.0,
+      human_score: 4
+    },
+    {
+      id: 'r2',
+      variant_id: 'v-rtk',
+      repeat_index: 0,
+      status: 'done',
+      duration_ms: 30000,
+      first_token_ms: 1000,
+      input_tokens: 50000,
+      cached_tokens: 30000,
+      output_tokens: 10000,
+      reasoning_tokens: 2000,
+      total_tokens: 60000,
+      est_cost_usd: 0.24,
+      turns: 3,
+      tool_calls: 7,
+      rtk_stats_json: JSON.stringify({ commands: 6, savedTokens: 18000, savingsPct: 68.5 }),
+      verify_exit_code: 0,
+      diff_files: 2,
+      diff_added: 36,
+      diff_deleted: 10,
+      judge_score: 4.5,
+      human_score: 5
+    },
+    {
+      id: 'r3',
+      variant_id: 'v-fail',
+      repeat_index: 0,
+      status: 'done',
+      duration_ms: 20000,
+      total_tokens: 30000,
+      input_tokens: 25000,
+      cached_tokens: 0,
+      output_tokens: 5000,
+      est_cost_usd: 0.05,
+      verify_exit_code: 1,
+      judge_score: 2.0
+    },
+    {
+      id: 'r4',
+      variant_id: 'v-fail',
+      repeat_index: 1,
+      status: 'done',
+      duration_ms: 25000,
+      total_tokens: 30000,
+      input_tokens: 25000,
+      cached_tokens: 0,
+      output_tokens: 5000,
+      est_cost_usd: 0.05,
+      verify_exit_code: 0,
+      judge_score: 3.0
+    }
+  ];
+
+  const sum = computeExperimentSummary(experiment, runs);
+  assert.equal(sum.baselineId, 'v-base');
+  assert.equal(sum.passedRuns, 3);
+  assert.equal(sum.completedRuns, 4);
+
+  const [base, rtk, failVar] = sum.variants;
+  assert.equal(base.tokensPerSuccess, 100000);
+  assert.equal(rtk.tokensPerSuccess, 60000);
+  assert.equal(Math.round(rtk.deltaTokensPerSuccessPct), -40);
+  assert.equal(Math.round(rtk.deltaDurationPct), -25);
+  assert.equal(rtk.rtkSavedTokens, 18000);
+  assert.equal(rtk.deltaJudge, 0.5);
+  assert.equal(rtk.deltaHuman, 1);
+
+  // Failed run's tokens are charged to the variant's tokens/success.
+  assert.equal(failVar.passedRuns, 1);
+  assert.equal(failVar.completedRuns, 2);
+  assert.equal(failVar.tokensPerSuccess, 60000);
+  assert.equal(failVar.judgeScore, 2.5);
+});
+
+test('computeManualCohorts supports isolated-model and cross-model grouping', () => {
+  const t0 = new Date('2026-12-08T10:00:00Z').getTime();
+  const sessions = [
+    {
+      id: 'm1',
+      project: '/repos/app',
+      started: t0,
+      task: 'fix-parser',
+      strategy: 'Baseline',
+      outcome: 'pass',
+      events: [
+        { time: t0 + 30000, model: 'gpt-5.4', input: 40000, cached: 0, output: 2000, reasoning: 0 }
+      ]
+    },
+    {
+      id: 'm2',
+      project: '/repos/app',
+      started: t0,
+      task: 'fix-parser',
+      strategy: 'Baseline',
+      outcome: 'pass',
+      events: [
+        {
+          time: t0 + 20000,
+          model: 'claude-sonnet-4-6',
+          input: 20000,
+          cached: 0,
+          output: 1000,
+          reasoning: 0
+        }
+      ]
+    }
+  ];
+
+  const perModel = computeManualCohorts(sessions, { crossModel: false });
+  assert.equal(perModel.length, 2);
+
+  const cross = computeManualCohorts(sessions, { crossModel: true });
+  assert.equal(cross.length, 1);
+  assert.equal(cross[0].stats.length, 2);
+  assert.equal(cross[0].stats[0].medDurationMs, 30000);
+  assert.equal(cross[0].stats[1].medDurationMs, 20000);
+  assert.ok(cross[0].stats[1].deltaPct < 0);
 });

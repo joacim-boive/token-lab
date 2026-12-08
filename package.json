@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
+    "bench": "node bench.mjs",
     "test": "node --test",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
