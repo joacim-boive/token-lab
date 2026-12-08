@@ -1,0 +1,890 @@
+const DAY_MS = 86400000;
+const SLOT_MS = 15 * 60 * 1000;
+const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
+
+// Approximate public API-equivalent reference pricing ($ per 1M tokens) for orientation only.
+const RATE_RULES = [
+  { match: /opus/i, in: 5.0, cache: 0.5, out: 25.0 },
+  { match: /sonnet/i, in: 3.0, cache: 0.3, out: 15.0 },
+  { match: /haiku/i, in: 1.0, cache: 0.1, out: 5.0 },
+  { match: /flash|mini|nano/i, in: 0.25, cache: 0.025, out: 1.0 },
+  { match: /gemini/i, in: 1.25, cache: 0.125, out: 10.0 },
+  { match: /grok/i, in: 3.0, cache: 0.3, out: 15.0 },
+  { match: /mai/i, in: 1.5, cache: 0.15, out: 6.0 },
+  { match: /gpt|codex|o[134]/i, in: 2.5, cache: 0.25, out: 10.0 }
+];
+const DEFAULT_RATE = { in: 2.5, cache: 0.25, out: 10.0 };
+
+export const pad2 = n => String(n).padStart(2, '0');
+
+export function localDateKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+export function startOfLocalDay(ms) {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+export function parseLocalDateKey(dayStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayStr || '');
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+  return Number.isFinite(d.getTime()) ? d.getTime() : null;
+}
+
+export function projectName(p) {
+  if (!p || p === 'unknown') return 'unknown';
+  const parts = String(p).replace(/[\\/]+$/, '').split(/[\\/]/);
+  return parts.at(-1) || p;
+}
+
+export function modelPricing(model) {
+  const name = String(model || '');
+  for (const r of RATE_RULES) {
+    if (r.match.test(name)) return r;
+  }
+  return DEFAULT_RATE;
+}
+
+export function eventCost(e) {
+  const rate = modelPricing(e.model);
+  const input = e.input || 0;
+  const cached = Math.min(input, e.cached || 0);
+  const uncached = Math.max(0, input - cached);
+  const output = e.output || 0;
+  const cost = (uncached * rate.in + cached * rate.cache + output * rate.out) / 1e6;
+  const saved = (cached * Math.max(0, rate.in - rate.cache)) / 1e6;
+  return { cost, saved };
+}
+
+export function sumEvents(events) {
+  let input = 0, cached = 0, uncached = 0, output = 0, visibleOutput = 0, reasoning = 0, cost = 0, cacheSaved = 0;
+  for (const e of events) {
+    const inp = e.input || 0;
+    const c = Math.min(inp, e.cached || 0);
+    const out = e.output || 0;
+    const r = Math.min(out, e.reasoning || 0);
+    input += inp;
+    cached += c;
+    uncached += inp - c;
+    output += out;
+    reasoning += r;
+    visibleOutput += out - r;
+    const ec = eventCost(e);
+    cost += ec.cost;
+    cacheSaved += ec.saved;
+  }
+  const total = input + output;
+  return {
+    input,
+    cached,
+    uncached,
+    output,
+    visibleOutput,
+    reasoning,
+    total,
+    cost,
+    cacheSaved,
+    cacheRate: input ? (cached / input) * 100 : 0,
+    reasoningRate: output ? (reasoning / output) * 100 : 0,
+    count: events.length
+  };
+}
+
+export function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export function modelOf(session) {
+  return [...new Set((session.events || []).map(e => e.model))].sort().join(' + ') || 'unknown';
+}
+
+export function periodBounds(period, now = Date.now(), customDay = null) {
+  if (customDay) {
+    const start = parseLocalDateKey(customDay);
+    if (start !== null) {
+      const isSameDay = localDateKey(now) === customDay;
+      const end = isSameDay ? Infinity : start + DAY_MS - 1;
+      return {
+        start,
+        end,
+        prevStart: start - DAY_MS,
+        prevEnd: isSameDay ? now - DAY_MS : start,
+        intraday: true,
+        isLive: isSameDay,
+        customDay,
+        compareLabel: isSameDay ? 'vs yesterday (same time)' : 'vs prior day'
+      };
+    }
+  }
+  if (period === 'today') {
+    const start = startOfLocalDay(now);
+    return {
+      start,
+      end: Infinity,
+      prevStart: start - DAY_MS,
+      prevEnd: now - DAY_MS,
+      intraday: true,
+      isLive: true,
+      customDay: null,
+      compareLabel: 'vs yesterday (same time)'
+    };
+  }
+  const days = Number(period);
+  if (days > 0) {
+    const start = now - days * DAY_MS;
+    return {
+      start,
+      end: Infinity,
+      prevStart: start - days * DAY_MS,
+      prevEnd: start,
+      intraday: false,
+      isLive: false,
+      customDay: null,
+      compareLabel: `vs prior ${days}d`
+    };
+  }
+  return {
+    start: 0,
+    end: Infinity,
+    prevStart: null,
+    prevEnd: null,
+    intraday: false,
+    isLive: false,
+    customDay: null,
+    compareLabel: null
+  };
+}
+
+function scaledTurns(session, subsetLen) {
+  const totalEv = session.events?.length || 0;
+  const rawTurns = session.turns || totalEv;
+  if (!subsetLen) return 0;
+  if (!totalEv || subsetLen >= totalEv) return rawTurns;
+  return Math.max(1, Math.round(rawTurns * (subsetLen / totalEv)));
+}
+
+export function selectData(sessions, { period = '30', provider = '', project = '', model = '', customDay = null } = {}, now = Date.now()) {
+  const bounds = periodBounds(period, now, customDay);
+  const visibleSessions = [];
+  const prevSessions = [];
+  const scopedSessions = [];
+  const events = [];
+  const prevEvents = [];
+  const scopedEvents = [];
+
+  for (const s of sessions) {
+    const prov = s.provider || 'codex';
+    if (provider && prov !== provider) continue;
+    if (project && s.project !== project) continue;
+
+    const scoped = [];
+    const vis = [];
+    const prev = [];
+    for (const e of s.events || []) {
+      if (model && e.model !== model) continue;
+      scoped.push(e);
+      if (e.time >= bounds.start && e.time <= bounds.end) vis.push(e);
+      else if (bounds.prevStart !== null && e.time >= bounds.prevStart && e.time < bounds.prevEnd) prev.push(e);
+    }
+    if (scoped.length) {
+      scopedSessions.push({ ...s, visible: scoped });
+      for (const e of scoped) scopedEvents.push(e);
+    }
+    if (vis.length) {
+      const visibleStats = sumEvents(vis);
+      const visibleTurns = scaledTurns(s, vis.length);
+      const lastEventTime = vis.reduce((m, e) => (e.time > m ? e.time : m), 0);
+      visibleSessions.push({ ...s, visible: vis, visibleStats, visibleTurns, lastEventTime });
+      for (const e of vis) events.push(e);
+    }
+    if (prev.length) {
+      prevSessions.push({ ...s, visible: prev, visibleTurns: scaledTurns(s, prev.length) });
+      for (const e of prev) prevEvents.push(e);
+    }
+  }
+
+  return { sessions: visibleSessions, events, prevSessions, prevEvents, scopedSessions, scopedEvents, bounds };
+}
+
+export function buildTimeSeries(events, bounds, now = Date.now()) {
+  const map = new Map();
+  if (bounds.intraday) {
+    const dayStart = bounds.start;
+    const endSlot = bounds.isLive
+      ? Math.min(95, Math.floor((Math.max(dayStart, now) - dayStart) / SLOT_MS))
+      : 95;
+    for (let i = 0; i <= endSlot; i++) {
+      const h = Math.floor(i / 4);
+      const m = (i % 4) * 15;
+      const key = `${pad2(h)}:${pad2(m)}`;
+      map.set(key, { key, label: key, start: dayStart + i * SLOT_MS, events: [] });
+    }
+    for (const e of events) {
+      const idx = Math.max(0, Math.min(95, Math.floor((e.time - dayStart) / SLOT_MS)));
+      const key = `${pad2(Math.floor(idx / 4))}:${pad2((idx % 4) * 15)}`;
+      if (!map.has(key)) map.set(key, { key, label: key, start: dayStart + idx * SLOT_MS, events: [] });
+      map.get(key).events.push(e);
+    }
+  } else {
+    for (const e of events) {
+      const key = localDateKey(e.time);
+      if (!map.has(key)) map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
+      map.get(key).events.push(e);
+    }
+    const keys = [...map.keys()].sort();
+    if (keys.length) {
+      const d = new Date(keys[0] + 'T12:00:00');
+      const end = new Date(keys.at(-1) + 'T12:00:00');
+      for (let i = 0; d <= end && i < 2000; i++, d.setDate(d.getDate() + 1)) {
+        const key = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+        if (!map.has(key)) map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
+      }
+    }
+  }
+
+  return [...map.values()]
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map(b => ({ key: b.key, label: b.label, start: b.start, stats: sumEvents(b.events), count: b.events.length }));
+}
+
+function pctDelta(curr, prev) {
+  if (prev === null || prev === undefined) return null;
+  if (prev === 0) return curr > 0 ? 100 : 0;
+  return ((curr - prev) / prev) * 100;
+}
+
+export function computeKpis(selection, allSessions, now = Date.now()) {
+  const { sessions, events, prevSessions, prevEvents, bounds } = selection;
+  const curr = sumEvents(events);
+  const hasPrev = bounds.prevStart !== null;
+  const prev = hasPrev ? sumEvents(prevEvents) : null;
+
+  const currTurns = sessions.reduce((n, s) => n + s.visibleTurns, 0);
+  const prevTurns = hasPrev ? prevSessions.reduce((n, s) => n + s.visibleTurns, 0) : null;
+  const tokPerTurn = currTurns ? curr.total / currTurns : 0;
+  const prevTokPerTurn = prevTurns ? prev.total / prevTurns : null;
+
+  const buckets = buildTimeSeries(events, bounds, now);
+  const sparkTotal = buckets.map(b => b.stats.total);
+  const sparkCache = buckets.map(b => b.stats.cacheRate);
+  const sparkOutput = buckets.map(b => b.stats.output);
+  const sparkTurns = buckets.map(b => b.count);
+
+  // Rolling 15m burn rate + active sessions across currently scoped provider/project/model
+  const activeCutoff = now - ACTIVE_WINDOW_MS;
+  let recentTokens = 0;
+  let recentEvents = 0;
+  const activeSessions = [];
+  for (const s of selection.scopedSessions || sessions) {
+    let sRecent = 0;
+    let lastT = 0;
+    for (const e of s.visible || s.events || []) {
+      if (e.time >= activeCutoff) {
+        recentTokens += (e.input || 0) + (e.output || 0);
+        recentEvents++;
+        sRecent += (e.input || 0) + (e.output || 0);
+        if (e.time > lastT) lastT = e.time;
+      }
+    }
+    if (sRecent > 0) activeSessions.push({ id: s.id, project: s.project, projectName: projectName(s.project), provider: s.provider || 'codex', recentTokens: sRecent, lastTime: lastT });
+  }
+  activeSessions.sort((a, b) => b.lastTime - a.lastTime);
+
+  const todayStart = startOfLocalDay(now);
+  const elapsedHours = Math.max(0.25, (now - todayStart) / 3600000);
+  let todayTokens = 0;
+  for (const e of selection.scopedEvents || events) {
+    if (e.time >= todayStart) todayTokens += (e.input || 0) + (e.output || 0);
+  }
+
+  return {
+    curr,
+    prev,
+    sessionsCount: sessions.length,
+    turns: currTurns,
+    tokPerTurn,
+    outInRatio: curr.output ? curr.input / curr.output : 0,
+    deltas: {
+      totalPct: hasPrev ? pctDelta(curr.total, prev.total) : null,
+      cachePp: hasPrev && prev.input > 0 && curr.input > 0 ? curr.cacheRate - prev.cacheRate : null,
+      outputPct: hasPrev ? pctDelta(curr.output, prev.output) : null,
+      tokPerTurnPct: hasPrev && prevTokPerTurn ? pctDelta(tokPerTurn, prevTokPerTurn) : null
+    },
+    compareLabel: bounds.compareLabel,
+    sparklines: { total: sparkTotal, cache: sparkCache, output: sparkOutput, turns: sparkTurns },
+    live: {
+      burnPerMin15m: recentTokens / 15,
+      recentTokens15m: recentTokens,
+      recentEvents15m: recentEvents,
+      todayTokens,
+      todayPerHour: todayTokens / elapsedHours,
+      activeSessions
+    }
+  };
+}
+
+function finalizeBreakdown(map, grandTotal, topN = 8) {
+  const items = [...map.values()]
+    .map(g => {
+      const stats = sumEvents(g.events);
+      return {
+        key: g.key,
+        label: g.label,
+        subtitle: g.subtitle || '',
+        ...stats,
+        sessions: g.sessionIds.size,
+        share: grandTotal ? (stats.total / grandTotal) * 100 : 0
+      };
+    })
+    .filter(x => x.total > 0)
+    .sort((a, b) => b.total - a.total);
+
+  if (items.length <= topN) return items;
+  const head = items.slice(0, topN);
+  const tail = items.slice(topN);
+  const otherEvents = tail.flatMap(t => map.get(t.key).events);
+  const otherStats = sumEvents(otherEvents);
+  const otherSessions = new Set();
+  for (const t of tail) {
+    for (const id of map.get(t.key).sessionIds) otherSessions.add(id);
+  }
+  head.push({
+    key: '__other__',
+    label: `Other (${tail.length})`,
+    subtitle: `${tail.length} remaining items`,
+    ...otherStats,
+    sessions: otherSessions.size,
+    share: grandTotal ? (otherStats.total / grandTotal) * 100 : 0,
+    isOther: true
+  });
+  return head;
+}
+
+export function computeBreakdowns(sessions, allSessions = sessions, topN = 8, filters = null, now = Date.now()) {
+  const models = new Map();
+  const projects = new Map();
+  const providers = new Map();
+
+  const push = (map, key, label, subtitle, sid, e) => {
+    let g = map.get(key);
+    if (!g) {
+      g = { key, label, subtitle, events: [], sessionIds: new Set() };
+      map.set(key, g);
+    }
+    g.events.push(e);
+    g.sessionIds.add(sid);
+  };
+
+  let modelsTotal = 0, projectsTotal = 0, providersTotal = 0;
+
+  if (filters) {
+    // Non-self-filtering cross-breakdowns: each dimension keeps sibling options clickable.
+    const bounds = periodBounds(filters.period, now, filters.customDay);
+    for (const s of allSessions) {
+      const prov = s.provider || 'codex';
+      const pname = projectName(s.project);
+      const matchProv = !filters.provider || prov === filters.provider;
+      const matchProj = !filters.project || s.project === filters.project;
+      for (const e of s.events || []) {
+        if (e.time < bounds.start || e.time > bounds.end) continue;
+        const tot = (e.input || 0) + (e.output || 0);
+        const matchModel = !filters.model || e.model === filters.model;
+        if (matchProv && matchProj) {
+          modelsTotal += tot;
+          push(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
+        }
+        if (matchProv && matchModel) {
+          projectsTotal += tot;
+          push(projects, s.project, pname, s.project, s.id, e);
+        }
+        if (matchProj && matchModel) {
+          providersTotal += tot;
+          push(providers, prov, prov, '', s.id, e);
+        }
+      }
+    }
+  } else {
+    for (const s of sessions) {
+      const prov = s.provider || 'codex';
+      const pname = projectName(s.project);
+      for (const e of s.visible || s.events || []) {
+        const tot = (e.input || 0) + (e.output || 0);
+        modelsTotal += tot;
+        projectsTotal += tot;
+        providersTotal += tot;
+        push(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
+        push(projects, s.project, pname, s.project, s.id, e);
+        push(providers, prov, prov, '', s.id, e);
+      }
+    }
+  }
+
+  const quotaMap = {};
+  for (const s of allSessions) {
+    for (const q of s.quotas || []) {
+      const k = `${q.limit}|${q.slot}|${q.minutes}`;
+      if (!quotaMap[k] || q.time > quotaMap[k].time) quotaMap[k] = q;
+    }
+  }
+
+  return {
+    models: finalizeBreakdown(models, modelsTotal, topN),
+    projects: finalizeBreakdown(projects, projectsTotal, topN),
+    providers: finalizeBreakdown(providers, providersTotal, topN),
+    quotas: Object.values(quotaMap).sort((a, b) => (a.minutes || 0) - (b.minutes || 0))
+  };
+}
+
+function intensityLevel(value, maxVal) {
+  if (!value || !maxVal) return 0;
+  // Square-root scale keeps normal coding days readable even with one huge spike day.
+  const ratio = Math.sqrt(value / maxVal);
+  if (ratio <= 0.25) return 1;
+  if (ratio <= 0.5) return 2;
+  if (ratio <= 0.78) return 3;
+  return 4;
+}
+
+export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
+  const dayBuckets = new Map();
+  const matrixBuckets = Array.from({ length: 7 }, (_, wd) =>
+    Array.from({ length: 24 }, (_, hr) => ({ weekday: wd, hour: hr, events: [] }))
+  );
+
+  for (const e of events) {
+    const key = localDateKey(e.time);
+    if (!dayBuckets.has(key)) dayBuckets.set(key, []);
+    dayBuckets.get(key).push(e);
+
+    const d = new Date(e.time);
+    const wd = (d.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    matrixBuckets[wd][d.getHours()].events.push(e);
+  }
+
+  // Calendar grid ending on the current week's Sunday (or today's week)
+  const today = new Date(startOfLocalDay(now));
+  const todayWd = (today.getDay() + 6) % 7;
+  const endMonday = new Date(today);
+  endMonday.setDate(today.getDate() - todayWd);
+  const startDate = new Date(endMonday);
+  startDate.setDate(endMonday.getDate() - (weeks - 1) * 7);
+
+  const calCells = [];
+  let maxDay = 0;
+  const todayKey = localDateKey(now);
+  const totalDays = weeks * 7;
+
+  for (let i = 0; i < totalDays; i++) {
+    const d = new Date(startDate);
+    d.setDate(startDate.getDate() + i);
+    const key = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    const evs = dayBuckets.get(key) || [];
+    const stats = sumEvents(evs);
+    if (stats.total > maxDay) maxDay = stats.total;
+    calCells.push({
+      date: key,
+      weekday: i % 7,
+      week: Math.floor(i / 7),
+      month: d.getMonth(),
+      dayOfMonth: d.getDate(),
+      future: key > todayKey,
+      stats
+    });
+  }
+
+  let activeDays = 0, longestStreak = 0, runStreak = 0, peakDay = null;
+  for (const c of calCells) {
+    c.level = c.future ? -1 : intensityLevel(c.stats.total, maxDay);
+    if (!c.future && c.stats.total > 0) {
+      activeDays++;
+      runStreak++;
+      if (runStreak > longestStreak) longestStreak = runStreak;
+      if (!peakDay || c.stats.total > peakDay.stats.total) peakDay = c;
+    } else if (!c.future) {
+      runStreak = 0;
+    }
+  }
+
+  let maxCell = 0;
+  let peakSlot = null;
+  const matrix = matrixBuckets.map(row =>
+    row.map(cell => {
+      const stats = sumEvents(cell.events);
+      if (stats.total > maxCell) {
+        maxCell = stats.total;
+        peakSlot = { weekday: cell.weekday, hour: cell.hour, stats };
+      }
+      return { weekday: cell.weekday, hour: cell.hour, stats };
+    })
+  );
+  for (const row of matrix) {
+    for (const cell of row) cell.level = intensityLevel(cell.stats.total, maxCell);
+  }
+
+  return {
+    weeks,
+    calendar: calCells,
+    matrix,
+    activeDays,
+    longestStreak,
+    peakDay,
+    peakSlot,
+    maxDay,
+    maxCell
+  };
+}
+
+export function computeSessionXray(session) {
+  const evs = [...(session.events || [])].sort((a, b) => a.time - b.time);
+  const firstTime = evs[0]?.time || session.started || 0;
+  const lastTime = evs.at(-1)?.time || firstTime;
+  const stats = sumEvents(evs);
+  const turns = session.turns || evs.length;
+
+  let cumTotal = 0;
+  let peakInput = { value: 0, index: -1, model: 'unknown' };
+  let peakTotal = { value: 0, index: -1, model: 'unknown' };
+  const switches = [];
+  const byModelMap = new Map();
+
+  const points = evs.map((e, i) => {
+    const input = e.input || 0;
+    const cached = Math.min(input, e.cached || 0);
+    const uncached = Math.max(0, input - cached);
+    const output = e.output || 0;
+    const reasoning = Math.min(output, e.reasoning || 0);
+    const visibleOutput = Math.max(0, output - reasoning);
+    const total = input + output;
+    cumTotal += total;
+    const { cost, saved } = eventCost(e);
+    const switched = i > 0 && evs[i - 1].model !== e.model;
+    if (switched) switches.push({ index: i, from: evs[i - 1].model, to: e.model, time: e.time });
+    if (input > peakInput.value) peakInput = { value: input, index: i, model: e.model };
+    if (total > peakTotal.value) peakTotal = { value: total, index: i, model: e.model };
+
+    const m = e.model || 'unknown';
+    if (!byModelMap.has(m)) byModelMap.set(m, []);
+    byModelMap.get(m).push(e);
+
+    return {
+      index: i + 1,
+      time: e.time,
+      offsetMs: Math.max(0, e.time - firstTime),
+      model: m,
+      switched,
+      input,
+      cached,
+      uncached,
+      output,
+      visibleOutput,
+      reasoning,
+      total,
+      cumTotal,
+      cacheRate: input ? (cached / input) * 100 : 0,
+      cost,
+      cacheSaved: saved
+    };
+  });
+
+  const byModel = [...byModelMap.entries()]
+    .map(([model, list]) => ({ model, ...sumEvents(list) }))
+    .sort((a, b) => b.total - a.total);
+
+  return {
+    id: session.id,
+    provider: session.provider || 'codex',
+    project: session.project,
+    projectName: projectName(session.project),
+    started: session.started || firstTime,
+    lastTime,
+    durationMs: Math.max(0, lastTime - firstTime),
+    turns,
+    avgPerTurn: turns ? stats.total / turns : 0,
+    stats,
+    points,
+    switches,
+    peakInput,
+    peakTotal,
+    byModel
+  };
+}
+
+export function downsample(values, maxPts = 24) {
+  if (values.length <= maxPts) return values;
+  const out = [];
+  const step = values.length / maxPts;
+  for (let i = 0; i < maxPts; i++) {
+    const a = Math.floor(i * step);
+    const b = Math.max(a + 1, Math.floor((i + 1) * step));
+    let sum = 0;
+    for (let j = a; j < b; j++) sum += values[j];
+    out.push(sum / (b - a));
+  }
+  return out;
+}
+
+export function computeRecentFeed(sessions, limit = 12) {
+  const flat = [];
+  for (const s of sessions) {
+    const prov = s.provider || 'codex';
+    const pname = projectName(s.project);
+    const list = s.visible || s.events || [];
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      const input = e.input || 0;
+      const cached = Math.min(input, e.cached || 0);
+      const output = e.output || 0;
+      const total = input + output;
+      if (!total) continue;
+      const { cost } = eventCost(e);
+      flat.push({
+        eventKey: `${s.id}:${e.time}:${total}:${i}`,
+        sessionId: s.id,
+        provider: prov,
+        project: s.project,
+        projectName: pname,
+        model: e.model || 'unknown',
+        time: e.time,
+        input,
+        cached,
+        output,
+        reasoning: Math.min(output, e.reasoning || 0),
+        total,
+        cacheRate: input ? (cached / input) * 100 : 0,
+        cost
+      });
+    }
+  }
+  flat.sort((a, b) => b.time - a.time);
+  return flat.slice(0, limit);
+}
+
+const SEVERITY_RANK = { action: 0, warn: 1, win: 2, info: 3 };
+
+export function computeInsights(selection, kpis, breakdowns, filters = {}) {
+  const sessions = selection.sessions || [];
+  if (!sessions.length) return [];
+
+  const insights = [];
+  const xrays = sessions.map(s => ({ session: s, xray: computeSessionXray({ ...s, events: s.visible || s.events || [] }) }));
+
+  // Detect which providers actually emit cache/reasoning telemetry in this visible slice.
+  const cacheCapableProvs = new Set();
+  const reasoningCapableProvs = new Set();
+  const visibleProvs = new Map();
+  const visibleProjs = new Map();
+  let visibleTotal = 0;
+
+  for (const { session, xray } of xrays) {
+    const prov = session.provider || 'codex';
+    const tot = xray.stats.total;
+    visibleTotal += tot;
+    if (xray.stats.cached > 0) cacheCapableProvs.add(prov);
+    if (xray.stats.reasoning > 0) reasoningCapableProvs.add(prov);
+
+    const pv = visibleProvs.get(prov) || { total: 0, cached: 0 };
+    pv.total += tot;
+    pv.cached += xray.stats.cached;
+    visibleProvs.set(prov, pv);
+
+    const pj = visibleProjs.get(session.project) || { key: session.project, label: projectName(session.project), total: 0, sessions: 0 };
+    pj.total += tot;
+    pj.sessions += 1;
+    visibleProjs.set(session.project, pj);
+  }
+
+  // 1. Context snowball: sessions with very large peak single-turn prompts.
+  const bloated = xrays.filter(x => x.xray.peakInput.value >= 180000);
+  if (bloated.length) {
+    const worst = bloated.reduce((a, b) => (b.xray.peakInput.value > a.xray.peakInput.value ? b : a));
+    insights.push({
+      id: 'context-bloat',
+      severity: 'action',
+      tag: 'Context bloat',
+      title: `${bloated.length} session${bloated.length > 1 ? 's' : ''} exceeded 180K peak prompt`,
+      detail: `Max single turn hit ${Math.round(worst.xray.peakInput.value / 1000)}K tokens in ${worst.xray.projectName}. Compact or start a fresh thread around ~150K tokens once a subtask wraps.`,
+      metric: `${Math.round(worst.xray.peakInput.value / 1000)}K peak`,
+      action: { type: 'xray', sessionId: worst.session.id, label: 'X-Ray peak session →' }
+    });
+  }
+
+  // 2. Heavy cold-start overhead on Event #1.
+  const firstInputs = xrays
+    .map(x => ({ session: x.session, xray: x.xray, firstIn: x.xray.points[0]?.input || 0 }))
+    .filter(x => x.firstIn > 0);
+  const medFirstIn = median(firstInputs.map(x => x.firstIn)) || 0;
+  if (medFirstIn >= 60000) {
+    const heaviestStart = firstInputs.reduce((a, b) => (b.firstIn > a.firstIn ? b : a));
+    insights.push({
+      id: 'startup-overhead',
+      severity: 'action',
+      tag: 'Startup payload',
+      title: `New sessions start heavy (~${Math.round(medFirstIn / 1000)}K median turn #1)`,
+      detail: `High turn-1 input usually comes from large AGENTS.md/CLAUDE.md rules, idle MCP tool schemas, or auto-attached files. Trim always-on context to cut every turn's baseline.`,
+      metric: `${Math.round(medFirstIn / 1000)}K / start`,
+      action: { type: 'xray', sessionId: heaviestStart.session.id, label: 'Inspect heaviest start →' }
+    });
+  }
+
+  // 3. Mid-session model switches (busts prompt cache).
+  const switchSessions = xrays.filter(x => x.xray.switches.length >= 2);
+  if (switchSessions.length) {
+    const totalSwitches = switchSessions.reduce((n, x) => n + x.xray.switches.length, 0);
+    const worstSw = switchSessions.reduce((a, b) => (b.xray.switches.length > a.xray.switches.length ? b : a));
+    insights.push({
+      id: 'model-switches',
+      severity: 'warn',
+      tag: 'Cache churn',
+      title: `${totalSwitches} mid-session model switches across ${switchSessions.length} sessions`,
+      detail: `Switching models mid-thread drops warm prompt cache and forces fresh input billing. Keep one model per task or open a fresh session when switching.`,
+      metric: `${worstSw.xray.switches.length} max switches`,
+      action: { type: 'xray', sessionId: worstSw.session.id, label: 'X-Ray top churn →' }
+    });
+  }
+
+  // 4. Low cache hit model (strictly scoped to providers that actually report cache metrics).
+  if (cacheCapableProvs.size) {
+    const capEvents = [];
+    const byModel = new Map();
+    for (const { session } of xrays) {
+      if (!cacheCapableProvs.has(session.provider || 'codex')) continue;
+      for (const e of session.visible || []) {
+        capEvents.push(e);
+        const m = e.model || 'unknown';
+        if (!byModel.has(m)) byModel.set(m, []);
+        byModel.get(m).push(e);
+      }
+    }
+    const overallCap = sumEvents(capEvents);
+    let worstModel = null;
+    for (const [model, evs] of byModel) {
+      const st = sumEvents(evs);
+      const share = overallCap.total ? (st.total / overallCap.total) * 100 : 0;
+      if (share >= 5 && st.input > 0 && st.cacheRate < 75 && st.cacheRate < overallCap.cacheRate - 12) {
+        if (!worstModel || st.uncached > worstModel.st.uncached) worstModel = { model, st, share };
+      }
+    }
+    if (worstModel) {
+      insights.push({
+        id: 'cache-gap',
+        severity: 'warn',
+        tag: 'Cache gap',
+        title: `${worstModel.model} cache hit is ${worstModel.st.cacheRate.toFixed(1)}% (vs ${overallCap.cacheRate.toFixed(1)}% avg)`,
+        detail: `Low cache reuse multiplies effective input cost up to 10×. Avoid 1-turn cold prompts or >5m idle gaps on this model, or route quick lookups to a lighter tier.`,
+        metric: `${worstModel.st.cacheRate.toFixed(0)}% hit`,
+        action: filters.model === worstModel.model
+          ? null
+          : { type: 'filter', key: 'model', value: worstModel.model, label: `Filter ${worstModel.model} →` }
+      });
+    }
+
+    // Positive reinforcement when cache discipline is strong.
+    if (overallCap.cacheRate >= 85 && overallCap.cacheSaved >= 5) {
+      const capLabel = [...cacheCapableProvs].join('/');
+      insights.push({
+        id: 'cache-win',
+        severity: 'win',
+        tag: 'Cache win',
+        title: `Prompt caching saved ~$${Math.round(overallCap.cacheSaved).toLocaleString()} (${overallCap.cacheRate.toFixed(1)}% hit on ${capLabel})`,
+        detail: `Strong cache reuse on active threads cuts effective input spend by ~8–9×. Keep follow-up prompts inside the same session window when working on one feature.`,
+        metric: `${overallCap.cacheRate.toFixed(1)}% hit`,
+        action: cacheCapableProvs.size === 1 && filters.provider !== capLabel
+          ? { type: 'filter', key: 'provider', value: capLabel, label: `Filter ${capLabel} →` }
+          : null
+      });
+    }
+  }
+
+  // 5. High reasoning output overhead (only on reasoning-reporting providers).
+  if (reasoningCapableProvs.size) {
+    const byModel = new Map();
+    let totalOut = 0;
+    for (const { session } of xrays) {
+      if (!reasoningCapableProvs.has(session.provider || 'codex')) continue;
+      for (const e of session.visible || []) {
+        totalOut += e.output || 0;
+        const m = e.model || 'unknown';
+        if (!byModel.has(m)) byModel.set(m, []);
+        byModel.get(m).push(e);
+      }
+    }
+    let topReasoner = null;
+    for (const [model, evs] of byModel) {
+      const st = sumEvents(evs);
+      const outShare = totalOut ? (st.output / totalOut) * 100 : 0;
+      if (outShare >= 12 && st.reasoningRate >= 55) {
+        if (!topReasoner || st.reasoning > topReasoner.st.reasoning) topReasoner = { model, st };
+      }
+    }
+    if (topReasoner) {
+      insights.push({
+        id: 'reasoning-tax',
+        severity: 'warn',
+        tag: 'Reasoning tax',
+        title: `${topReasoner.model} spends ${topReasoner.st.reasoningRate.toFixed(0)}% of output on reasoning`,
+        detail: `Hidden thinking tokens bill at full output rates. Dial down reasoning effort for simple edits or lookups and keep high effort for debugging & architecture.`,
+        metric: `${topReasoner.st.reasoningRate.toFixed(0)}% thinking`,
+        action: filters.model === topReasoner.model
+          ? null
+          : { type: 'filter', key: 'model', value: topReasoner.model, label: `Filter ${topReasoner.model} →` }
+      });
+    }
+  }
+
+  // 6. Pareto repo focus (only when viewing multiple projects).
+  const sortedProjs = [...visibleProjs.values()].sort((a, b) => b.total - a.total);
+  const topProj = sortedProjs[0];
+  const topProjShare = topProj && visibleTotal ? (topProj.total / visibleTotal) * 100 : 0;
+  if (topProj && sortedProjs.length >= 2 && topProjShare >= 50 && !filters.project) {
+    insights.push({
+      id: 'pareto-project',
+      severity: 'info',
+      tag: 'Top leverage',
+      title: `${topProj.label} accounts for ${topProjShare.toFixed(1)}% of all tokens`,
+      detail: `Most spend concentrates in one repo (${topProj.sessions} sessions). Optimizing instructions, ignore files, or running a Baseline vs Brief/Caveman test here pays off fastest.`,
+      metric: `${topProjShare.toFixed(0)}% share`,
+      action: { type: 'filter', key: 'project', value: topProj.key, label: `Focus ${topProj.label} →` }
+    });
+  }
+
+  // 7. Data caveat: VS Code copilot-chat lacks cache & reasoning telemetry (only when visible).
+  const chatProv = visibleProvs.get('copilot-chat');
+  if (chatProv && chatProv.total > 0 && chatProv.cached === 0) {
+    const share = visibleTotal ? (chatProv.total / visibleTotal) * 100 : 0;
+    insights.push({
+      id: 'chat-telemetry-caveat',
+      severity: 'info',
+      tag: 'Data caveat',
+      title: `copilot-chat logs omit cache & reasoning counts`,
+      detail: `VS Code Chat logs report prompt/output totals without cacheReadTokens, which inflates its est. API cost. Filter to copilot CLI/SDK for true cache & reasoning ratios.`,
+      metric: `${share.toFixed(0)}% of vol.`,
+      action: visibleProvs.has('copilot')
+        ? { type: 'filter', key: 'provider', value: 'copilot', label: 'Filter copilot →' }
+        : null
+    });
+  }
+
+  // 8. Prompt user to tag a controlled experiment when none exist.
+  const hasExperiment = sessions.some(s => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome));
+  if (!hasExperiment && sessions.length >= 5) {
+    insights.push({
+      id: 'tag-experiment',
+      severity: 'info',
+      tag: 'Prove gains',
+      title: `No controlled A/B baselines tagged yet`,
+      detail: `Overview metrics are observational. Tag a Baseline vs optimized run with the same Task ID and pass/fail test outcome to measure real tokens per successful task.`,
+      metric: '0 benchmarks',
+      action: { type: 'tab', tab: 'sessions', label: 'Label in Sessions →' }
+    });
+  }
+
+  insights.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9));
+  return insights;
+}

@@ -1,0 +1,287 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import {
+  selectData,
+  computeKpis,
+  computeBreakdowns,
+  computeHeatmaps,
+  computeSessionXray,
+  computeRecentFeed,
+  computeInsights,
+  buildTimeSeries,
+  localDateKey
+} from '../public/analytics.js';
+import { createApp } from '../server.mjs';
+import { parseCopilot, walk } from '../collector.mjs';
+
+const DAY = 86400000;
+
+test('period-over-period KPIs, cache savings, tokens/turn and 15m burn rate', () => {
+  const now = new Date('2026-12-08T14:30:00Z').getTime();
+  const sessions = [
+    {
+      id: 'curr-1',
+      provider: 'copilot',
+      project: '/repos/alpha',
+      started: now - 10 * 60000,
+      turns: 2,
+      quotas: [],
+      events: [
+        { time: now - 8 * 60000, model: 'claude-sonnet-5', input: 100000, cached: 80000, output: 10000, reasoning: 4000 },
+        { time: now - 2 * 60000, model: 'claude-sonnet-5', input: 50000, cached: 40000, output: 5000, reasoning: 1000 }
+      ]
+    },
+    {
+      id: 'prev-1',
+      provider: 'copilot',
+      project: '/repos/alpha',
+      started: now - 10 * DAY,
+      turns: 2,
+      quotas: [],
+      events: [
+        { time: now - 10 * DAY, model: 'claude-sonnet-5', input: 100000, cached: 50000, output: 10000, reasoning: 2000 }
+      ]
+    }
+  ];
+
+  const sel = selectData(sessions, { period: '7' }, now);
+  assert.equal(sel.sessions.length, 1);
+  assert.equal(sel.prevSessions.length, 1);
+
+  const kpis = computeKpis(sel, sessions, now);
+  assert.equal(kpis.curr.total, 165000);
+  assert.equal(kpis.turns, 2);
+  assert.equal(kpis.tokPerTurn, 82500);
+  assert.equal(Number(kpis.curr.cacheRate.toFixed(1)), 80.0);
+  assert.equal(Number(kpis.deltas.totalPct.toFixed(1)), 50.0);
+  assert.equal(Number(kpis.deltas.cachePp.toFixed(1)), 30.0);
+  assert.ok(kpis.curr.cacheSaved > 0);
+  assert.equal(kpis.live.activeSessions.length, 1);
+  assert.equal(kpis.live.recentTokens15m, 165000);
+  assert.equal(kpis.live.burnPerMin15m, 11000);
+});
+
+test('breakdowns aggregate top consumers, roll up Other and retain quotas', () => {
+  const now = Date.now();
+  const sessions = Array.from({ length: 10 }, (_, i) => ({
+    id: `s-${i}`,
+    provider: i % 2 ? 'copilot' : 'copilot-chat',
+    project: `/work/proj-${i}`,
+    started: now - i * 60000,
+    turns: 1,
+    quotas: i === 0 ? [{ time: now, slot: 'primary', percent: 42, minutes: 300, limit: 'default' }] : [],
+    events: [{ time: now - i * 60000, model: `model-${i}`, input: (10 - i) * 1000, cached: 0, output: 100, reasoning: 0 }]
+  }));
+
+  const sel = selectData(sessions, { period: '7' }, now);
+  const bd = computeBreakdowns(sel.sessions, sessions, 4);
+  assert.equal(bd.models.length, 5);
+  assert.equal(bd.models[0].key, 'model-0');
+  assert.equal(bd.models[4].isOther, true);
+  assert.equal(bd.providers.length, 2);
+  assert.equal(bd.quotas.length, 1);
+  assert.equal(bd.quotas[0].percent, 42);
+
+  // Cross-filter mode keeps sibling projects selectable while narrowing models to selected project.
+  const cross = computeBreakdowns(sel.sessions, sessions, 4, { period: '7', project: '/work/proj-0', provider: '', model: '', customDay: null }, now);
+  assert.equal(cross.projects.length, 5);
+  assert.equal(cross.models.length, 1);
+  assert.equal(cross.models[0].key, 'model-0');
+});
+
+test('session X-Ray tracks cumulative burn, peak prompt and model switches', () => {
+  const t0 = new Date('2026-12-08T10:00:00Z').getTime();
+  const xray = computeSessionXray({
+    id: 'mix',
+    provider: 'copilot',
+    project: '/repos/token-lab',
+    started: t0,
+    turns: 3,
+    events: [
+      { time: t0 + 1000, model: 'claude-sonnet-5', input: 20000, cached: 0, output: 500, reasoning: 100 },
+      { time: t0 + 60000, model: 'claude-opus-5.5', input: 95000, cached: 70000, output: 1200, reasoning: 400 },
+      { time: t0 + 120000, model: 'claude-opus-5.5', input: 60000, cached: 50000, output: 800, reasoning: 200 }
+    ]
+  });
+
+  assert.equal(xray.points.length, 3);
+  assert.equal(xray.switches.length, 1);
+  assert.equal(xray.switches[0].from, 'claude-sonnet-5');
+  assert.equal(xray.switches[0].to, 'claude-opus-5.5');
+  assert.equal(xray.peakInput.value, 95000);
+  assert.equal(xray.peakInput.index, 1);
+  assert.equal(xray.points[2].cumTotal, xray.stats.total);
+  assert.equal(xray.byModel.length, 2);
+});
+
+test('heatmaps compute streaks, peak hour and customDay intraday zoom', () => {
+  const now = new Date('2026-12-08T15:20:00').getTime();
+  const d0 = new Date('2026-12-06T14:10:00').getTime();
+  const d1 = new Date('2026-12-07T14:20:00').getTime();
+  const d2 = new Date('2026-12-08T14:35:00').getTime();
+  const events = [
+    { time: d0, model: 'gpt-6-sol', input: 10000, cached: 5000, output: 1000, reasoning: 0 },
+    { time: d1, model: 'gpt-6-sol', input: 40000, cached: 20000, output: 2000, reasoning: 0 },
+    { time: d2, model: 'gpt-6-sol', input: 20000, cached: 10000, output: 1000, reasoning: 0 }
+  ];
+
+  const hm = computeHeatmaps(events, now, 4);
+  assert.equal(hm.activeDays, 3);
+  assert.equal(hm.longestStreak, 3);
+  assert.equal(hm.peakDay.date, localDateKey(d1));
+  assert.equal(hm.peakSlot.hour, 14);
+
+  const dayKey = localDateKey(d1);
+  const sel = selectData([{ id: 's', provider: 'copilot', project: '/p', started: d0, turns: 3, quotas: [], events }], { period: '30', customDay: dayKey }, now);
+  assert.equal(sel.bounds.intraday, true);
+  assert.equal(sel.events.length, 1);
+  const ts = buildTimeSeries(sel.events, sel.bounds, now);
+  assert.equal(ts.length, 96);
+  assert.equal(ts.find(b => b.key === '14:15').stats.total, 42000);
+
+  const feed = computeRecentFeed(sel.sessions, 5);
+  assert.equal(feed.length, 1);
+  assert.equal(feed[0].total, 42000);
+});
+
+test('computeInsights flags bloat, model switches, reasoning tax and copilot-chat caveat without false cache blame', () => {
+  const now = new Date('2026-12-08T12:00:00Z').getTime();
+  const sessions = [
+    {
+      id: 'heavy-cli',
+      provider: 'copilot',
+      project: '/repos/client-apps',
+      started: now - 3600000,
+      turns: 4,
+      quotas: [],
+      events: [
+        { time: now - 3500000, model: 'claude-sonnet-5.5', input: 90000, cached: 80000, output: 10000, reasoning: 8000 },
+        { time: now - 3400000, model: 'gemini-4-neon', input: 220000, cached: 80000, output: 2000, reasoning: 200 },
+        { time: now - 3300000, model: 'claude-sonnet-5.5', input: 200000, cached: 190000, output: 10000, reasoning: 7500 }
+      ]
+    },
+    {
+      id: 'vscode-chat',
+      provider: 'copilot-chat',
+      project: '/repos/other',
+      started: now - 1800000,
+      turns: 1,
+      quotas: [],
+      events: [
+        { time: now - 1800000, model: 'claude-opus-5-5', input: 70000, cached: 0, output: 1000, reasoning: 0 }
+      ]
+    }
+  ];
+
+  const filters = { period: '7', provider: '', project: '', model: '', customDay: null };
+  const sel = selectData(sessions, filters, now);
+  const kpis = computeKpis(sel, sessions, now);
+  const bd = computeBreakdowns(sel.sessions, sessions, 8, filters, now);
+  const items = computeInsights(sel, kpis, bd, filters);
+  const ids = new Set(items.map(i => i.id));
+
+  assert.ok(ids.has('context-bloat'));
+  assert.ok(ids.has('startup-overhead'));
+  assert.ok(ids.has('model-switches'));
+  assert.ok(ids.has('reasoning-tax'));
+  assert.ok(ids.has('pareto-project'));
+  assert.ok(ids.has('chat-telemetry-caveat'));
+  // Must NOT falsely blame copilot-chat's claude-opus-5-5 as a low-cache model.
+  const cacheGap = items.find(i => i.id === 'cache-gap');
+  assert.ok(!cacheGap || cacheGap.title.includes('gemini-4-neon'));
+
+  // Filtering to provider=copilot removes the copilot-chat caveat immediately.
+  const copilotFilters = { ...filters, provider: 'copilot' };
+  const selCop = selectData(sessions, copilotFilters, now);
+  const itemsCop = computeInsights(selCop, computeKpis(selCop, sessions, now), computeBreakdowns(selCop.sessions, sessions, 8, copilotFilters, now), copilotFilters);
+  assert.ok(!itemsCop.some(i => i.id === 'chat-telemetry-caveat'));
+});
+
+test('server serves /analytics.js and streams SSE ready + update on log change', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'token-lab-srv-'));
+  const dataDir = path.join(dir, 'data');
+  const logsDir = path.join(dir, 'logs');
+  await writeFile(path.join(dir, '.keep'), '');
+  const app = await createApp({
+    dataDir,
+    sources: [{ provider: 'copilot', dir: logsDir, files: d => walk(d), match: f => path.basename(f) === 'events.jsonl', parse: parseCopilot }]
+  });
+
+  try {
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    const port = app.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    const modRes = await fetch(`${base}/analytics.js`);
+    assert.equal(modRes.status, 200);
+    assert.match(modRes.headers.get('content-type'), /text\/javascript/);
+
+    const eventsReceived = [];
+    await new Promise((resolve, reject) => {
+      const req = http.get(`${base}/api/events?live=1`, res => {
+        assert.equal(res.statusCode, 200);
+        assert.match(res.headers['content-type'], /text\/event-stream/);
+        let buf = '';
+        res.on('data', chunk => {
+          buf += chunk.toString('utf8');
+          const parts = buf.split('\n\n');
+          buf = parts.pop();
+          for (const p of parts) {
+            const m = /event: (\w+)/.exec(p);
+            if (m) eventsReceived.push(m[1]);
+          }
+          if (eventsReceived.includes('ready') && eventsReceived.length === 1) {
+            // Write a new session log and trigger refresh to verify live SSE update broadcast
+            const sessDir = path.join(logsDir, 's1');
+            import('node:fs/promises').then(async fs => {
+              await fs.mkdir(sessDir, { recursive: true });
+              await fs.writeFile(path.join(sessDir, 'workspace.yaml'), 'name: Live demo session\nbranch: main\n');
+              await fs.writeFile(
+                path.join(sessDir, 'events.jsonl'),
+                [
+                  JSON.stringify({ type: 'session.start', timestamp: '2026-12-08T10:00:00Z', data: { sessionId: 'live-1', startTime: '2026-12-08T10:00:00Z', context: { cwd: '/repos/demo' } } }),
+                  JSON.stringify({ type: 'user.message', timestamp: '2026-12-08T10:00:05Z', data: { content: 'Build live dashboard' } }),
+                  JSON.stringify({ type: 'tool.execution_start', timestamp: '2026-12-08T10:00:10Z', data: { toolName: 'edit', arguments: { path: '/repos/demo/index.js' } } }),
+                  JSON.stringify({ type: 'session.usage_record', timestamp: '2026-12-08T10:01:00Z', data: { usage: { model: 'claude-sonnet-5', inputTokens: 5000, cacheReadTokens: 3000, outputTokens: 400, reasoningTokens: 100 } } })
+                ].join('\n')
+              );
+              await app.refresh();
+            }).catch(reject);
+          }
+          if (eventsReceived.includes('update')) {
+            req.destroy();
+            resolve();
+          }
+        });
+      });
+      req.on('error', err => {
+        if (eventsReceived.includes('update')) resolve();
+        else reject(err);
+      });
+    });
+
+    assert.ok(eventsReceived.includes('ready'));
+    assert.ok(eventsReceived.includes('update'));
+
+    const dataRes = await fetch(`${base}/api/data`);
+    const payload = await dataRes.json();
+    assert.equal(payload.sessions.length, 1);
+    assert.equal(payload.sessions[0].id, 'live-1');
+    assert.equal(payload.sessions[0].title, 'Live demo session');
+    assert.equal(payload.sessions[0].branch, 'main');
+    assert.ok(payload.version >= 2);
+
+    const prevRes = await fetch(`${base}/api/session/preview?id=live-1`);
+    assert.equal(prevRes.status, 200);
+    const preview = await prevRes.json();
+    assert.equal(preview.prompts[0].text, 'Build live dashboard');
+    assert.equal(preview.files[0].path, '/repos/demo/index.js');
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

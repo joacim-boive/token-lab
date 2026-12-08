@@ -1,1 +1,109 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Token Lab</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head><body><main><header><div><div class="eyebrow">LOCAL / CODEX</div><h1>Token Lab<span>.</span></h1><p>Measure the cost of getting work done.</p></div><div><button id="refresh">Refresh logs</button><small id="status" role="status">Connecting…</small></div></header><nav id="tabs"><button data-tab="overview" class="active">Overview</button><button data-tab="experiments">Experiments</button><button data-tab="sessions">Sessions</button></nav><section class="filters"><label>Period<select id="period"><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option><option value="0">All time</option></select></label><label>Project<select id="project"><option value="">All projects</option></select></label><label>Model<select id="model"><option value="">All models</option></select></label></section><div id="content"></div><footer>Local data only · No LLM calls · Reasoning and cached tokens are subsets of totals.</footer></main><dialog id="edit"><form id="tagform"><h2>Label session</h2><p id="sessionlabel"></p><label>Strategy<input name="strategy" list="strategies" placeholder="e.g. Graphify + Brief"><datalist id="strategies"><option>Baseline</option><option>Brief</option><option>Caveman</option><option>Ultracave</option><option>Graphify</option><option>Graphify + Brief</option><option>Graphify + Caveman</option></datalist></label><label>Benchmark task ID<input name="task" placeholder="e.g. tank-physics-v1"></label><label>Acceptance result<select name="outcome"><option value="unknown">Not assessed</option><option value="pass">Passed</option><option value="fail">Failed</option></select></label><label class="check"><input type="checkbox" name="capture"> Capture current project rule fingerprint (not historical)</label><p class="muted">Use one isolated session per experiment run. Mark pass only after acceptance tests.</p><div class="actions"><button type="button" id="cancel">Cancel</button><button class="primary" type="submit">Save</button></div><div id="formerror" role="alert"></div></form></dialog></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Token Lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">
+        <div class="eyebrow">LOCAL TELEMETRY · CODEX · COPILOT</div>
+        <h1>Token Lab<span>.</span></h1>
+        <p>Live burn rate, cache efficiency, context X-ray &amp; controlled benchmarks.</p>
+      </div>
+      <div class="header-right">
+        <div class="header-controls">
+          <span id="live-pill" class="live-pill" title="Live log stream status"><i class="dot"></i><span id="live-text">SYNC</span></span>
+          <button id="refresh" type="button">Refresh logs</button>
+        </div>
+        <small id="status" role="status">Connecting…</small>
+      </div>
+    </header>
+
+    <div class="nav-row">
+      <nav id="tabs">
+        <button data-tab="overview" class="active">Overview</button>
+        <button data-tab="experiments">Experiments</button>
+        <button data-tab="sessions">Sessions</button>
+      </nav>
+      <div id="nav-meta" class="nav-meta"></div>
+    </div>
+
+    <section class="filters">
+      <label>Period
+        <select id="period">
+          <option value="today">Today (live)</option>
+          <option value="7">Last 7 days</option>
+          <option value="30" selected>Last 30 days</option>
+          <option value="90">Last 90 days</option>
+          <option value="0">All time</option>
+        </select>
+      </label>
+      <label>Provider
+        <select id="provider"><option value="">All providers</option></select>
+      </label>
+      <label>Project
+        <select id="project"><option value="">All projects</option></select>
+      </label>
+      <label>Model
+        <select id="model"><option value="">All models</option></select>
+      </label>
+    </section>
+    <div id="active-chips" class="chips" hidden></div>
+
+    <div id="content"></div>
+
+    <footer>Local data only · No network or LLM calls · Cached &amp; reasoning tokens are subsets of totals · Est. API-equiv. costs use approximate public tier rates.</footer>
+  </main>
+
+  <div id="hud" class="hud" hidden role="tooltip"></div>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="drawer" class="drawer" hidden role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div id="drawer-body"></div>
+  </aside>
+
+  <dialog id="edit">
+    <form id="tagform">
+      <h2>Label session</h2>
+      <p id="sessionlabel"></p>
+      <label>Strategy
+        <input name="strategy" list="strategies" placeholder="e.g. Graphify + Brief">
+        <datalist id="strategies">
+          <option>Baseline</option>
+          <option>Brief</option>
+          <option>Caveman</option>
+          <option>Ultracave</option>
+          <option>Graphify</option>
+          <option>Graphify + Brief</option>
+          <option>Graphify + Caveman</option>
+        </datalist>
+      </label>
+      <label>Benchmark task ID
+        <input name="task" placeholder="e.g. tank-physics-v1">
+      </label>
+      <label>Acceptance result
+        <select name="outcome">
+          <option value="unknown">Not assessed</option>
+          <option value="pass">Passed</option>
+          <option value="fail">Failed</option>
+        </select>
+      </label>
+      <label class="check">
+        <input type="checkbox" name="capture"> Capture current project rule fingerprint (not historical)
+      </label>
+      <p class="muted">Use one isolated session per experiment run. Mark pass only after acceptance tests.</p>
+      <div class="actions">
+        <button type="button" id="cancel">Cancel</button>
+        <button class="primary" type="submit">Save</button>
+      </div>
+      <div id="formerror" role="alert"></div>
+    </form>
+  </dialog>
+</body>
+</html>
+
