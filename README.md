@@ -1,6 +1,6 @@
 # Token Lab — v0.1
 
-Local Codex usage tracker and manually labelled benchmark dashboard. No dependencies, accounts, API keys, or network access required. Requires Node.js 22.13+ (Node's built-in SQLite; an experimental warning may appear). Use an updated Node release.
+Local Codex usage tracker and manually labelled benchmark dashboard. No runtime dependencies, accounts, API keys, or network access required. Requires Node.js 22.13+ (Node's built-in SQLite; an experimental warning may appear). Use an updated Node release.
 
 ## Start on macOS
 
@@ -25,13 +25,18 @@ Codex cumulative `total_token_usage` is converted to nonnegative per-event delta
 
 ## Scope
 
-Implemented: Codex JSONL, Copilot CLI/SDK (`events.jsonl`), and VS Code Copilot Chat (`chatSessions`) import with incremental refresh (reparse changed files), SQLite, SSE live telemetry & burn ticker, KPI period-over-period deltas with inline sparklines & approximate API-equivalent cost/cache-savings estimates, interactive cross-filtered Top Consumers (`Models`, `Projects`, `Providers`, plus `Quotas` when present), floating chart HUD tooltips, local rule-based Recommendations panel with 1-click drill-downs (context bloat, startup payload, model-switch churn, cache gaps/wins, reasoning tax, telemetry caveats), 52-week calendar & Hour × Day usage rhythm heatmaps with click-to-zoom intraday drill-down, searchable/sortable Sessions table with inline sparklines and slide-over Session X-Ray drawer (per-event context growth, cumulative burn, peak prompt & mid-session model-switch markers), manual strategy/outcome/task tags, optional on-demand project fingerprints, and matched benchmark tables. No automatic A/B runner, Cursor or Antigravity adapters, quota forecasting, automatic historical strategy attribution, or confidence intervals yet. This MVP uses a dependency-free browser UI rather than React/shadcn so it can be run immediately offline. Provider adapters in `collector.mjs` (`parseCodex`, `parseCopilot`, `parseVscodeCopilot`) return normalized session metadata, provider name, usage events, and quota snapshots.
+Implemented: Codex JSONL, Copilot CLI/SDK (`events.jsonl`), and VS Code Copilot Chat (`chatSessions`) import with incremental refresh (reparse changed files), SQLite, SSE live telemetry & burn ticker, KPI period-over-period deltas with inline sparklines & approximate API-equivalent cost/cache-savings estimates, interactive cross-filtered Top Consumers (`Models`, `Projects`, `Branches`, `Providers`, plus `Quotas` when present), dedicated `Branches` feature-cost estimator tab, floating chart HUD tooltips, local rule-based Recommendations panel with 1-click drill-downs (context bloat, startup payload, model-switch churn, cache gaps/wins, reasoning tax, telemetry caveats), 52-week calendar & Hour × Day usage rhythm heatmaps with click-to-zoom intraday drill-down, searchable/sortable Sessions table with inline sparklines and slide-over Session X-Ray drawer (per-prompt cost breakdown, branch cost totals, context growth, cumulative burn, peak prompt & mid-session model-switch markers, VS Code links & on-demand files/prompts preview), manual strategy/outcome/task tags, optional on-demand project fingerprints, and matched benchmark tables. No automatic A/B runner, Cursor or Antigravity adapters, quota forecasting, automatic historical strategy attribution, or confidence intervals yet. This MVP uses a dependency-free browser UI rather than React/shadcn so it can be run immediately offline. Provider adapters in `collector.mjs` (`parseCodex`, `parseCopilot`, `parseVscodeCopilot`) return normalized session metadata, provider name, usage events, and quota snapshots.
 
-## Tests
+## Tests & checks
 
 ```sh
-npm test
+pnpm test
+pnpm run lint
+pnpm run fmt:check
+pnpm run doctor
 ```
+
+Use `pnpm run lint:fix` and `pnpm run fmt` to auto-fix lint and formatting issues. Dev tooling (`oxlint`, `oxfmt`, `react-doctor`) is dev-only; runtime stays dependency-free.
 
 Synthetic fixtures check counter deltas, duplicate snapshots, model changes, malformed lines, quota-only events, and configuration fingerprints. Real logs and browser rendering on your Mac have not been verified.
 

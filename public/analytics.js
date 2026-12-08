@@ -15,7 +15,7 @@ const RATE_RULES = [
 ];
 const DEFAULT_RATE = { in: 2.5, cache: 0.25, out: 10.0 };
 
-export const pad2 = n => String(n).padStart(2, '0');
+export const pad2 = (n) => String(n).padStart(2, '0');
 
 export function localDateKey(ms) {
   const d = new Date(ms);
@@ -35,9 +35,17 @@ export function parseLocalDateKey(dayStr) {
   return Number.isFinite(d.getTime()) ? d.getTime() : null;
 }
 
+export function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && (value[end - 1] === '/' || value[end - 1] === '\\')) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 export function projectName(p) {
   if (!p || p === 'unknown') return 'unknown';
-  const parts = String(p).replace(/[\\/]+$/, '').split(/[\\/]/);
+  const parts = stripTrailingSlashes(String(p)).split(/[\\/]/);
   return parts.at(-1) || p;
 }
 
@@ -61,7 +69,14 @@ export function eventCost(e) {
 }
 
 export function sumEvents(events) {
-  let input = 0, cached = 0, uncached = 0, output = 0, visibleOutput = 0, reasoning = 0, cost = 0, cacheSaved = 0;
+  let input = 0,
+    cached = 0,
+    uncached = 0,
+    output = 0,
+    visibleOutput = 0,
+    reasoning = 0,
+    cost = 0,
+    cacheSaved = 0;
   for (const e of events) {
     const inp = e.input || 0;
     const c = Math.min(inp, e.cached || 0);
@@ -96,13 +111,17 @@ export function sumEvents(events) {
 
 export function median(values) {
   if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = values.toSorted((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 export function modelOf(session) {
-  return [...new Set((session.events || []).map(e => e.model))].sort().join(' + ') || 'unknown';
+  return (
+    [...new Set((session.events || []).map((e) => e.model))]
+      .toSorted((a, b) => String(a).localeCompare(String(b)))
+      .join(' + ') || 'unknown'
+  );
 }
 
 export function periodBounds(period, now = Date.now(), customDay = null) {
@@ -170,7 +189,11 @@ function scaledTurns(session, subsetLen) {
   return Math.max(1, Math.round(rawTurns * (subsetLen / totalEv)));
 }
 
-export function selectData(sessions, { period = '30', provider = '', project = '', model = '', customDay = null } = {}, now = Date.now()) {
+export function selectData(
+  sessions,
+  { period = '30', provider = '', project = '', branch = '', model = '', customDay = null } = {},
+  now = Date.now()
+) {
   const bounds = periodBounds(period, now, customDay);
   const visibleSessions = [];
   const prevSessions = [];
@@ -183,6 +206,7 @@ export function selectData(sessions, { period = '30', provider = '', project = '
     const prov = s.provider || 'codex';
     if (provider && prov !== provider) continue;
     if (project && s.project !== project) continue;
+    if (branch && (s.branch || '') !== branch) continue;
 
     const scoped = [];
     const vis = [];
@@ -191,7 +215,8 @@ export function selectData(sessions, { period = '30', provider = '', project = '
       if (model && e.model !== model) continue;
       scoped.push(e);
       if (e.time >= bounds.start && e.time <= bounds.end) vis.push(e);
-      else if (bounds.prevStart !== null && e.time >= bounds.prevStart && e.time < bounds.prevEnd) prev.push(e);
+      else if (bounds.prevStart !== null && e.time >= bounds.prevStart && e.time < bounds.prevEnd)
+        prev.push(e);
     }
     if (scoped.length) {
       scopedSessions.push({ ...s, visible: scoped });
@@ -200,7 +225,7 @@ export function selectData(sessions, { period = '30', provider = '', project = '
     if (vis.length) {
       const visibleStats = sumEvents(vis);
       const visibleTurns = scaledTurns(s, vis.length);
-      const lastEventTime = vis.reduce((m, e) => (e.time > m ? e.time : m), 0);
+      const lastEventTime = vis.reduce((m, e) => Math.max(m, e.time), 0);
       visibleSessions.push({ ...s, visible: vis, visibleStats, visibleTurns, lastEventTime });
       for (const e of vis) events.push(e);
     }
@@ -210,7 +235,15 @@ export function selectData(sessions, { period = '30', provider = '', project = '
     }
   }
 
-  return { sessions: visibleSessions, events, prevSessions, prevEvents, scopedSessions, scopedEvents, bounds };
+  return {
+    sessions: visibleSessions,
+    events,
+    prevSessions,
+    prevEvents,
+    scopedSessions,
+    scopedEvents,
+    bounds
+  };
 }
 
 export function buildTimeSeries(events, bounds, now = Date.now()) {
@@ -229,29 +262,41 @@ export function buildTimeSeries(events, bounds, now = Date.now()) {
     for (const e of events) {
       const idx = Math.max(0, Math.min(95, Math.floor((e.time - dayStart) / SLOT_MS)));
       const key = `${pad2(Math.floor(idx / 4))}:${pad2((idx % 4) * 15)}`;
-      if (!map.has(key)) map.set(key, { key, label: key, start: dayStart + idx * SLOT_MS, events: [] });
+      if (!map.has(key))
+        map.set(key, { key, label: key, start: dayStart + idx * SLOT_MS, events: [] });
       map.get(key).events.push(e);
     }
   } else {
     for (const e of events) {
       const key = localDateKey(e.time);
-      if (!map.has(key)) map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
+      if (!map.has(key))
+        map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
       map.get(key).events.push(e);
     }
-    const keys = [...map.keys()].sort();
+    const keys = [...map.keys()].toSorted((a, b) => a.localeCompare(b));
     if (keys.length) {
-      const d = new Date(keys[0] + 'T12:00:00');
+      const start = new Date(keys[0] + 'T12:00:00');
       const end = new Date(keys.at(-1) + 'T12:00:00');
-      for (let i = 0; d <= end && i < 2000; i++, d.setDate(d.getDate() + 1)) {
+      for (let i = 0; i < 2000; i++) {
+        const d = new Date(start);
+        d.setDate(start.getDate() + i);
+        if (d > end) break;
         const key = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-        if (!map.has(key)) map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
+        if (!map.has(key))
+          map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
       }
     }
   }
 
   return [...map.values()]
-    .sort((a, b) => a.key.localeCompare(b.key))
-    .map(b => ({ key: b.key, label: b.label, start: b.start, stats: sumEvents(b.events), count: b.events.length }));
+    .toSorted((a, b) => a.key.localeCompare(b.key))
+    .map((b) => ({
+      key: b.key,
+      label: b.label,
+      start: b.start,
+      stats: sumEvents(b.events),
+      count: b.events.length
+    }));
 }
 
 function pctDelta(curr, prev) {
@@ -272,10 +317,10 @@ export function computeKpis(selection, allSessions, now = Date.now()) {
   const prevTokPerTurn = prevTurns ? prev.total / prevTurns : null;
 
   const buckets = buildTimeSeries(events, bounds, now);
-  const sparkTotal = buckets.map(b => b.stats.total);
-  const sparkCache = buckets.map(b => b.stats.cacheRate);
-  const sparkOutput = buckets.map(b => b.stats.output);
-  const sparkTurns = buckets.map(b => b.count);
+  const sparkTotal = buckets.map((b) => b.stats.total);
+  const sparkCache = buckets.map((b) => b.stats.cacheRate);
+  const sparkOutput = buckets.map((b) => b.stats.output);
+  const sparkTurns = buckets.map((b) => b.count);
 
   // Rolling 15m burn rate + active sessions across currently scoped provider/project/model
   const activeCutoff = now - ACTIVE_WINDOW_MS;
@@ -293,7 +338,15 @@ export function computeKpis(selection, allSessions, now = Date.now()) {
         if (e.time > lastT) lastT = e.time;
       }
     }
-    if (sRecent > 0) activeSessions.push({ id: s.id, project: s.project, projectName: projectName(s.project), provider: s.provider || 'codex', recentTokens: sRecent, lastTime: lastT });
+    if (sRecent > 0)
+      activeSessions.push({
+        id: s.id,
+        project: s.project,
+        projectName: projectName(s.project),
+        provider: s.provider || 'codex',
+        recentTokens: sRecent,
+        lastTime: lastT
+      });
   }
   activeSessions.sort((a, b) => b.lastTime - a.lastTime);
 
@@ -330,26 +383,30 @@ export function computeKpis(selection, allSessions, now = Date.now()) {
   };
 }
 
-function finalizeBreakdown(map, grandTotal, topN = 8) {
+function finalizeBreakdown(map, grandTotal, topN = 8, sortBy = 'total') {
   const items = [...map.values()]
-    .map(g => {
+    .map((g) => {
       const stats = sumEvents(g.events);
       return {
         key: g.key,
         label: g.label,
         subtitle: g.subtitle || '',
+        project: g.project || '',
+        branch: g.branch || '',
         ...stats,
         sessions: g.sessionIds.size,
         share: grandTotal ? (stats.total / grandTotal) * 100 : 0
       };
     })
-    .filter(x => x.total > 0)
-    .sort((a, b) => b.total - a.total);
+    .filter((x) => x.total > 0)
+    .toSorted((a, b) =>
+      sortBy === 'cost' ? b.cost - a.cost || b.total - a.total : b.total - a.total
+    );
 
   if (items.length <= topN) return items;
   const head = items.slice(0, topN);
   const tail = items.slice(topN);
-  const otherEvents = tail.flatMap(t => map.get(t.key).events);
+  const otherEvents = tail.flatMap((t) => map.get(t.key).events);
   const otherStats = sumEvents(otherEvents);
   const otherSessions = new Set();
   for (const t of tail) {
@@ -367,22 +424,32 @@ function finalizeBreakdown(map, grandTotal, topN = 8) {
   return head;
 }
 
-export function computeBreakdowns(sessions, allSessions = sessions, topN = 8, filters = null, now = Date.now()) {
+function pushBreakdown(map, key, label, subtitle, sid, e, extra = null) {
+  let g = map.get(key);
+  if (!g) {
+    g = { key, label, subtitle, events: [], sessionIds: new Set(), ...extra };
+    map.set(key, g);
+  }
+  g.events.push(e);
+  g.sessionIds.add(sid);
+}
+
+export function computeBreakdowns(
+  sessions,
+  allSessions = sessions,
+  topN = 8,
+  filters = null,
+  now = Date.now()
+) {
   const models = new Map();
   const projects = new Map();
   const providers = new Map();
+  const branches = new Map();
 
-  const push = (map, key, label, subtitle, sid, e) => {
-    let g = map.get(key);
-    if (!g) {
-      g = { key, label, subtitle, events: [], sessionIds: new Set() };
-      map.set(key, g);
-    }
-    g.events.push(e);
-    g.sessionIds.add(sid);
-  };
-
-  let modelsTotal = 0, projectsTotal = 0, providersTotal = 0;
+  let modelsTotal = 0,
+    projectsTotal = 0,
+    providersTotal = 0,
+    branchesTotal = 0;
 
   if (filters) {
     // Non-self-filtering cross-breakdowns: each dimension keeps sibling options clickable.
@@ -390,23 +457,32 @@ export function computeBreakdowns(sessions, allSessions = sessions, topN = 8, fi
     for (const s of allSessions) {
       const prov = s.provider || 'codex';
       const pname = projectName(s.project);
+      const br = s.branch || '';
       const matchProv = !filters.provider || prov === filters.provider;
       const matchProj = !filters.project || s.project === filters.project;
+      const matchBranch = !filters.branch || br === filters.branch;
       for (const e of s.events || []) {
         if (e.time < bounds.start || e.time > bounds.end) continue;
         const tot = (e.input || 0) + (e.output || 0);
         const matchModel = !filters.model || e.model === filters.model;
-        if (matchProv && matchProj) {
+        if (matchProv && matchProj && matchBranch) {
           modelsTotal += tot;
-          push(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
+          pushBreakdown(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
         }
-        if (matchProv && matchModel) {
+        if (matchProv && matchModel && matchBranch) {
           projectsTotal += tot;
-          push(projects, s.project, pname, s.project, s.id, e);
+          pushBreakdown(projects, s.project, pname, s.project, s.id, e);
         }
-        if (matchProj && matchModel) {
+        if (matchProj && matchModel && matchBranch) {
           providersTotal += tot;
-          push(providers, prov, prov, '', s.id, e);
+          pushBreakdown(providers, prov, prov, '', s.id, e);
+        }
+        if (br && matchProv && matchProj && matchModel) {
+          branchesTotal += tot;
+          pushBreakdown(branches, `${s.project}\0${br}`, br, pname, s.id, e, {
+            branch: br,
+            project: s.project
+          });
         }
       }
     }
@@ -414,14 +490,22 @@ export function computeBreakdowns(sessions, allSessions = sessions, topN = 8, fi
     for (const s of sessions) {
       const prov = s.provider || 'codex';
       const pname = projectName(s.project);
+      const br = s.branch || '';
       for (const e of s.visible || s.events || []) {
         const tot = (e.input || 0) + (e.output || 0);
         modelsTotal += tot;
         projectsTotal += tot;
         providersTotal += tot;
-        push(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
-        push(projects, s.project, pname, s.project, s.id, e);
-        push(providers, prov, prov, '', s.id, e);
+        pushBreakdown(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
+        pushBreakdown(projects, s.project, pname, s.project, s.id, e);
+        pushBreakdown(providers, prov, prov, '', s.id, e);
+        if (br) {
+          branchesTotal += tot;
+          pushBreakdown(branches, `${s.project}\0${br}`, br, pname, s.id, e, {
+            branch: br,
+            project: s.project
+          });
+        }
       }
     }
   }
@@ -437,9 +521,143 @@ export function computeBreakdowns(sessions, allSessions = sessions, topN = 8, fi
   return {
     models: finalizeBreakdown(models, modelsTotal, topN),
     projects: finalizeBreakdown(projects, projectsTotal, topN),
+    branches: finalizeBreakdown(branches, branchesTotal, topN, 'cost'),
     providers: finalizeBreakdown(providers, providersTotal, topN),
-    quotas: Object.values(quotaMap).sort((a, b) => (a.minutes || 0) - (b.minutes || 0))
+    quotas: Object.values(quotaMap).toSorted((a, b) => (a.minutes || 0) - (b.minutes || 0))
   };
+}
+
+export function computeBranchCosts(sessions) {
+  const groups = new Map();
+  let unattributedSessions = 0;
+  let unattributedCost = 0;
+
+  for (const s of sessions) {
+    const evs = s.visible || s.events || [];
+    if (!evs.length) continue;
+    const br = (s.branch || '').trim();
+    if (!br) {
+      unattributedSessions++;
+      unattributedCost += sumEvents(evs).cost;
+      continue;
+    }
+    const key = `${s.project}\0${br}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = {
+        key,
+        project: s.project,
+        projectName: projectName(s.project),
+        branch: br,
+        isDefaultBranch: /^(main|master|develop|dev)$/i.test(br),
+        events: [],
+        sessionIds: [],
+        turns: 0,
+        models: new Map(),
+        firstTime: Infinity,
+        lastTime: 0
+      };
+      groups.set(key, g);
+    }
+    g.sessionIds.push(s.id);
+    g.turns += s.visibleTurns ?? s.turns ?? evs.length;
+    for (const e of evs) {
+      g.events.push(e);
+      if (e.time < g.firstTime) g.firstTime = e.time;
+      if (e.time > g.lastTime) g.lastTime = e.time;
+      const m = e.model || 'unknown';
+      g.models.set(m, (g.models.get(m) || 0) + (e.input || 0) + (e.output || 0));
+    }
+  }
+
+  const items = [...groups.values()]
+    .map((g) => {
+      const stats = sumEvents(g.events);
+      const sessionsCount = g.sessionIds.length;
+      const topModels = [...g.models.entries()]
+        .toSorted((a, b) => b[1] - a[1])
+        .slice(0, 2)
+        .map(([m]) => m);
+      return {
+        key: g.key,
+        project: g.project,
+        projectName: g.projectName,
+        branch: g.branch,
+        isDefaultBranch: g.isDefaultBranch,
+        sessions: sessionsCount,
+        sessionIds: g.sessionIds,
+        turns: g.turns,
+        ...stats,
+        costPerSession: sessionsCount ? stats.cost / sessionsCount : 0,
+        costPerTurn: g.turns ? stats.cost / g.turns : 0,
+        firstTime: Number.isFinite(g.firstTime) ? g.firstTime : 0,
+        lastTime: g.lastTime,
+        topModels
+      };
+    })
+    .toSorted((a, b) => b.cost - a.cost || b.total - a.total);
+
+  const totalCost = items.reduce((a, b) => a + b.cost, 0);
+  const totalSaved = items.reduce((a, b) => a + b.cacheSaved, 0);
+  const totalTokens = items.reduce((a, b) => a + b.total, 0);
+  for (const item of items) {
+    item.costShare = totalCost ? (item.cost / totalCost) * 100 : 0;
+  }
+
+  return { items, totalCost, totalSaved, totalTokens, unattributedSessions, unattributedCost };
+}
+
+export function computeBranchTotalForSession(allSessions, session) {
+  const br = (session?.branch || '').trim();
+  if (!br) return null;
+  const matching = allSessions.filter(
+    (s) => s.project === session.project && (s.branch || '').trim() === br
+  );
+  if (!matching.length) return null;
+  const allEvs = matching.flatMap((s) => s.events || []);
+  const stats = sumEvents(allEvs);
+  const turns = matching.reduce((n, s) => n + (s.turns || s.events?.length || 0), 0);
+  return {
+    branch: br,
+    project: session.project,
+    projectName: projectName(session.project),
+    sessions: matching.length,
+    turns,
+    ...stats
+  };
+}
+
+export function attributePromptCosts(prompts, events) {
+  const sortedEvs = (events || []).toSorted((a, b) => a.time - b.time);
+  const sessionStats = sumEvents(sortedEvs);
+  if (!prompts?.length) {
+    return {
+      items: [],
+      matchedEvents: 0,
+      totalEvents: sortedEvs.length,
+      sessionCost: sessionStats.cost
+    };
+  }
+
+  let matchedEvents = 0;
+  const items = prompts.map((p, i) => {
+    const start = p.time || 0;
+    const end = p.endTime ?? prompts[i + 1]?.time ?? Infinity;
+    const matched = start > 0 ? sortedEvs.filter((e) => e.time >= start && e.time < end) : [];
+    matchedEvents += matched.length;
+    const stats = sumEvents(matched);
+    return {
+      index: i + 1,
+      time: p.time,
+      text: p.text,
+      calls: matched.length,
+      ...stats,
+      costShare: sessionStats.cost ? (stats.cost / sessionStats.cost) * 100 : 0,
+      tokenShare: sessionStats.total ? (stats.total / sessionStats.total) * 100 : 0
+    };
+  });
+
+  return { items, matchedEvents, totalEvents: sortedEvs.length, sessionCost: sessionStats.cost };
 }
 
 function intensityLevel(value, maxVal) {
@@ -454,8 +672,8 @@ function intensityLevel(value, maxVal) {
 
 export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
   const dayBuckets = new Map();
-  const matrixBuckets = Array.from({ length: 7 }, (_, wd) =>
-    Array.from({ length: 24 }, (_, hr) => ({ weekday: wd, hour: hr, events: [] }))
+  const matrixBuckets = Array.from({ length: 7 }, (_row, wd) =>
+    Array.from({ length: 24 }, (_col, hr) => ({ weekday: wd, hour: hr, events: [] }))
   );
 
   for (const e of events) {
@@ -499,7 +717,10 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
     });
   }
 
-  let activeDays = 0, longestStreak = 0, runStreak = 0, peakDay = null;
+  let activeDays = 0,
+    longestStreak = 0,
+    runStreak = 0,
+    peakDay = null;
   for (const c of calCells) {
     c.level = c.future ? -1 : intensityLevel(c.stats.total, maxDay);
     if (!c.future && c.stats.total > 0) {
@@ -514,8 +735,8 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
 
   let maxCell = 0;
   let peakSlot = null;
-  const matrix = matrixBuckets.map(row =>
-    row.map(cell => {
+  const matrix = matrixBuckets.map((row) =>
+    row.map((cell) => {
       const stats = sumEvents(cell.events);
       if (stats.total > maxCell) {
         maxCell = stats.total;
@@ -542,7 +763,7 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
 }
 
 export function computeSessionXray(session) {
-  const evs = [...(session.events || [])].sort((a, b) => a.time - b.time);
+  const evs = (session.events || []).toSorted((a, b) => a.time - b.time);
   const firstTime = evs[0]?.time || session.started || 0;
   const lastTime = evs.at(-1)?.time || firstTime;
   const stats = sumEvents(evs);
@@ -595,7 +816,7 @@ export function computeSessionXray(session) {
 
   const byModel = [...byModelMap.entries()]
     .map(([model, list]) => ({ model, ...sumEvents(list) }))
-    .sort((a, b) => b.total - a.total);
+    .toSorted((a, b) => b.total - a.total);
 
   return {
     id: session.id,
@@ -673,7 +894,10 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
   if (!sessions.length) return [];
 
   const insights = [];
-  const xrays = sessions.map(s => ({ session: s, xray: computeSessionXray({ ...s, events: s.visible || s.events || [] }) }));
+  const xrays = sessions.map((s) => ({
+    session: s,
+    xray: computeSessionXray({ ...s, events: s.visible || s.events || [] })
+  }));
 
   // Detect which providers actually emit cache/reasoning telemetry in this visible slice.
   const cacheCapableProvs = new Set();
@@ -694,16 +918,23 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
     pv.cached += xray.stats.cached;
     visibleProvs.set(prov, pv);
 
-    const pj = visibleProjs.get(session.project) || { key: session.project, label: projectName(session.project), total: 0, sessions: 0 };
+    const pj = visibleProjs.get(session.project) || {
+      key: session.project,
+      label: projectName(session.project),
+      total: 0,
+      sessions: 0
+    };
     pj.total += tot;
     pj.sessions += 1;
     visibleProjs.set(session.project, pj);
   }
 
   // 1. Context snowball: sessions with very large peak single-turn prompts.
-  const bloated = xrays.filter(x => x.xray.peakInput.value >= 180000);
+  const bloated = xrays.filter((x) => x.xray.peakInput.value >= 180000);
   if (bloated.length) {
-    const worst = bloated.reduce((a, b) => (b.xray.peakInput.value > a.xray.peakInput.value ? b : a));
+    const worst = bloated.reduce((a, b) =>
+      b.xray.peakInput.value > a.xray.peakInput.value ? b : a
+    );
     insights.push({
       id: 'context-bloat',
       severity: 'action',
@@ -717,9 +948,9 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
 
   // 2. Heavy cold-start overhead on Event #1.
   const firstInputs = xrays
-    .map(x => ({ session: x.session, xray: x.xray, firstIn: x.xray.points[0]?.input || 0 }))
-    .filter(x => x.firstIn > 0);
-  const medFirstIn = median(firstInputs.map(x => x.firstIn)) || 0;
+    .map((x) => ({ session: x.session, xray: x.xray, firstIn: x.xray.points[0]?.input || 0 }))
+    .filter((x) => x.firstIn > 0);
+  const medFirstIn = median(firstInputs.map((x) => x.firstIn)) || 0;
   if (medFirstIn >= 60000) {
     const heaviestStart = firstInputs.reduce((a, b) => (b.firstIn > a.firstIn ? b : a));
     insights.push({
@@ -729,15 +960,21 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
       title: `New sessions start heavy (~${Math.round(medFirstIn / 1000)}K median turn #1)`,
       detail: `High turn-1 input usually comes from large AGENTS.md/CLAUDE.md rules, idle MCP tool schemas, or auto-attached files. Trim always-on context to cut every turn's baseline.`,
       metric: `${Math.round(medFirstIn / 1000)}K / start`,
-      action: { type: 'xray', sessionId: heaviestStart.session.id, label: 'Inspect heaviest start →' }
+      action: {
+        type: 'xray',
+        sessionId: heaviestStart.session.id,
+        label: 'Inspect heaviest start →'
+      }
     });
   }
 
   // 3. Mid-session model switches (busts prompt cache).
-  const switchSessions = xrays.filter(x => x.xray.switches.length >= 2);
+  const switchSessions = xrays.filter((x) => x.xray.switches.length >= 2);
   if (switchSessions.length) {
     const totalSwitches = switchSessions.reduce((n, x) => n + x.xray.switches.length, 0);
-    const worstSw = switchSessions.reduce((a, b) => (b.xray.switches.length > a.xray.switches.length ? b : a));
+    const worstSw = switchSessions.reduce((a, b) =>
+      b.xray.switches.length > a.xray.switches.length ? b : a
+    );
     insights.push({
       id: 'model-switches',
       severity: 'warn',
@@ -767,7 +1004,12 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
     for (const [model, evs] of byModel) {
       const st = sumEvents(evs);
       const share = overallCap.total ? (st.total / overallCap.total) * 100 : 0;
-      if (share >= 5 && st.input > 0 && st.cacheRate < 75 && st.cacheRate < overallCap.cacheRate - 12) {
+      if (
+        share >= 5 &&
+        st.input > 0 &&
+        st.cacheRate < 75 &&
+        st.cacheRate < overallCap.cacheRate - 12
+      ) {
         if (!worstModel || st.uncached > worstModel.st.uncached) worstModel = { model, st, share };
       }
     }
@@ -779,9 +1021,15 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
         title: `${worstModel.model} cache hit is ${worstModel.st.cacheRate.toFixed(1)}% (vs ${overallCap.cacheRate.toFixed(1)}% avg)`,
         detail: `Low cache reuse multiplies effective input cost up to 10×. Avoid 1-turn cold prompts or >5m idle gaps on this model, or route quick lookups to a lighter tier.`,
         metric: `${worstModel.st.cacheRate.toFixed(0)}% hit`,
-        action: filters.model === worstModel.model
-          ? null
-          : { type: 'filter', key: 'model', value: worstModel.model, label: `Filter ${worstModel.model} →` }
+        action:
+          filters.model === worstModel.model
+            ? null
+            : {
+                type: 'filter',
+                key: 'model',
+                value: worstModel.model,
+                label: `Filter ${worstModel.model} →`
+              }
       });
     }
 
@@ -795,9 +1043,10 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
         title: `Prompt caching saved ~$${Math.round(overallCap.cacheSaved).toLocaleString()} (${overallCap.cacheRate.toFixed(1)}% hit on ${capLabel})`,
         detail: `Strong cache reuse on active threads cuts effective input spend by ~8–9×. Keep follow-up prompts inside the same session window when working on one feature.`,
         metric: `${overallCap.cacheRate.toFixed(1)}% hit`,
-        action: cacheCapableProvs.size === 1 && filters.provider !== capLabel
-          ? { type: 'filter', key: 'provider', value: capLabel, label: `Filter ${capLabel} →` }
-          : null
+        action:
+          cacheCapableProvs.size === 1 && filters.provider !== capLabel
+            ? { type: 'filter', key: 'provider', value: capLabel, label: `Filter ${capLabel} →` }
+            : null
       });
     }
   }
@@ -831,15 +1080,21 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
         title: `${topReasoner.model} spends ${topReasoner.st.reasoningRate.toFixed(0)}% of output on reasoning`,
         detail: `Hidden thinking tokens bill at full output rates. Dial down reasoning effort for simple edits or lookups and keep high effort for debugging & architecture.`,
         metric: `${topReasoner.st.reasoningRate.toFixed(0)}% thinking`,
-        action: filters.model === topReasoner.model
-          ? null
-          : { type: 'filter', key: 'model', value: topReasoner.model, label: `Filter ${topReasoner.model} →` }
+        action:
+          filters.model === topReasoner.model
+            ? null
+            : {
+                type: 'filter',
+                key: 'model',
+                value: topReasoner.model,
+                label: `Filter ${topReasoner.model} →`
+              }
       });
     }
   }
 
   // 6. Pareto repo focus (only when viewing multiple projects).
-  const sortedProjs = [...visibleProjs.values()].sort((a, b) => b.total - a.total);
+  const sortedProjs = [...visibleProjs.values()].toSorted((a, b) => b.total - a.total);
   const topProj = sortedProjs[0];
   const topProjShare = topProj && visibleTotal ? (topProj.total / visibleTotal) * 100 : 0;
   if (topProj && sortedProjs.length >= 2 && topProjShare >= 50 && !filters.project) {
@@ -850,7 +1105,12 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
       title: `${topProj.label} accounts for ${topProjShare.toFixed(1)}% of all tokens`,
       detail: `Most spend concentrates in one repo (${topProj.sessions} sessions). Optimizing instructions, ignore files, or running a Baseline vs Brief/Caveman test here pays off fastest.`,
       metric: `${topProjShare.toFixed(0)}% share`,
-      action: { type: 'filter', key: 'project', value: topProj.key, label: `Focus ${topProj.label} →` }
+      action: {
+        type: 'filter',
+        key: 'project',
+        value: topProj.key,
+        label: `Focus ${topProj.label} →`
+      }
     });
   }
 
@@ -872,7 +1132,9 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
   }
 
   // 8. Prompt user to tag a controlled experiment when none exist.
-  const hasExperiment = sessions.some(s => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome));
+  const hasExperiment = sessions.some(
+    (s) => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome)
+  );
   if (!hasExperiment && sessions.length >= 5) {
     insights.push({
       id: 'tag-experiment',

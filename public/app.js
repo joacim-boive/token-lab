@@ -3,11 +3,15 @@ import {
   median,
   modelOf,
   projectName,
+  stripTrailingSlashes,
   localDateKey,
   selectData,
   buildTimeSeries,
   computeKpis,
   computeBreakdowns,
+  computeBranchCosts,
+  computeBranchTotalForSession,
+  attributePromptCosts,
   computeHeatmaps,
   computeSessionXray,
   computeRecentFeed,
@@ -15,20 +19,32 @@ import {
   downsample
 } from './analytics.js';
 
-const $ = id => document.getElementById(id);
+const $ = (id) => document.getElementById(id);
 
-const fmt = x => Math.round(x || 0).toLocaleString();
-const compact = x => Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 }).format(x || 0);
-const usd = x => {
+const fmt = (x) => Math.round(x || 0).toLocaleString();
+const compact = (x) =>
+  Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 }).format(x || 0);
+const usd = (x) => {
   if (!x || x < 0.005) return '$0.00';
   if (x < 1) return '$' + x.toFixed(2);
   if (x < 100) return '$' + x.toFixed(2);
   return '$' + Math.round(x).toLocaleString();
 };
-const esc = x => String(x ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
-const fmtDate = t => new Date(t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-const fmtTime = t => new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
-const fmtDur = ms => {
+const esc = (x) =>
+  String(x ?? '').replace(
+    /[&<>"']/g,
+    (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[m]
+  );
+const fmtDate = (t) =>
+  new Date(t).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+const fmtTime = (t) =>
+  new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+const fmtDur = (ms) => {
   if (!ms || ms < 1000) return '<1s';
   const s = Math.round(ms / 1000);
   if (s < 60) return `${s}s`;
@@ -36,27 +52,34 @@ const fmtDur = ms => {
   if (m < 60) return `${m}m ${s % 60}s`;
   return `${Math.floor(m / 60)}h ${m % 60}m`;
 };
-const vscodeUrl = p => {
+const vscodeUrl = (p) => {
   if (!p || p === 'unknown') return null;
   const norm = String(p).replace(/\\/g, '/');
   const prefixed = norm.startsWith('/') ? norm : '/' + norm;
-  return 'vscode://file' + prefixed.split('/').map(seg => (/^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg))).join('/');
+  return (
+    'vscode://file' +
+    prefixed
+      .split('/')
+      .map((seg) => (/^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+      .join('/')
+  );
 };
 const shortRel = (filePath, proj) => {
   if (!filePath) return '';
   if (proj && proj !== 'unknown') {
-    const base = proj.replace(/[\\/]+$/, '');
-    if (filePath.startsWith(base + '/') || filePath.startsWith(base + '\\')) return filePath.slice(base.length + 1);
+    const base = stripTrailingSlashes(proj);
+    if (filePath.startsWith(base + '/') || filePath.startsWith(base + '\\'))
+      return filePath.slice(base.length + 1);
   }
   const parts = filePath.split(/[\\/]/);
   return parts.length > 2 ? parts.slice(-2).join('/') : filePath;
 };
 
 const SERIES = [
-  ['Uncached input', 'var(--blue)', s => s.uncached],
-  ['Cached input', 'var(--cached)', s => s.cached],
-  ['Visible output', 'var(--accent)', s => s.visibleOutput],
-  ['Reasoning', 'var(--purple)', s => s.reasoning]
+  ['Uncached input', 'var(--blue)', (s) => s.uncached],
+  ['Cached input', 'var(--cached)', (s) => s.cached],
+  ['Visible output', 'var(--accent)', (s) => s.visibleOutput],
+  ['Reasoning', 'var(--purple)', (s) => s.reasoning]
 ];
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -71,7 +94,10 @@ const ui = {
   drawerSessionId: null,
   xrayMode: 'turn',
   sessionSearch: '',
-  sessionSort: { key: 'started', dir: -1 }
+  sessionSort: { key: 'started', dir: -1 },
+  branchSearch: '',
+  hideDefaultBranches: false,
+  branchSort: { key: 'cost', dir: -1 }
 };
 
 let editing = null;
@@ -90,7 +116,7 @@ const isToday = () => $('period').value === 'today';
 const isLiveView = () => isToday() && !ui.customDay;
 
 function registerHud(payload, prefix = 'h') {
-  const id = prefix + (++hudSeq);
+  const id = prefix + ++hudSeq;
   hudStore.set(id, payload);
   return id;
 }
@@ -104,8 +130,22 @@ function clearHudPrefix(prefix) {
 function opts(id, items) {
   const el = $(id);
   const old = el.value;
-  const label = id === 'model' ? 'models' : id === 'provider' ? 'providers' : 'projects';
-  el.innerHTML = `<option value="">All ${label}</option>` + items.map(x => `<option value="${esc(x)}">${esc(id === 'project' ? `${projectName(x)} — ${x}` : x)}</option>`).join('');
+  const label =
+    id === 'model'
+      ? 'models'
+      : id === 'provider'
+        ? 'providers'
+        : id === 'branch'
+          ? 'branches'
+          : 'projects';
+  el.innerHTML =
+    `<option value="">All ${label}</option>` +
+    items
+      .map(
+        (x) =>
+          `<option value="${esc(x)}">${esc(id === 'project' ? `${projectName(x)} — ${x}` : x)}</option>`
+      )
+      .join('');
   el.value = items.includes(old) ? old : '';
 }
 
@@ -124,7 +164,13 @@ function updateLivePill(flash = false) {
   const live = isLiveView();
   pill.classList.toggle('connected', sseConnected);
   pill.classList.toggle('live', sseConnected && live);
-  txt.textContent = sseConnected ? (live ? 'LIVE · SSE' : 'SYNC · SSE') : (live ? 'LIVE · POLL' : 'POLL');
+  txt.textContent = sseConnected
+    ? live
+      ? 'LIVE · SSE'
+      : 'SYNC · SSE'
+    : live
+      ? 'LIVE · POLL'
+      : 'POLL';
   if (flash) {
     pill.classList.remove('pulse');
     void pill.offsetWidth;
@@ -137,6 +183,7 @@ function currentFilters() {
     period: $('period').value,
     provider: $('provider').value,
     project: $('project').value,
+    branch: $('branch').value,
     model: $('model').value,
     customDay: ui.customDay
   };
@@ -148,6 +195,7 @@ function renderChips() {
   if (f.customDay) chips.push({ key: 'customDay', label: `Day: ${f.customDay}` });
   if (f.provider) chips.push({ key: 'provider', label: `Provider: ${f.provider}` });
   if (f.project) chips.push({ key: 'project', label: `Project: ${projectName(f.project)}` });
+  if (f.branch) chips.push({ key: 'branch', label: `Branch: ${f.branch}` });
   if (f.model) chips.push({ key: 'model', label: `Model: ${f.model}` });
 
   const host = $('active-chips');
@@ -158,13 +206,22 @@ function renderChips() {
   }
   host.hidden = false;
   host.innerHTML =
-    chips.map(c => `<button type="button" class="chip" data-clear="${c.key}">${esc(c.label)} <span class="x">×</span></button>`).join('') +
-    (chips.length > 1 ? '<button type="button" class="chip clear" data-clear="all">Clear all</button>' : '');
+    chips
+      .map(
+        (c) =>
+          `<button type="button" class="chip" data-clear="${c.key}">${esc(c.label)} <span class="x">×</span></button>`
+      )
+      .join('') +
+    (chips.length > 1
+      ? '<button type="button" class="chip clear" data-clear="all">Clear all</button>'
+      : '');
 }
 
 function sparklineSvg(values, color, idPrefix) {
   const pts = downsample(values.length ? values : [0, 0], 28);
-  const W = 96, H = 30, pad = 2;
+  const W = 96,
+    H = 30,
+    pad = 2;
   const max = Math.max(1e-9, ...pts);
   const min = Math.min(0, ...pts);
   const span = Math.max(1e-9, max - min);
@@ -186,16 +243,22 @@ function sparklineSvg(values, color, idPrefix) {
 }
 
 function rowSparkSvg(events) {
-  const vals = downsample((events || []).map(e => (e.input || 0) + (e.output || 0)), 18);
+  const vals = downsample(
+    (events || []).map((e) => (e.input || 0) + (e.output || 0)),
+    18
+  );
   if (!vals.length) return '';
-  const W = 74, H = 20;
+  const W = 74,
+    H = 20;
   const max = Math.max(1, ...vals);
   const bw = Math.max(2, (W - (vals.length - 1) * 1.5) / vals.length);
-  const bars = vals.map((v, i) => {
-    const h = Math.max(2, (v / max) * (H - 2));
-    const x = i * (bw + 1.5);
-    return `<rect x="${x.toFixed(1)}" y="${(H - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="1" fill="var(--accent)" fill-opacity="${(0.35 + 0.65 * (v / max)).toFixed(2)}"/>`;
-  }).join('');
+  const bars = vals
+    .map((v, i) => {
+      const h = Math.max(2, (v / max) * (H - 2));
+      const x = i * (bw + 1.5);
+      return `<rect x="${x.toFixed(1)}" y="${(H - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="1" fill="var(--accent)" fill-opacity="${(0.35 + 0.65 * (v / max)).toFixed(2)}"/>`;
+    })
+    .join('');
   return `<svg class="row-spark" viewBox="0 0 ${W} ${H}" aria-hidden="true">${bars}</svg>`;
 }
 
@@ -211,7 +274,18 @@ function deltaBadge(val, { suffix = '%', goodWhenDown = false, neutral = false, 
   return `<span class="delta ${cls}" title="${esc(title)}">${arrow} ${sign}${rounded.toFixed(1)}${suffix}</span>`;
 }
 
-function kpiCard({ id, label, valueText, rawVal, formatKind, deltaHtml, sparkHtml, footLeft, footRight, revealDelay }) {
+function kpiCard({
+  id,
+  label,
+  valueText,
+  rawVal,
+  formatKind,
+  deltaHtml,
+  sparkHtml,
+  footLeft,
+  footRight,
+  revealDelay
+}) {
   return `<div class="metric ${revealDelay !== null ? 'reveal' : ''}" ${revealDelay !== null ? `style="animation-delay:${revealDelay}ms"` : ''}>
     <div class="metric-head">
       <span class="metric-label">${esc(label)}</span>
@@ -229,17 +303,19 @@ function animateKpis() {
   const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   const nodes = document.querySelectorAll('[data-kpi]');
   const nextVals = {};
-  nodes.forEach(el => {
+  nodes.forEach((el) => {
     const key = el.dataset.kpi;
     const to = Number(el.dataset.raw);
     const kind = el.dataset.fmt;
     nextVals[key] = to;
     const from = prevKpiNums[key];
-    if (reduced || from === undefined || !Number.isFinite(from) || Math.abs(to - from) < 1e-6) return;
+    if (reduced || from === undefined || !Number.isFinite(from) || Math.abs(to - from) < 1e-6)
+      return;
     const start = performance.now();
     const dur = 360;
-    const formatVal = v => kind === 'pct' ? `${v.toFixed(1)}%` : kind === 'int' ? fmt(v) : compact(v);
-    const step = now => {
+    const formatVal = (v) =>
+      kind === 'pct' ? `${v.toFixed(1)}%` : kind === 'int' ? fmt(v) : compact(v);
+    const step = (now) => {
       const p = Math.min(1, (now - start) / dur);
       const eased = 1 - Math.pow(1 - p, 3);
       el.textContent = formatVal(from + (to - from) * eased);
@@ -252,62 +328,88 @@ function animateKpis() {
 }
 
 function renderTimeSeriesChart(buckets, intraday) {
-  if (!buckets.length || buckets.every(b => b.stats.total === 0)) {
+  if (!buckets.length || buckets.every((b) => b.stats.total === 0)) {
     return '<div class="empty">No matching token events in this period. Pick a wider period or clear filters.</div>';
   }
-  const max = Math.max(1, ...buckets.map(b => b.stats.total));
+  const max = Math.max(1, ...buckets.map((b) => b.stats.total));
 
   if (intraday) {
-    const W = 680, H = 172, padT = 12, padB = 4, plotH = H - padT - padB;
+    const W = 680,
+      H = 172,
+      padT = 12,
+      padB = 4,
+      plotH = H - padT - padB;
     const n = buckets.length;
     const xs = buckets.map((_, i) => (n === 1 ? W / 2 : Number(((i / (n - 1)) * W).toFixed(2))));
-    const ys = v => Number((padT + plotH * (1 - v / max)).toFixed(2));
+    const ys = (v) => Number((padT + plotH * (1 - v / max)).toFixed(2));
     let base = buckets.map(() => 0);
     const layers = [];
 
     for (const [, color, fn] of SERIES) {
-      const vals = buckets.map(b => fn(b.stats));
+      const vals = buckets.map((b) => fn(b.stats));
       const top = vals.map((v, i) => base[i] + v);
-      if (vals.some(v => v > 0)) {
+      if (vals.some((v) => v > 0)) {
         if (n === 1) {
-          const y0 = ys(base[0]), y1 = ys(top[0]);
-          layers.push(`<rect x="0" y="${y1}" width="${W}" height="${Math.max(1, y0 - y1)}" fill="${color}" fill-opacity="0.3"/><line x1="0" x2="${W}" y1="${y1}" y2="${y1}" stroke="${color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/>`);
+          const y0 = ys(base[0]),
+            y1 = ys(top[0]);
+          layers.push(
+            `<rect x="0" y="${y1}" width="${W}" height="${Math.max(1, y0 - y1)}" fill="${color}" fill-opacity="0.3"/><line x1="0" x2="${W}" y1="${y1}" y2="${y1}" stroke="${color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/>`
+          );
         } else {
           const topPts = top.map((v, i) => `${xs[i]},${ys(v)}`).join(' ');
-          const botPts = base.map((v, i) => `${xs[i]},${ys(v)}`).reverse().join(' ');
-          layers.push(`<polygon points="${topPts} ${botPts}" fill="${color}" fill-opacity="0.26"/><polyline points="${topPts}" fill="none" stroke="${color}" stroke-width="1.75" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>`);
+          const botPts = base
+            .map((v, i) => `${xs[i]},${ys(v)}`)
+            .toReversed()
+            .join(' ');
+          layers.push(
+            `<polygon points="${topPts} ${botPts}" fill="${color}" fill-opacity="0.26"/><polyline points="${topPts}" fill="none" stroke="${color}" stroke-width="1.75" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>`
+          );
         }
       }
       base = top;
     }
 
     const grid = [0.25, 0.5, 0.75, 1]
-      .map(f => `<line x1="0" x2="${W}" y1="${ys(max * f)}" y2="${ys(max * f)}" stroke="var(--border)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>`)
+      .map(
+        (f) =>
+          `<line x1="0" x2="${W}" y1="${ys(max * f)}" y2="${ys(max * f)}" stroke="var(--border)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>`
+      )
       .join('');
 
-    const slices = buckets.map((b, i) => {
-      const xi = xs[i];
-      const x0 = i === 0 ? 0 : (xs[i - 1] + xi) / 2;
-      const x1 = i === n - 1 ? W : (xi + xs[i + 1]) / 2;
-      const hid = registerHud({ title: `${b.label} (15m slot)`, stats: b.stats, foot: `${b.count} events · est. ${usd(b.stats.cost)}` });
-      return `<g class="slice" data-hud="${hid}"><line class="guide" x1="${xi}" x2="${xi}" y1="${padT}" y2="${H - padB}" vector-effect="non-scaling-stroke"/><rect class="hit" x="${x0.toFixed(2)}" y="0" width="${Math.max(1, x1 - x0).toFixed(2)}" height="${H}"/></g>`;
-    }).join('');
+    const slices = buckets
+      .map((b, i) => {
+        const xi = xs[i];
+        const x0 = i === 0 ? 0 : (xs[i - 1] + xi) / 2;
+        const x1 = i === n - 1 ? W : (xi + xs[i + 1]) / 2;
+        const hid = registerHud({
+          title: `${b.label} (15m slot)`,
+          stats: b.stats,
+          foot: `${b.count} events · est. ${usd(b.stats.cost)}`
+        });
+        return `<g class="slice" data-hud="${hid}"><line class="guide" x1="${xi}" x2="${xi}" y1="${padT}" y2="${H - padB}" vector-effect="non-scaling-stroke"/><rect class="hit" x="${x0.toFixed(2)}" y="0" width="${Math.max(1, x1 - x0).toFixed(2)}" height="${H}"/></g>`;
+      })
+      .join('');
 
     return `<div class="linechart"><span class="axis-max">${esc(compact(max))}</span><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Intraday token consumption chart">${grid}${layers.join('')}${slices}</svg></div>
       <div class="axis-row"><span>${esc(buckets[0].label)}</span><span>${esc(buckets[Math.floor(buckets.length / 2)].label)}</span><span>${esc(buckets.at(-1).label)}</span></div>`;
   }
 
-  const bars = buckets.map(b => {
-    const s = b.stats;
-    const hPct = s.total ? Math.max(2, (s.total / max) * 100) : 0;
-    const hid = registerHud({
-      title: b.label,
-      stats: s,
-      foot: s.total ? `${b.count} events · est. ${usd(s.cost)} · click to zoom` : 'No activity'
-    });
-    const segs = SERIES.map(([, c, fn]) => `<div style="height:${s.total ? (fn(s) / s.total) * 100 : 0}%;background:${c}"></div>`).join('');
-    return `<div class="day ${ui.customDay === b.key ? 'selected' : ''}" data-hud="${hid}" ${s.total ? `data-day="${esc(b.key)}"` : ''}><div class="stack" style="height:${hPct}%">${segs}</div></div>`;
-  }).join('');
+  const bars = buckets
+    .map((b) => {
+      const s = b.stats;
+      const hPct = s.total ? Math.max(2, (s.total / max) * 100) : 0;
+      const hid = registerHud({
+        title: b.label,
+        stats: s,
+        foot: s.total ? `${b.count} events · est. ${usd(s.cost)} · click to zoom` : 'No activity'
+      });
+      const segs = SERIES.map(
+        ([, c, fn]) =>
+          `<div style="height:${s.total ? (fn(s) / s.total) * 100 : 0}%;background:${c}"></div>`
+      ).join('');
+      return `<div class="day ${ui.customDay === b.key ? 'selected' : ''}" data-hud="${hid}" ${s.total ? `data-day="${esc(b.key)}"` : ''}><div class="stack" style="height:${hPct}%">${segs}</div></div>`;
+    })
+    .join('');
 
   return `<div class="bars">${bars}</div>
     <div class="axis-row"><span>${esc(buckets[0].label)}</span><span>${esc(buckets[Math.floor(buckets.length / 2)].label)}</span><span>${esc(buckets.at(-1).label)}</span></div>`;
@@ -315,46 +417,77 @@ function renderTimeSeriesChart(buckets, intraday) {
 
 function renderConsumersPanel(breakdowns, filters) {
   const hasQuotas = breakdowns.quotas.length > 0;
+  const hasBranches = (breakdowns.branches || []).length > 0;
   if (ui.breakdownTab === 'quotas' && !hasQuotas) ui.breakdownTab = 'models';
+  if (ui.breakdownTab === 'branches' && !hasBranches) ui.breakdownTab = 'models';
 
   const tabs = [
     ['models', 'Models'],
     ['projects', 'Projects'],
+    ...(hasBranches ? [['branches', 'Branches']] : []),
     ['providers', 'Providers'],
     ...(hasQuotas ? [['quotas', 'Quotas']] : [])
   ];
 
   let body = '';
   if (ui.breakdownTab === 'quotas') {
-    body = breakdowns.quotas.map(q => `<div class="group">
+    body =
+      breakdowns.quotas
+        .map(
+          (q) => `<div class="group">
       <div class="row"><strong>${q.minutes === 300 ? '5-hour' : q.minutes === 10080 ? 'Weekly' : q.minutes ? esc(q.minutes) + ' min' : esc(q.slot)} · ${esc(q.limit)}</strong><span class="mono">${q.percent.toFixed(1)}%</span></div>
       <div class="track"><div class="fill" style="width:${Math.max(0, Math.min(100, q.percent))}%"></div></div>
       <div class="muted">Observed ${fmtDate(q.time)}${q.reset ? ' · reset ' + fmtDate(q.reset * 1000) : ''}</div>
-    </div>`).join('') || '<div class="empty">No provider quota records found.</div>';
+    </div>`
+        )
+        .join('') || '<div class="empty">No provider quota records found.</div>';
   } else {
     const list = breakdowns[ui.breakdownTab] || [];
-    const filterKey = ui.breakdownTab === 'models' ? 'model' : ui.breakdownTab === 'projects' ? 'project' : 'provider';
+    const isBranchTab = ui.breakdownTab === 'branches';
+    const filterKey =
+      ui.breakdownTab === 'models'
+        ? 'model'
+        : ui.breakdownTab === 'projects'
+          ? 'project'
+          : isBranchTab
+            ? 'branch'
+            : 'provider';
     const activeVal = filters[filterKey];
-    const maxItem = Math.max(1, ...list.map(x => x.total));
+    const maxItem = Math.max(1e-9, ...list.map((x) => (isBranchTab ? x.cost : x.total)));
 
     body = list.length
-      ? `<div class="consumers ${activeVal ? 'has-filter' : ''}">${list.map(item => {
-          const isActive = !item.isOther && activeVal === item.key;
-          const barWidth = Math.max(2, (item.total / maxItem) * 100);
-          const hid = registerHud({
-            title: item.label,
-            stats: item,
-            foot: `${item.sessions} sessions · ${item.share.toFixed(1)}% share · est. ${usd(item.cost)}${item.isOther ? '' : ' · click to filter'}`
-          });
-          const segs = SERIES.map(([, c, fn]) => `<div class="bar-seg" style="width:${item.total ? (fn(item) / item.total) * 100 : 0}%;background:${c}"></div>`).join('');
-          return `<button type="button" class="consumer-row ${item.isOther ? '' : 'clickable'} ${isActive ? 'active' : ''}" data-hud="${hid}" ${item.isOther ? 'disabled' : `data-filter-type="${filterKey}" data-filter-val="${esc(item.key)}"`} title="${esc(item.subtitle || item.label)}">
+      ? `<div class="consumers ${activeVal ? 'has-filter' : ''}">${list
+          .map((item) => {
+            const isActive =
+              !item.isOther &&
+              (isBranchTab
+                ? filters.branch === item.branch &&
+                  (!filters.project || filters.project === item.project)
+                : activeVal === item.key);
+            const barWidth = Math.max(2, ((isBranchTab ? item.cost : item.total) / maxItem) * 100);
+            const hid = registerHud({
+              title: isBranchTab && item.subtitle ? `${item.label} (${item.subtitle})` : item.label,
+              stats: item,
+              foot: `${item.sessions} sessions · ${item.share.toFixed(1)}% share · est. ${usd(item.cost)} · saved ${usd(item.cacheSaved)}${item.isOther ? '' : ' · click to filter'}`
+            });
+            const segs = SERIES.map(
+              ([, c, fn]) =>
+                `<div class="bar-seg" style="width:${item.total ? (fn(item) / item.total) * 100 : 0}%;background:${c}"></div>`
+            ).join('');
+            const filterAttrs = item.isOther
+              ? 'disabled'
+              : isBranchTab
+                ? `data-filter-branch="${esc(item.branch)}" data-filter-proj="${esc(item.project)}"`
+                : `data-filter-type="${filterKey}" data-filter-val="${esc(item.key)}"`;
+            return `<button type="button" class="consumer-row ${item.isOther ? '' : 'clickable'} ${isActive ? 'active' : ''}" data-hud="${hid}" ${filterAttrs} title="${esc(item.subtitle ? `${item.label} · ${item.subtitle}` : item.label)}">
             <div class="consumer-top">
-              <span class="consumer-name">${esc(item.label)}</span>
-              <span class="consumer-vals"><span class="tok">${esc(compact(item.total))}</span><span class="share">${item.share.toFixed(1)}%</span><span class="cost">${esc(usd(item.cost))}</span></span>
+              <span class="consumer-name">${esc(item.label)}${isBranchTab && item.subtitle ? `<span class="branch-sub">${esc(item.subtitle)}</span>` : ''}</span>
+              <span class="consumer-vals">${isBranchTab ? `<span class="cost-strong">${esc(usd(item.cost))}</span><span class="tok">${esc(compact(item.total))}</span><span class="cost">${item.sessions}s</span>` : `<span class="tok">${esc(compact(item.total))}</span><span class="share">${item.share.toFixed(1)}%</span><span class="cost">${esc(usd(item.cost))}</span>`}</span>
             </div>
             <div class="bar-track"><div style="display:flex;width:${barWidth}%;height:100%">${segs}</div></div>
           </button>`;
-        }).join('')}</div>`
+          })
+          .join('')}</div>`
       : '<div class="empty">No matching usage to break down.</div>';
   }
 
@@ -362,7 +495,7 @@ function renderConsumersPanel(breakdowns, filters) {
     <div class="panel-head">
       <div>
         <h2>Top consumers</h2>
-        <div class="panel-sub">${ui.breakdownTab === 'quotas' ? 'Latest provider snapshots' : 'Click any bar to cross-filter dashboard'}</div>
+        <div class="panel-sub">${ui.breakdownTab === 'quotas' ? 'Latest provider snapshots' : ui.breakdownTab === 'branches' ? 'Ranked by est. feature cost · click to filter' : 'Click any bar to cross-filter dashboard'}</div>
       </div>
       <div class="seg">${tabs.map(([k, l]) => `<button type="button" class="${ui.breakdownTab === k ? 'active' : ''}" data-bd-tab="${k}">${l}</button>`).join('')}</div>
     </div>
@@ -376,11 +509,16 @@ function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
   if (ui.heatmapTab === 'calendar') {
     metaParts.push(`<span>Active: <strong>${calMap.activeDays}d</strong></span>`);
     metaParts.push(`<span>Longest streak: <strong>${calMap.longestStreak}d</strong></span>`);
-    if (calMap.peakDay) metaParts.push(`<span>Peak day: <strong>${esc(calMap.peakDay.date)}</strong> (${esc(compact(calMap.peakDay.stats.total))})</span>`);
+    if (calMap.peakDay)
+      metaParts.push(
+        `<span>Peak day: <strong>${esc(calMap.peakDay.date)}</strong> (${esc(compact(calMap.peakDay.stats.total))})</span>`
+      );
   } else {
     if (matrixMap.peakSlot) {
       const ps = matrixMap.peakSlot;
-      metaParts.push(`<span>Peak hour: <strong>${WEEKDAYS[ps.weekday]} ${String(ps.hour).padStart(2, '0')}:00</strong> (${esc(compact(ps.stats.total))})</span>`);
+      metaParts.push(
+        `<span>Peak hour: <strong>${WEEKDAYS[ps.weekday]} ${String(ps.hour).padStart(2, '0')}:00</strong> (${esc(compact(ps.stats.total))})</span>`
+      );
     }
     if (matrixFallback) metaParts.push('<span>Showing full scoped history (0 events today)</span>');
   }
@@ -398,15 +536,28 @@ function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
         monthLabels.push('<span></span>');
       }
     }
-    const cells = calMap.calendar.map(c => {
-      const hid = c.future ? '' : registerHud({
-        title: c.date,
-        stats: c.stats,
-        foot: c.stats.total ? `${c.stats.count} events · est. ${usd(c.stats.cost)} · click to zoom day` : 'No activity'
-      });
-      const cls = ['hm-cell', c.stats.total ? 'clickable' : '', ui.customDay === c.date ? 'selected' : '', c.date === todayKey ? 'today-cell' : ''].filter(Boolean).join(' ');
-      return `<div class="${cls}" data-level="${c.level}" ${hid ? `data-hud="${hid}"` : ''} ${c.stats.total ? `data-day="${c.date}"` : ''}></div>`;
-    }).join('');
+    const cells = calMap.calendar
+      .map((c) => {
+        const hid = c.future
+          ? ''
+          : registerHud({
+              title: c.date,
+              stats: c.stats,
+              foot: c.stats.total
+                ? `${c.stats.count} events · est. ${usd(c.stats.cost)} · click to zoom day`
+                : 'No activity'
+            });
+        const cls = [
+          'hm-cell',
+          c.stats.total ? 'clickable' : '',
+          ui.customDay === c.date ? 'selected' : '',
+          c.date === todayKey ? 'today-cell' : ''
+        ]
+          .filter(Boolean)
+          .join(' ');
+        return `<div class="${cls}" data-level="${c.level}" ${hid ? `data-hud="${hid}"` : ''} ${c.stats.total ? `data-day="${c.date}"` : ''}></div>`;
+      })
+      .join('');
 
     body = `<div class="cal-wrap" style="--cal-weeks:${calMap.weeks}">
       <div class="cal-inner">
@@ -418,18 +569,27 @@ function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
       </div>
     </div>`;
   } else {
-    const hours = Array.from({ length: 24 }, (_, h) => `<div class="matrix-hr">${h % 2 === 0 ? String(h).padStart(2, '0') : ''}</div>`).join('');
-    const rows = matrixMap.matrix.map((row, wd) => {
-      const cells = row.map(c => {
-        const hid = registerHud({
-          title: `${WEEKDAYS[wd]} ${String(c.hour).padStart(2, '0')}:00–${String(c.hour).padStart(2, '0')}:59`,
-          stats: c.stats,
-          foot: c.stats.total ? `${c.stats.count} events · est. ${usd(c.stats.cost)}` : 'No activity'
-        });
-        return `<div class="hm-cell matrix-cell" data-level="${c.level}" data-hud="${hid}"></div>`;
-      }).join('');
-      return `<div class="matrix-wd">${WEEKDAYS[wd]}</div>${cells}`;
-    }).join('');
+    const hours = Array.from(
+      { length: 24 },
+      (_, h) => `<div class="matrix-hr">${h % 2 === 0 ? String(h).padStart(2, '0') : ''}</div>`
+    ).join('');
+    const rows = matrixMap.matrix
+      .map((row, wd) => {
+        const cells = row
+          .map((c) => {
+            const hid = registerHud({
+              title: `${WEEKDAYS[wd]} ${String(c.hour).padStart(2, '0')}:00–${String(c.hour).padStart(2, '0')}:59`,
+              stats: c.stats,
+              foot: c.stats.total
+                ? `${c.stats.count} events · est. ${usd(c.stats.cost)}`
+                : 'No activity'
+            });
+            return `<div class="hm-cell matrix-cell" data-level="${c.level}" data-hud="${hid}"></div>`;
+          })
+          .join('');
+        return `<div class="matrix-wd">${WEEKDAYS[wd]}</div>${cells}`;
+      })
+      .join('');
     body = `<div class="matrix-wrap"><div class="matrix-grid"><div></div>${hours}${rows}</div></div>`;
   }
 
@@ -456,13 +616,19 @@ function renderTelemetryBar(kpis, sel) {
   const liveHot = kpis.live.recentTokens15m > 0;
 
   const tickerHtml = feed.length
-    ? feed.map(item => `<button type="button" class="tick ${freshEvents.has(item.eventKey) ? 'fresh' : ''}" data-xray="${esc(item.sessionId)}" title="Open Session X-Ray for ${esc(item.project)}">
+    ? feed
+        .map(
+          (
+            item
+          ) => `<button type="button" class="tick ${freshEvents.has(item.eventKey) ? 'fresh' : ''}" data-xray="${esc(item.sessionId)}" title="Open Session X-Ray for ${esc(item.project)}">
         <span class="tick-time">${esc(fmtTime(item.time))}</span>
         <span class="tick-proj">${esc(item.projectName)}</span>
         <span class="tick-model">${esc(item.model)}</span>
         <span class="tick-tok">+${esc(compact(item.total))}</span>
         ${item.cached ? `<span class="tick-cache">${Math.round(item.cacheRate)}% cache</span>` : ''}
-      </button>`).join('')
+      </button>`
+        )
+        .join('')
     : '<span class="muted">Waiting for session events…</span>';
 
   return `<section class="telemetry-bar ${liveHot ? 'live-hot' : ''}">
@@ -480,12 +646,16 @@ function renderTelemetryBar(kpis, sel) {
 }
 
 function strategyTable(sessions) {
-  const groups = Map.groupBy(sessions, s => s.strategy || 'Untagged');
+  const groups = Map.groupBy(sessions, (s) => s.strategy || 'Untagged');
   const rowsHtml = [...groups]
-    .sort(([, a], [, b]) => b.reduce((n, s) => n + s.visibleStats.total, 0) - a.reduce((n, s) => n + s.visibleStats.total, 0))
+    .toSorted(
+      ([, a], [, b]) =>
+        b.reduce((n, s) => n + s.visibleStats.total, 0) -
+        a.reduce((n, s) => n + s.visibleStats.total, 0)
+    )
     .map(([name, ss]) => {
       const tot = ss.reduce((n, s) => n + s.visibleStats.total, 0);
-      const med = median(ss.map(s => s.visibleStats.total));
+      const med = median(ss.map((s) => s.visibleStats.total));
       const inp = ss.reduce((n, s) => n + s.visibleStats.input, 0);
       const cached = ss.reduce((n, s) => n + s.visibleStats.cached, 0);
       const cost = ss.reduce((n, s) => n + s.visibleStats.cost, 0);
@@ -497,25 +667,30 @@ function strategyTable(sessions) {
         <td class="num">${inp ? ((cached / inp) * 100).toFixed(1) + '%' : '—'}</td>
         <td class="num">${esc(usd(cost))}</td>
       </tr>`;
-    }).join('');
+    })
+    .join('');
   return `<div class="scroll"><table><thead><tr><th>Strategy</th><th class="num">Sessions</th><th class="num">Tokens</th><th class="num">Median / session</th><th class="num">Cache hit</th><th class="num">Est. API equiv.</th></tr></thead><tbody>${rowsHtml || '<tr><td colspan="6">No sessions yet.</td></tr>'}</tbody></table></div>
     <p class="muted">Observational totals only. Use Experiments tab for matched task comparisons.</p>`;
+}
+
+function renderInsightCta(a) {
+  if (!a) return '';
+  if (a.type === 'xray')
+    return `<button type="button" class="insight-cta" data-xray="${esc(a.sessionId)}">${esc(a.label)}</button>`;
+  if (a.type === 'filter')
+    return `<button type="button" class="insight-cta" data-filter-type="${esc(a.key)}" data-filter-val="${esc(a.value)}">${esc(a.label)}</button>`;
+  if (a.type === 'tab')
+    return `<button type="button" class="insight-cta" data-go-tab="${esc(a.tab)}">${esc(a.label)}</button>`;
+  return '';
 }
 
 function renderInsightsPanel(insights) {
   if (!insights.length) return '';
   const shown = ui.showAllInsights ? insights : insights.slice(0, 4);
-  const toggleBtn = insights.length > 4
-    ? `<button type="button" class="ghost sm" data-toggle-insights>${ui.showAllInsights ? 'Show top 4' : `Show all (${insights.length})`}</button>`
-    : '';
-
-  const cta = a => {
-    if (!a) return '';
-    if (a.type === 'xray') return `<button type="button" class="insight-cta" data-xray="${esc(a.sessionId)}">${esc(a.label)}</button>`;
-    if (a.type === 'filter') return `<button type="button" class="insight-cta" data-filter-type="${esc(a.key)}" data-filter-val="${esc(a.value)}">${esc(a.label)}</button>`;
-    if (a.type === 'tab') return `<button type="button" class="insight-cta" data-go-tab="${esc(a.tab)}">${esc(a.label)}</button>`;
-    return '';
-  };
+  const toggleBtn =
+    insights.length > 4
+      ? `<button type="button" class="ghost sm" data-toggle-insights>${ui.showAllInsights ? 'Show top 4' : `Show all (${insights.length})`}</button>`
+      : '';
 
   return `<div class="panel">
     <div class="panel-head">
@@ -525,7 +700,9 @@ function renderInsightsPanel(insights) {
       </div>
       ${toggleBtn}
     </div>
-    <div class="insights-grid">${shown.map(item => `<article class="insight-card ${esc(item.severity)}">
+    <div class="insights-grid">${shown
+      .map(
+        (item) => `<article class="insight-card ${esc(item.severity)}">
       <div>
         <div class="insight-top">
           <span class="insight-tag">${esc(item.tag)}</span>
@@ -534,8 +711,10 @@ function renderInsightsPanel(insights) {
         <div class="insight-title" style="margin-top:6px">${esc(item.title)}</div>
         <div class="insight-detail" style="margin-top:4px">${esc(item.detail)}</div>
       </div>
-      ${item.action ? `<div class="insight-foot">${cta(item.action)}</div>` : ''}
-    </article>`).join('')}</div>
+      ${item.action ? `<div class="insight-foot">${renderInsightCta(item.action)}</div>` : ''}
+    </article>`
+      )
+      .join('')}</div>
   </div>`;
 }
 
@@ -593,7 +772,10 @@ function overviewView(sel, filters, reveal) {
       valueText: kpis.turns ? compact(kpis.tokPerTurn) : '—',
       rawVal: kpis.tokPerTurn,
       formatKind: 'compact',
-      deltaHtml: deltaBadge(kpis.deltas.tokPerTurnPct, { goodWhenDown: true, title: `${cmp} (lower = leaner prompts)` }),
+      deltaHtml: deltaBadge(kpis.deltas.tokPerTurnPct, {
+        goodWhenDown: true,
+        title: `${cmp} (lower = leaner prompts)`
+      }),
       sparkHtml: sparklineSvg(kpis.sparklines.turns, 'var(--amber)', 'pace'),
       footLeft: `<strong>${fmt(kpis.sessionsCount)}</strong> sessions`,
       footRight: `${fmt(kpis.turns)} turns`,
@@ -643,88 +825,219 @@ function overviewView(sel, filters, reveal) {
     <p class="muted" style="margin-top:12px">Source: ${esc(state.scan.source)}. ${state.sessions.reduce((n, s) => n + s.warnings, 0)} parsing warnings across imported logs.</p>`;
 }
 
+function sortedFilteredBranches(items) {
+  const q = ui.branchSearch.trim().toLowerCase();
+  const filtered = items.filter((b) => {
+    if (ui.hideDefaultBranches && b.isDefaultBranch) return false;
+    if (!q) return true;
+    return (
+      b.branch.toLowerCase().includes(q) ||
+      b.projectName.toLowerCase().includes(q) ||
+      b.project.toLowerCase().includes(q) ||
+      b.topModels.some((m) => m.toLowerCase().includes(q))
+    );
+  });
+  const { key, dir } = ui.branchSort;
+  const val = (b) => {
+    if (key === 'saved') return b.cacheSaved;
+    if (key === 'tokens') return b.total;
+    if (key === 'sessions') return b.sessions;
+    if (key === 'turns') return b.turns;
+    if (key === 'perSession') return b.costPerSession;
+    if (key === 'cache') return b.cacheRate;
+    if (key === 'last') return b.lastTime;
+    return b.cost;
+  };
+  return filtered.toSorted((a, b) => (val(a) - val(b)) * dir);
+}
+
+function renderBranchRows(items) {
+  const list = sortedFilteredBranches(items);
+  if (!list.length)
+    return '<tr><td colspan="10" class="empty">No matching branches in this period.</td></tr>';
+  const maxCost = Math.max(0.01, ...list.map((b) => b.cost));
+  return list
+    .map((b) => {
+      const pct = Math.max(3, (b.cost / maxCost) * 100);
+      const clickAttr =
+        b.sessions === 1
+          ? `data-xray="${esc(b.sessionIds[0])}"`
+          : `data-open-branch="${esc(b.branch)}" data-open-proj="${esc(b.project)}"`;
+      return `<tr class="session-row" ${clickAttr} title="${b.sessions === 1 ? 'Click to open Session X-Ray' : 'Click to view sessions on this branch'}">
+      <td class="path mono" style="max-width:260px" title="${esc(b.branch)}">⎇ ${esc(b.branch)}<span class="sess-sub">${esc(b.projectName)} · ${esc(b.topModels.join(', '))}</span></td>
+      <td><span class="cost-bar-mini"><i style="width:${pct.toFixed(1)}%"></i></span></td>
+      <td class="num cost-strong">${esc(usd(b.cost))}</td>
+      <td class="num positive">${esc(usd(b.cacheSaved))}</td>
+      <td class="num">${esc(compact(b.total))}</td>
+      <td class="num">${fmt(b.sessions)}</td>
+      <td class="num">${fmt(b.turns)}</td>
+      <td class="num">${esc(usd(b.costPerSession))}</td>
+      <td class="num">${b.input ? b.cacheRate.toFixed(0) + '%' : '—'}</td>
+      <td><button type="button" class="sm ghost" data-focus-branch="${esc(b.branch)}" data-focus-proj="${esc(b.project)}">Overview</button></td>
+    </tr>`;
+    })
+    .join('');
+}
+
+function branchesView(sel) {
+  const data = computeBranchCosts(sel.sessions);
+  const shown = sortedFilteredBranches(data.items);
+  const shownCost = shown.reduce((a, b) => a + b.cost, 0);
+  const shownSaved = shown.reduce((a, b) => a + b.cacheSaved, 0);
+  const shownSessions = shown.reduce((a, b) => a + b.sessions, 0);
+  const avgBranch = shown.length ? shownCost / shown.length : 0;
+  const top = shown[0];
+
+  const sortHeader = (k, label, num = true) => {
+    const active = ui.branchSort.key === k;
+    const arrow = active ? (ui.branchSort.dir === -1 ? ' ↓' : ' ↑') : '';
+    return `<th class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-bsort="${k}">${label}${arrow}</th>`;
+  };
+
+  return `<div class="grid">
+      <div class="metric"><div class="metric-head"><span class="metric-label">Branch est. cost</span></div><div class="metric-mid"><div class="value">${esc(usd(shownCost))}</div></div><div class="metric-foot"><span><strong>${esc(usd(shownSaved))}</strong> saved by cache</span><span>API-equiv.</span></div></div>
+      <div class="metric"><div class="metric-head"><span class="metric-label">Tracked branches</span></div><div class="metric-mid"><div class="value">${fmt(shown.length)}</div></div><div class="metric-foot"><span><strong>${fmt(shownSessions)}</strong> sessions</span><span>${ui.hideDefaultBranches ? 'feature only' : 'incl. main/dev'}</span></div></div>
+      <div class="metric"><div class="metric-head"><span class="metric-label">Avg / branch</span></div><div class="metric-mid"><div class="value">${esc(usd(avgBranch))}</div></div><div class="metric-foot"><span><strong>${esc(usd(shownSessions ? shownCost / shownSessions : 0))}</strong> / session</span><span>est.</span></div></div>
+      <div class="metric"><div class="metric-head"><span class="metric-label">Top branch</span></div><div class="metric-mid"><div class="value">${top ? esc(usd(top.cost)) : '—'}</div></div><div class="metric-foot"><span title="${esc(top?.branch || '')}"><strong>${esc(top ? top.branch : 'No branch data')}</strong></span><span>${top ? esc(top.projectName) : ''}</span></div></div>
+    </div>
+    <div class="panel">
+      <div class="sessions-bar">
+        <div>
+          <h2>Feature branch costs (${shown.length})</h2>
+          <div class="panel-sub">Estimated API-equivalent cost per git branch · click a row to inspect sessions or open X-Ray.</div>
+        </div>
+        <div class="branch-tools">
+          <label class="toggle-check"><input id="hide-default-branches" type="checkbox" ${ui.hideDefaultBranches ? 'checked' : ''}> Hide main/master</label>
+          <input id="branch-search" type="search" value="${esc(ui.branchSearch)}" placeholder="Filter branch, repo, model…">
+        </div>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th>Branch / Repo</th>
+            <th>Cost</th>
+            ${sortHeader('cost', 'Est. $')}
+            ${sortHeader('saved', 'Saved $')}
+            ${sortHeader('tokens', 'Tokens')}
+            ${sortHeader('sessions', 'Sess')}
+            ${sortHeader('turns', 'Turns')}
+            ${sortHeader('perSession', '$/Sess')}
+            ${sortHeader('cache', 'Cache')}
+            <th></th>
+          </tr></thead>
+          <tbody id="branches-tbody">${renderBranchRows(data.items)}</tbody>
+        </table>
+      </div>
+      ${data.unattributedSessions ? `<p class="muted" style="margin-top:10px">${fmt(data.unattributedSessions)} sessions in this period (${esc(usd(data.unattributedCost))} est., mostly VS Code copilot-chat) have no git branch recorded in their log.</p>` : ''}
+    </div>`;
+}
+
 function experimentsView({ sessions }) {
-  const eligible = sessions.filter(s => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome));
-  const cohorts = Map.groupBy(eligible, s => JSON.stringify([s.task, modelOf(s)]));
-  return `<div class="panel">
+  const eligible = sessions.filter(
+    (s) => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome)
+  );
+  const cohorts = Map.groupBy(eligible, (s) => JSON.stringify([s.task, modelOf(s)]));
+  return (
+    `<div class="panel">
       <h2>Controlled comparisons</h2>
       <p>Tag sessions with the same globally unique task ID (including across worktrees), use the same starting commit, model, reasoning level and tests. Full-session totals used, regardless of selected period.</p>
       <p class="warning">Manual experiment tracking. One session = one run. Mixed-model sessions are grouped separately. No statistical significance claims.</p>
     </div>` +
-    ([...cohorts].map(([k, ss]) => {
-      const [task, model] = JSON.parse(k);
-      const project = [...new Set(ss.map(s => projectName(s.project)))].join(' · ');
-      const groups = Map.groupBy(ss, s => s.strategy);
-      const stats = [...groups].map(([name, rs]) => {
-        const values = rs.map(s => sumEvents(s.events).total);
-        const passed = rs.filter(s => s.outcome === 'pass').length;
-        return { name, n: rs.length, passed, med: median(values), min: Math.min(...values), max: Math.max(...values), per: passed ? values.reduce((a, b) => a + b, 0) / passed : null };
-      });
-      const baseline = stats.find(x => x.name.toLowerCase() === 'baseline');
-      return `<div class="panel">
+    ([...cohorts]
+      .map(([, ss]) => {
+        const task = ss[0].task;
+        const model = modelOf(ss[0]);
+        const project = [...new Set(ss.map((s) => projectName(s.project)))].join(' · ');
+        const groups = Map.groupBy(ss, (s) => s.strategy);
+        const stats = [...groups].map(([name, rs]) => {
+          const values = rs.map((s) => sumEvents(s.events).total);
+          const passed = rs.filter((s) => s.outcome === 'pass').length;
+          return {
+            name,
+            n: rs.length,
+            passed,
+            med: median(values),
+            min: Math.min(...values),
+            max: Math.max(...values),
+            per: passed ? values.reduce((a, b) => a + b, 0) / passed : null
+          };
+        });
+        const baseline = stats.find((x) => x.name.toLowerCase() === 'baseline');
+        return `<div class="panel">
         <div class="panel-head"><div><h2>${esc(task)}</h2><div class="panel-sub">${esc(project)} · ${esc(model)}</div></div></div>
-        <div class="scroll"><table><thead><tr><th>Strategy</th><th class="num">Runs</th><th class="num">Passed</th><th class="num">Median</th><th class="num">Range</th><th class="num">Tokens / success</th><th class="num">vs baseline*</th></tr></thead><tbody>${stats.map(x => {
-          const delta = baseline?.per && x.per !== null ? (x.per / baseline.per - 1) * 100 : null;
-          return `<tr><td>${esc(x.name)}</td><td class="num">${x.n}</td><td class="num">${x.passed}/${x.n}</td><td class="num">${fmt(x.med)}</td><td class="num">${fmt(x.min)}–${fmt(x.max)}</td><td class="num">${x.per === null ? '—' : fmt(x.per)}</td><td class="num ${delta < 0 ? 'positive' : delta > 0 ? 'negative' : ''}">${delta === null ? '—' : (delta > 0 ? '+' : '') + delta.toFixed(1) + '%'}</td></tr>`;
-        }).join('')}</tbody></table></div>
-        <p class="muted">*All run tokens divided by successful runs; failed runs are charged to the strategy. Untested runs excluded. ${stats.some(x => x.n < 5) ? 'Small sample: repeat runs before drawing conclusions.' : ''}</p>
+        <div class="scroll"><table><thead><tr><th>Strategy</th><th class="num">Runs</th><th class="num">Passed</th><th class="num">Median</th><th class="num">Range</th><th class="num">Tokens / success</th><th class="num">vs baseline*</th></tr></thead><tbody>${stats
+          .map((x) => {
+            const delta = baseline?.per && x.per !== null ? (x.per / baseline.per - 1) * 100 : null;
+            return `<tr><td>${esc(x.name)}</td><td class="num">${x.n}</td><td class="num">${x.passed}/${x.n}</td><td class="num">${fmt(x.med)}</td><td class="num">${fmt(x.min)}–${fmt(x.max)}</td><td class="num">${x.per === null ? '—' : fmt(x.per)}</td><td class="num ${delta < 0 ? 'positive' : delta > 0 ? 'negative' : ''}">${delta === null ? '—' : (delta > 0 ? '+' : '') + delta.toFixed(1) + '%'}</td></tr>`;
+          })
+          .join('')}</tbody></table></div>
+        <p class="muted">*All run tokens divided by successful runs; failed runs are charged to the strategy. Untested runs excluded. ${stats.some((x) => x.n < 5) ? 'Small sample: repeat runs before drawing conclusions.' : ''}</p>
       </div>`;
-    }).join('') || '<div class="panel empty">No assessed experiment runs yet. Open Sessions to tag a baseline and candidate.</div>');
+      })
+      .join('') ||
+      '<div class="panel empty">No assessed experiment runs yet. Open Sessions to tag a baseline and candidate.</div>')
+  );
 }
 
 function sortedFilteredSessions(sessions) {
   const q = ui.sessionSearch.trim().toLowerCase();
   const filtered = q
-    ? sessions.filter(s =>
-        (s.project || '').toLowerCase().includes(q) ||
-        (s.title || '').toLowerCase().includes(q) ||
-        (s.branch || '').toLowerCase().includes(q) ||
-        modelOf(s).toLowerCase().includes(q) ||
-        (s.provider || '').toLowerCase().includes(q) ||
-        (s.strategy || '').toLowerCase().includes(q) ||
-        (s.task || '').toLowerCase().includes(q)
+    ? sessions.filter(
+        (s) =>
+          (s.project || '').toLowerCase().includes(q) ||
+          (s.title || '').toLowerCase().includes(q) ||
+          (s.branch || '').toLowerCase().includes(q) ||
+          modelOf(s).toLowerCase().includes(q) ||
+          (s.provider || '').toLowerCase().includes(q) ||
+          (s.strategy || '').toLowerCase().includes(q) ||
+          (s.task || '').toLowerCase().includes(q)
       )
     : sessions;
 
   const { key, dir } = ui.sessionSort;
-  const val = s => {
+  const val = (s) => {
     if (key === 'tokens') return s.visibleStats.total;
+    if (key === 'cost') return s.visibleStats.cost;
     if (key === 'turns') return s.visibleTurns;
     if (key === 'perTurn') return s.visibleTurns ? s.visibleStats.total / s.visibleTurns : 0;
     if (key === 'cache') return s.visibleStats.cacheRate;
     return s.started || 0;
   };
-  return [...filtered].sort((a, b) => (val(a) - val(b)) * dir);
+  return filtered.toSorted((a, b) => (val(a) - val(b)) * dir);
 }
 
 function renderSessionRows(sessions) {
   const now = Date.now();
   const list = sortedFilteredSessions(sessions);
-  if (!list.length) return '<tr><td colspan="11" class="empty">No matching sessions.</td></tr>';
-  return list.map(s => {
-    const prov = s.provider || 'codex';
-    const active = now - s.lastEventTime <= 15 * 60 * 1000;
-    const perTurn = s.visibleTurns ? s.visibleStats.total / s.visibleTurns : 0;
-    const outcomeTag = s.outcome && s.outcome !== 'unknown'
-      ? ` <span class="pill-badge ${s.outcome === 'pass' ? 'copilot' : 'warn'}">${esc(s.outcome)}</span>`
-      : '';
-    const revTag = s.revision
-      ? ` <small class="mono" title="Captured ${esc(s.revision.captured)}">${esc(s.revision.hash.slice(0, 8))}</small>`
-      : '';
-    return `<tr class="session-row ${active ? 'is-active' : ''}" data-xray="${esc(s.id)}">
+  if (!list.length) return '<tr><td colspan="12" class="empty">No matching sessions.</td></tr>';
+  return list
+    .map((s) => {
+      const prov = s.provider || 'codex';
+      const active = now - s.lastEventTime <= 15 * 60 * 1000;
+      const perTurn = s.visibleTurns ? s.visibleStats.total / s.visibleTurns : 0;
+      const outcomeTag =
+        s.outcome && s.outcome !== 'unknown'
+          ? ` <span class="pill-badge ${s.outcome === 'pass' ? 'copilot' : 'warn'}">${esc(s.outcome)}</span>`
+          : '';
+      const revTag = s.revision
+        ? ` <small class="mono" title="Captured ${esc(s.revision.captured)}">${esc(s.revision.hash.slice(0, 8))}</small>`
+        : '';
+      return `<tr class="session-row ${active ? 'is-active' : ''}" data-xray="${esc(s.id)}">
       <td class="mono">${esc(fmtDate(s.started))}</td>
       <td><span class="pill-badge ${esc(prov)}">${esc(prov)}</span></td>
       <td class="path" title="${esc(s.title ? `${s.title}\n${s.project}` : s.project)}">${esc(projectName(s.project))}${s.title ? `<span class="sess-sub">${esc(s.title)}</span>` : s.branch ? `<span class="sess-sub mono">${esc(s.branch)}</span>` : ''}</td>
       <td class="path mono" title="${esc(modelOf(s))}">${esc(modelOf(s))}</td>
       <td>${rowSparkSvg(s.visible)}</td>
       <td class="num">${esc(compact(s.visibleStats.total))}</td>
+      <td class="num cost-strong">${esc(usd(s.visibleStats.cost))}</td>
       <td class="num">${fmt(s.visibleTurns)}</td>
       <td class="num">${esc(compact(perTurn))}</td>
       <td class="num">${s.visibleStats.input ? s.visibleStats.cacheRate.toFixed(0) + '%' : '—'}</td>
-      <td>${esc(s.strategy || 'Untagged')}${revTag}${s.task ? ` · <small class="mono">${esc(s.task)}</small>` : ''}${outcomeTag}</td>
+      <td class="path">${esc(s.strategy || 'Untagged')}${revTag}${s.task ? ` · <small class="mono">${esc(s.task)}</small>` : ''}${outcomeTag}</td>
       <td><button type="button" class="sm" data-edit="${esc(s.id)}">Label</button></td>
     </tr>`;
-  }).join('');
+    })
+    .join('');
 }
 
 function sessionsView(sel) {
@@ -737,7 +1050,7 @@ function sessionsView(sel) {
     <div class="sessions-bar">
       <div>
         <h2>Sessions (${sel.sessions.length})</h2>
-        <div class="panel-sub">Click any row to open Session X-Ray (context growth, cache ramp &amp; model switches).</div>
+        <div class="panel-sub">Click any row to open Session X-Ray (per-prompt cost, context growth, files touched &amp; VS Code links).</div>
       </div>
       <input id="session-search" type="search" value="${esc(ui.sessionSearch)}" placeholder="Filter title, project, branch, model, strategy…">
     </div>
@@ -750,6 +1063,7 @@ function sessionsView(sel) {
           <th>Model</th>
           <th>Shape</th>
           ${sortHeader('tokens', 'Tokens')}
+          ${sortHeader('cost', 'Est. $')}
           ${sortHeader('turns', 'Turns')}
           ${sortHeader('perTurn', 'Tok/Turn')}
           ${sortHeader('cache', 'Cache')}
@@ -766,15 +1080,22 @@ function renderXrayChart(xray) {
   const pts = xray.points;
   if (!pts.length) return '<div class="empty">No token events recorded in this session.</div>';
 
-  const W = 620, H = 178, padT = 16, padB = 8, plotH = H - padT - padB;
+  const W = 620,
+    H = 178,
+    padT = 16,
+    padB = 8,
+    plotH = H - padT - padB;
   const n = pts.length;
   const cumulative = ui.xrayMode === 'cumulative';
-  const max = Math.max(1, ...pts.map(p => (cumulative ? p.cumTotal : p.total)));
+  const max = Math.max(1, ...pts.map((p) => (cumulative ? p.cumTotal : p.total)));
   const xs = pts.map((_, i) => (n === 1 ? W / 2 : Number(((i / (n - 1)) * W).toFixed(2))));
-  const ys = v => Number((padT + plotH * (1 - v / max)).toFixed(2));
+  const ys = (v) => Number((padT + plotH * (1 - v / max)).toFixed(2));
 
   const grid = [0.25, 0.5, 0.75, 1]
-    .map(f => `<line x1="0" x2="${W}" y1="${ys(max * f)}" y2="${ys(max * f)}" stroke="var(--border)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>`)
+    .map(
+      (f) =>
+        `<line x1="0" x2="${W}" y1="${ys(max * f)}" y2="${ys(max * f)}" stroke="var(--border)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>`
+    )
     .join('');
 
   let layersHtml = '';
@@ -785,57 +1106,72 @@ function renderXrayChart(xray) {
       <polyline points="${linePts}" fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`;
   } else if (n <= 40) {
     const bw = Math.max(4, Math.min(22, (W / n) * 0.72));
-    layersHtml = pts.map((p, i) => {
-      const cx = n === 1 ? W / 2 : (i + 0.5) * (W / n);
-      let yCursor = H - padB;
-      return SERIES.map(([, color, fn]) => {
-        const val = fn(p);
-        if (!val) return '';
-        const h = Math.max(1, (val / max) * plotH);
-        yCursor -= h;
-        return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${yCursor.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${color}" fill-opacity="0.88"/>`;
-      }).join('');
-    }).join('');
+    layersHtml = pts
+      .map((p, i) => {
+        const cx = n === 1 ? W / 2 : (i + 0.5) * (W / n);
+        let yCursor = H - padB;
+        return SERIES.map(([, color, fn]) => {
+          const val = fn(p);
+          if (!val) return '';
+          const h = Math.max(1, (val / max) * plotH);
+          yCursor -= h;
+          return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${yCursor.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${color}" fill-opacity="0.88"/>`;
+        }).join('');
+      })
+      .join('');
   } else {
     let base = pts.map(() => 0);
     const layers = [];
     for (const [, color, fn] of SERIES) {
       const vals = pts.map(fn);
       const top = vals.map((v, i) => base[i] + v);
-      if (vals.some(v => v > 0)) {
+      if (vals.some((v) => v > 0)) {
         const topPts = top.map((v, i) => `${xs[i]},${ys(v)}`).join(' ');
-        const botPts = base.map((v, i) => `${xs[i]},${ys(v)}`).reverse().join(' ');
-        layers.push(`<polygon points="${topPts} ${botPts}" fill="${color}" fill-opacity="0.28"/><polyline points="${topPts}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"/>`);
+        const botPts = base
+          .map((v, i) => `${xs[i]},${ys(v)}`)
+          .toReversed()
+          .join(' ');
+        layers.push(
+          `<polygon points="${topPts} ${botPts}" fill="${color}" fill-opacity="0.28"/><polyline points="${topPts}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"/>`
+        );
       }
       base = top;
     }
     layersHtml = layers.join('');
   }
 
-  const posX = i => (cumulative || n > 40 ? xs[i] : n === 1 ? W / 2 : (i + 0.5) * (W / n));
+  const posX = (i) => (cumulative || n > 40 ? xs[i] : n === 1 ? W / 2 : (i + 0.5) * (W / n));
 
-  const switchMarkers = xray.switches.map(sw => {
-    const x = posX(sw.index);
-    return `<line x1="${x}" x2="${x}" y1="${padT}" y2="${H - padB}" stroke="var(--amber)" stroke-width="1.2" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
+  const switchMarkers = xray.switches
+    .map((sw) => {
+      const x = posX(sw.index);
+      return `<line x1="${x}" x2="${x}" y1="${padT}" y2="${H - padB}" stroke="var(--amber)" stroke-width="1.2" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
       <circle cx="${x}" cy="${padT}" r="3" fill="var(--amber)"/>`;
-  }).join('');
+    })
+    .join('');
 
-  const peakMarker = !cumulative && xray.peakInput.index >= 0
-    ? `<circle cx="${posX(xray.peakInput.index)}" cy="${ys(pts[xray.peakInput.index].total)}" r="3.5" fill="var(--blue)" stroke="var(--bg)" stroke-width="1.5"/>`
-    : '';
+  const peakMarker =
+    !cumulative && xray.peakInput.index >= 0
+      ? `<circle cx="${posX(xray.peakInput.index)}" cy="${ys(pts[xray.peakInput.index].total)}" r="3.5" fill="var(--blue)" stroke="var(--bg)" stroke-width="1.5"/>`
+      : '';
 
-  const slices = pts.map((p, i) => {
-    const xi = posX(i);
-    const x0 = i === 0 ? 0 : (posX(i - 1) + xi) / 2;
-    const x1 = i === n - 1 ? W : (xi + posX(i + 1)) / 2;
-    const hid = registerHud({
-      title: `Event #${p.index} · ${fmtTime(p.time)}`,
-      subtitle: p.model + (p.switched ? ' (switched)' : ''),
-      stats: p,
-      foot: `Cum: ${compact(p.cumTotal)} · est. ${usd(p.cost)}`
-    }, 'd');
-    return `<g class="slice" data-hud="${hid}"><line class="guide" x1="${xi}" x2="${xi}" y1="${padT}" y2="${H - padB}" vector-effect="non-scaling-stroke"/><rect class="hit" x="${x0.toFixed(2)}" y="0" width="${Math.max(1, x1 - x0).toFixed(2)}" height="${H}"/></g>`;
-  }).join('');
+  const slices = pts
+    .map((p, i) => {
+      const xi = posX(i);
+      const x0 = i === 0 ? 0 : (posX(i - 1) + xi) / 2;
+      const x1 = i === n - 1 ? W : (xi + posX(i + 1)) / 2;
+      const hid = registerHud(
+        {
+          title: `Event #${p.index} · ${fmtTime(p.time)}`,
+          subtitle: p.model + (p.switched ? ' (switched)' : ''),
+          stats: p,
+          foot: `Cum: ${compact(p.cumTotal)} · est. ${usd(p.cost)}`
+        },
+        'd'
+      );
+      return `<g class="slice" data-hud="${hid}"><line class="guide" x1="${xi}" x2="${xi}" y1="${padT}" y2="${H - padB}" vector-effect="non-scaling-stroke"/><rect class="hit" x="${x0.toFixed(2)}" y="0" width="${Math.max(1, x1 - x0).toFixed(2)}" height="${H}"/></g>`;
+    })
+    .join('');
 
   return `<div class="xray-chart">
     <span class="axis-max">${esc(compact(max))}</span>
@@ -847,7 +1183,8 @@ function renderXrayChart(xray) {
 function renderPreviewHtml(preview, session) {
   if (!preview) return '<div class="muted mono">Reading local session log…</div>';
   if (preview.error) return `<div class="muted">Preview unavailable: ${esc(preview.error)}</div>`;
-  if (preview.missing) return '<div class="muted">Original log file no longer on disk (stats preserved in SQLite).</div>';
+  if (preview.missing)
+    return '<div class="muted">Original log file no longer on disk (stats preserved in SQLite).</div>';
 
   const files = preview.files || [];
   const prompts = preview.prompts || [];
@@ -857,19 +1194,46 @@ function renderPreviewHtml(preview, session) {
 
   const filesHtml = files.length
     ? `<div class="muted mono" style="margin-bottom:6px">FILES TOUCHED (${files.length}) · click to open in VS Code</div>
-       <div class="file-chips">${files.map(f => {
-         const href = vscodeUrl(f.path);
-         const label = shortRel(f.path, session.project);
-         const cls = `file-chip ${f.op === 'create' ? 'created' : ''}`;
-         return href
-           ? `<a class="${cls}" href="${esc(href)}" title="${esc(f.path)}">${esc(label)} <span class="cnt">×${f.count}</span></a>`
-           : `<span class="${cls}" title="${esc(f.path)}">${esc(label)} <span class="cnt">×${f.count}</span></span>`;
-       }).join('')}</div>`
+       <div class="file-chips">${files
+         .map((f) => {
+           const href = vscodeUrl(f.path);
+           const label = shortRel(f.path, session.project);
+           const cls = `file-chip ${f.op === 'create' ? 'created' : ''}`;
+           return href
+             ? `<a class="${cls}" href="${esc(href)}" title="${esc(f.path)}">${esc(label)} <span class="cnt">×${f.count}</span></a>`
+             : `<span class="${cls}" title="${esc(f.path)}">${esc(label)} <span class="cnt">×${f.count}</span></span>`;
+         })
+         .join('')}</div>`
     : '';
 
-  const promptsHtml = prompts.length
-    ? `<div class="muted mono" style="margin-bottom:6px">USER PROMPTS (${preview.promptCount || prompts.length}${preview.promptCount > prompts.length ? `, showing first ${prompts.length}` : ''})</div>
-       <div class="prompt-list">${prompts.map((p, i) => `<div class="prompt-item"><span class="p-idx">#${i + 1}${p.time ? ' · ' + esc(fmtTime(p.time)) : ''}</span><span class="p-txt">${esc(p.text)}</span></div>`).join('')}</div>`
+  const attributed = attributePromptCosts(prompts, session.events || []);
+  const maxPromptCost = Math.max(0.0001, ...attributed.items.map((p) => p.cost));
+  const topPromptIdx =
+    attributed.items.length >= 2
+      ? attributed.items.reduce((best, p) => (p.cost > best.cost ? p : best), attributed.items[0])
+          .index
+      : -1;
+
+  const promptsHtml = attributed.items.length
+    ? `<div class="muted mono" style="margin-bottom:6px">USER PROMPTS &amp; COST (${preview.promptCount || attributed.items.length}${preview.promptCount > attributed.items.length ? `, showing first ${attributed.items.length}` : ''})</div>
+       <div class="prompt-list">${attributed.items
+         .map((p) => {
+           const isTop = p.index === topPromptIdx && p.cost > 0;
+           const barPct = p.cost > 0 ? Math.max(3, (p.cost / maxPromptCost) * 100) : 0;
+           const meta =
+             p.calls > 0
+               ? `<span class="prompt-cost">${esc(usd(p.cost))}</span><span>${esc(compact(p.total))}</span><span>${p.calls} ${p.calls === 1 ? 'call' : 'calls'}</span>${p.input && p.cached ? `<span>${p.cacheRate.toFixed(0)}% cache</span>` : ''}`
+               : '<span>no usage logged</span>';
+           return `<div class="prompt-item ${isTop ? 'top-cost' : ''}">
+           <div class="prompt-head">
+             <span class="p-idx">#${p.index}${p.time ? ' · ' + esc(fmtTime(p.time)) : ''}${isTop ? ' · priciest' : ''}</span>
+             <span class="prompt-meta">${meta}</span>
+           </div>
+           <div class="p-txt">${esc(p.text)}</div>
+           ${barPct ? `<div class="prompt-bar"><i style="width:${barPct.toFixed(1)}%"></i></div>` : ''}
+         </div>`;
+         })
+         .join('')}</div>`
     : '';
 
   return filesHtml + promptsHtml;
@@ -892,7 +1256,10 @@ async function loadSessionPreview(session) {
     if (data.branch && !session.branch) {
       const eb = document.querySelector('#drawer .eyebrow');
       if (eb && !eb.querySelector('.branch-pill')) {
-        eb.insertAdjacentHTML('beforeend', `<span class="branch-pill">⎇ ${esc(data.branch)}</span>`);
+        eb.insertAdjacentHTML(
+          'beforeend',
+          `<span class="branch-pill">⎇ ${esc(data.branch)}</span>`
+        );
       }
     }
   } catch (err) {
@@ -913,7 +1280,7 @@ function renderDrawer() {
     backdrop.hidden = true;
     return;
   }
-  const session = state.sessions.find(s => s.id === ui.drawerSessionId);
+  const session = state.sessions.find((s) => s.id === ui.drawerSessionId);
   if (!session) {
     ui.drawerSessionId = null;
     drawer.hidden = true;
@@ -931,34 +1298,58 @@ function renderDrawer() {
 
   const repoHref = vscodeUrl(session.project);
   const logHref = vscodeUrl(session.file);
-  const resumeCmd = xray.provider === 'copilot'
-    ? `copilot --resume ${session.id}`
-    : xray.provider === 'codex'
-      ? `codex resume ${session.id}`
-      : null;
+  const resumeCmd =
+    xray.provider === 'copilot'
+      ? `copilot --resume ${session.id}`
+      : xray.provider === 'codex'
+        ? `codex resume ${session.id}`
+        : null;
 
   const ideBtns = [
-    repoHref ? `<a class="ide-btn primary-link" href="${esc(repoHref)}" title="Open project folder in VS Code">↗ Open repo in VS Code</a>` : '',
-    logHref ? `<a class="ide-btn" href="${esc(logHref)}" title="Open raw session log in VS Code">↗ Open log in VS Code</a>` : '',
-    resumeCmd ? `<button type="button" class="ide-btn" data-copy="${esc(resumeCmd)}" title="${esc(resumeCmd)}">⌘ Copy resume cmd</button>` : '',
-    xray.provider === 'copilot-chat' && title ? `<button type="button" class="ide-btn" data-copy="${esc(title)}" title="Copy chat title to search in VS Code Chat History">⌘ Copy chat title</button>` : ''
-  ].filter(Boolean).join('');
+    repoHref
+      ? `<a class="ide-btn primary-link" href="${esc(repoHref)}" title="Open project folder in VS Code">↗ Open repo in VS Code</a>`
+      : '',
+    logHref
+      ? `<a class="ide-btn" href="${esc(logHref)}" title="Open raw session log in VS Code">↗ Open log in VS Code</a>`
+      : '',
+    resumeCmd
+      ? `<button type="button" class="ide-btn" data-copy="${esc(resumeCmd)}" title="${esc(resumeCmd)}">⌘ Copy resume cmd</button>`
+      : '',
+    xray.provider === 'copilot-chat' && title
+      ? `<button type="button" class="ide-btn" data-copy="${esc(title)}" title="Copy chat title to search in VS Code Chat History">⌘ Copy chat title</button>`
+      : ''
+  ]
+    .filter(Boolean)
+    .join('');
 
+  const branchTot = computeBranchTotalForSession(state.sessions, { ...session, branch });
   const callouts = [
     `<span class="callout-pill peak">Peak prompt: ${esc(compact(xray.peakInput.value))} (#${xray.peakInput.index + 1})</span>`,
     `<span class="callout-pill cache">Cache saved: ${esc(usd(s.cacheSaved))} (${s.cacheRate.toFixed(1)}%)</span>`,
-    ...(xray.switches.length ? [`<span class="callout-pill switch">Model switches: ${xray.switches.length}</span>`] : []),
-    ...(session.strategy ? [`<span class="callout-pill">Strategy: ${esc(session.strategy)}</span>`] : [])
+    ...(branchTot
+      ? [
+          `<button type="button" class="callout-pill branch-link" data-focus-branch="${esc(branchTot.branch)}" data-focus-proj="${esc(branchTot.project)}" title="Filter Overview to entire branch">⎇ Branch total (${branchTot.sessions}s): ${esc(usd(branchTot.cost))} · ${esc(compact(branchTot.total))}</button>`
+        ]
+      : []),
+    ...(xray.switches.length
+      ? [`<span class="callout-pill switch">Model switches: ${xray.switches.length}</span>`]
+      : []),
+    ...(session.strategy
+      ? [`<span class="callout-pill">Strategy: ${esc(session.strategy)}</span>`]
+      : [])
   ].join('');
 
-  const byModelHtml = xray.byModel.length > 1
-    ? `<div class="drawer-section">
+  const byModelHtml =
+    xray.byModel.length > 1
+      ? `<div class="drawer-section">
         <h3>Models in session</h3>
-        <div class="scroll"><table><thead><tr><th>Model</th><th class="num">Events</th><th class="num">Tokens</th><th class="num">Cache</th><th class="num">Est. cost</th></tr></thead><tbody>${xray.byModel.map(m => `<tr><td class="mono">${esc(m.model)}</td><td class="num">${m.count}</td><td class="num">${esc(compact(m.total))}</td><td class="num">${m.input ? m.cacheRate.toFixed(0) + '%' : '—'}</td><td class="num">${esc(usd(m.cost))}</td></tr>`).join('')}</tbody></table></div>
+        <div class="scroll"><table><thead><tr><th>Model</th><th class="num">Events</th><th class="num">Tokens</th><th class="num">Cache</th><th class="num">Est. cost</th></tr></thead><tbody>${xray.byModel.map((m) => `<tr><td class="mono">${esc(m.model)}</td><td class="num">${m.count}</td><td class="num">${esc(compact(m.total))}</td><td class="num">${m.input ? m.cacheRate.toFixed(0) + '%' : '—'}</td><td class="num">${esc(usd(m.cost))}</td></tr>`).join('')}</tbody></table></div>
       </div>`
-    : '';
+      : '';
 
-  const logRows = xray.points.map(p => `<tr>
+  const logRows = xray.points
+    .map(
+      (p) => `<tr>
     <td class="num">${p.index}</td>
     <td class="mono">${esc(fmtTime(p.time))}</td>
     <td class="mono">${esc(p.model)}${p.switched ? ' <span class="pill-badge warn">switch</span>' : ''}</td>
@@ -966,7 +1357,10 @@ function renderDrawer() {
     <td class="num">${esc(compact(p.cached))}</td>
     <td class="num">${esc(compact(p.output))}</td>
     <td class="num">${p.input ? p.cacheRate.toFixed(0) + '%' : '—'}</td>
-  </tr>`).join('');
+    <td class="num">${esc(usd(p.cost))}</td>
+  </tr>`
+    )
+    .join('');
 
   $('drawer-body').innerHTML = `
     <div class="drawer-head">
@@ -1013,7 +1407,7 @@ function renderDrawer() {
     <div class="drawer-section">
       <h3>Event timeline (${xray.points.length})</h3>
       <div class="event-log">
-        <table><thead><tr><th class="num">#</th><th>Time</th><th>Model</th><th class="num">Fresh in</th><th class="num">Cached</th><th class="num">Out</th><th class="num">Cache</th></tr></thead><tbody>${logRows}</tbody></table>
+        <table><thead><tr><th class="num">#</th><th>Time</th><th>Model</th><th class="num">Fresh in</th><th class="num">Cached</th><th class="num">Out</th><th class="num">Cache</th><th class="num">Est. $</th></tr></thead><tbody>${logRows}</tbody></table>
       </div>
     </div>
   `;
@@ -1026,7 +1420,8 @@ function renderDrawer() {
 }
 
 function render({ reveal = false } = {}) {
-  const searchFocused = document.activeElement?.id === 'session-search';
+  const activeId = document.activeElement?.id;
+  const searchFocused = activeId === 'session-search' || activeId === 'branch-search';
   const selStart = searchFocused ? document.activeElement.selectionStart : null;
   const selEnd = searchFocused ? document.activeElement.selectionEnd : null;
 
@@ -1040,12 +1435,14 @@ function render({ reveal = false } = {}) {
   $('content').innerHTML =
     ui.tab === 'overview'
       ? overviewView(sel, filters, reveal)
-      : ui.tab === 'experiments'
-        ? experimentsView(sel)
-        : sessionsView(sel);
+      : ui.tab === 'branches'
+        ? branchesView(sel)
+        : ui.tab === 'experiments'
+          ? experimentsView(sel)
+          : sessionsView(sel);
 
   if (searchFocused) {
-    const inp = $('session-search');
+    const inp = $(activeId);
     if (inp) {
       inp.focus();
       if (selStart !== null) inp.setSelectionRange(selStart, selEnd);
@@ -1056,7 +1453,7 @@ function render({ reveal = false } = {}) {
 }
 
 function openEdit(id) {
-  editing = state.sessions.find(s => s.id === id);
+  editing = state.sessions.find((s) => s.id === id);
   if (!editing) return;
   const f = $('tagform');
   f.elements.strategy.value = editing.strategy || '';
@@ -1116,7 +1513,9 @@ function trackNewEvents(sessions) {
   initializedEvents = true;
   freshEvents = newlyAdded;
   if (newlyAdded.size) {
-    setTimeout(() => { freshEvents = new Set(); }, 3000);
+    setTimeout(() => {
+      freshEvents = new Set();
+    }, 3000);
   }
   return newlyAdded.size;
 }
@@ -1132,9 +1531,13 @@ async function load({ forceRender = false, reveal = false } = {}) {
 
     if (versionChanged || forceRender) {
       const added = trackNewEvents(state.sessions);
-      opts('provider', [...new Set(state.sessions.map(s => s.provider || 'codex'))].sort());
-      opts('project', [...new Set(state.sessions.map(s => s.project))].sort());
-      opts('model', [...new Set(state.sessions.flatMap(s => s.events.map(e => e.model)))].sort());
+      opts('provider', [...new Set(state.sessions.map((s) => s.provider || 'codex'))].toSorted());
+      opts('project', [...new Set(state.sessions.map((s) => s.project))].toSorted());
+      opts('branch', [...new Set(state.sessions.map((s) => s.branch).filter(Boolean))].toSorted());
+      opts(
+        'model',
+        [...new Set(state.sessions.flatMap((s) => s.events.map((e) => e.model)))].toSorted()
+      );
       if (added > 0) updateLivePill(true);
       render({ reveal });
     }
@@ -1146,13 +1549,16 @@ async function load({ forceRender = false, reveal = false } = {}) {
 function connectStream() {
   const wantLive = isLiveView() ? '1' : '0';
   if (sse && sseLiveParam === wantLive) return;
-  if (sse) { sse.close(); sse = null; }
+  if (sse) {
+    sse.close();
+    sse = null;
+  }
   if (typeof EventSource === 'undefined') return;
   sseLiveParam = wantLive;
   try {
     const es = new EventSource(`/api/events?live=${wantLive}`);
     sse = es;
-    es.addEventListener('ready', ev => {
+    es.addEventListener('ready', (ev) => {
       sseConnected = true;
       updateLivePill(false);
       try {
@@ -1161,17 +1567,19 @@ function connectStream() {
         if (d.version && d.version !== state.version) void load();
       } catch {}
     });
-    es.addEventListener('scan', ev => {
-      try { updateStatusText(JSON.parse(ev.data).scan); } catch {}
+    es.addEventListener('scan', (ev) => {
+      try {
+        updateStatusText(JSON.parse(ev.data).scan);
+      } catch {}
     });
     es.addEventListener('update', () => {
       updateLivePill(true);
       if (!$('edit').open) void load();
     });
-    es.onerror = () => {
+    es.addEventListener('error', () => {
       sseConnected = false;
       updateLivePill(false);
-    };
+    });
   } catch {
     sseConnected = false;
     updateLivePill(false);
@@ -1179,13 +1587,13 @@ function connectStream() {
 }
 
 /* Delegated Events */
-document.addEventListener('pointermove', e => {
+document.addEventListener('pointermove', (e) => {
   const target = e.target.closest?.('[data-hud]');
   if (target) showHud(target.dataset.hud, e.clientX, e.clientY);
   else hideHud();
 });
 
-document.addEventListener('click', e => {
+document.addEventListener('click', (e) => {
   const editBtn = e.target.closest?.('[data-edit]');
   if (editBtn) {
     e.stopPropagation();
@@ -1198,11 +1606,18 @@ document.addEventListener('click', e => {
     e.stopPropagation();
     const text = copyBtn.dataset.copy;
     const orig = copyBtn.textContent;
-    navigator.clipboard?.writeText(text).then(() => {
-      copyBtn.textContent = '✓ Copied';
-      copyBtn.classList.add('copied');
-      setTimeout(() => { copyBtn.textContent = orig; copyBtn.classList.remove('copied'); }, 1500);
-    }).catch(() => {});
+    void (async () => {
+      if (!navigator.clipboard) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.textContent = '✓ Copied';
+        copyBtn.classList.add('copied');
+        setTimeout(() => {
+          copyBtn.textContent = orig;
+          copyBtn.classList.remove('copied');
+        }, 1500);
+      } catch {}
+    })();
     return;
   }
 
@@ -1243,7 +1658,9 @@ document.addEventListener('click', e => {
   const goTab = e.target.closest?.('[data-go-tab]');
   if (goTab) {
     ui.tab = goTab.dataset.goTab;
-    document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('active', x.dataset.tab === ui.tab));
+    document
+      .querySelectorAll('[data-tab]')
+      .forEach((x) => x.classList.toggle('active', x.dataset.tab === ui.tab));
     render({ reveal: true });
     return;
   }
@@ -1255,6 +1672,7 @@ document.addEventListener('click', e => {
       ui.customDay = null;
       $('provider').value = '';
       $('project').value = '';
+      $('branch').value = '';
       $('model').value = '';
     } else if (k === 'customDay') {
       ui.customDay = null;
@@ -1262,6 +1680,53 @@ document.addEventListener('click', e => {
       $(k).value = '';
     }
     connectStream();
+    render();
+    return;
+  }
+
+  const branchFilterBtn = e.target.closest?.('[data-filter-branch]');
+  if (branchFilterBtn) {
+    const br = branchFilterBtn.dataset.filterBranch;
+    const proj = branchFilterBtn.dataset.filterProj || '';
+    const same = $('branch').value === br && (!proj || $('project').value === proj);
+    $('branch').value = same ? '' : br;
+    if (!same && proj && /^(main|master|develop|dev)$/i.test(br)) $('project').value = proj;
+    render();
+    return;
+  }
+
+  const focusBranchBtn = e.target.closest?.('[data-focus-branch]');
+  if (focusBranchBtn) {
+    e.stopPropagation();
+    $('branch').value = focusBranchBtn.dataset.focusBranch;
+    if (focusBranchBtn.dataset.focusProj) $('project').value = focusBranchBtn.dataset.focusProj;
+    ui.drawerSessionId = null;
+    ui.tab = 'overview';
+    document
+      .querySelectorAll('[data-tab]')
+      .forEach((x) => x.classList.toggle('active', x.dataset.tab === 'overview'));
+    renderDrawer();
+    render({ reveal: true });
+    return;
+  }
+
+  const openBranchRow = e.target.closest?.('[data-open-branch]');
+  if (openBranchRow) {
+    $('branch').value = openBranchRow.dataset.openBranch;
+    if (openBranchRow.dataset.openProj) $('project').value = openBranchRow.dataset.openProj;
+    ui.tab = 'sessions';
+    document
+      .querySelectorAll('[data-tab]')
+      .forEach((x) => x.classList.toggle('active', x.dataset.tab === 'sessions'));
+    render({ reveal: true });
+    return;
+  }
+
+  const bsortEl = e.target.closest?.('[data-bsort]');
+  if (bsortEl) {
+    const k = bsortEl.dataset.bsort;
+    if (ui.branchSort.key === k) ui.branchSort.dir *= -1;
+    else ui.branchSort = { key: k, dir: -1 };
     render();
     return;
   }
@@ -1303,24 +1768,39 @@ document.addEventListener('click', e => {
   }
 });
 
-document.addEventListener('input', e => {
-  if (e.target.id !== 'session-search') return;
-  ui.sessionSearch = e.target.value;
-  const tbody = $('sessions-tbody');
-  if (tbody) {
-    const sel = selectData(state.sessions, currentFilters());
-    tbody.innerHTML = renderSessionRows(sel.sessions);
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'session-search') {
+    ui.sessionSearch = e.target.value;
+    const tbody = $('sessions-tbody');
+    if (tbody) {
+      const sel = selectData(state.sessions, currentFilters());
+      tbody.innerHTML = renderSessionRows(sel.sessions);
+    }
+  } else if (e.target.id === 'branch-search') {
+    ui.branchSearch = e.target.value;
+    const tbody = $('branches-tbody');
+    if (tbody) {
+      const sel = selectData(state.sessions, currentFilters());
+      tbody.innerHTML = renderBranchRows(computeBranchCosts(sel.sessions).items);
+    }
   }
 });
 
-document.addEventListener('keydown', e => {
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'hide-default-branches') {
+    ui.hideDefaultBranches = e.target.checked;
+    render();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && ui.drawerSessionId && !$('edit').open) {
     ui.drawerSessionId = null;
     renderDrawer();
   }
 });
 
-$('tagform').onsubmit = async e => {
+$('tagform').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.currentTarget;
   try {
@@ -1341,34 +1821,34 @@ $('tagform').onsubmit = async e => {
   } catch (err) {
     $('formerror').textContent = err.message;
   }
-};
+});
 
-$('cancel').onclick = () => $('edit').close();
+$('cancel').addEventListener('click', () => $('edit').close());
 
-$('tabs').onclick = e => {
+$('tabs').addEventListener('click', (e) => {
   const b = e.target.closest('[data-tab]');
   if (!b) return;
   ui.tab = b.dataset.tab;
-  document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('active', x === b));
+  document.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('active', x === b));
   render({ reveal: true });
-};
+});
 
-for (const id of ['period', 'provider', 'project', 'model']) {
-  $(id).onchange = () => {
+for (const id of ['period', 'provider', 'project', 'branch', 'model']) {
+  $(id).addEventListener('change', () => {
     if (id === 'period') ui.customDay = null;
     connectStream();
     render();
-  };
+  });
 }
 
-$('refresh').onclick = async () => {
+$('refresh').addEventListener('click', async () => {
   try {
     await fetch('/api/refresh', { method: 'POST' });
     await load({ forceRender: true });
   } catch (e) {
     $('status').textContent = e.message;
   }
-};
+});
 
 /* Boot */
 await load({ forceRender: true, reveal: true });
@@ -1383,4 +1863,3 @@ setInterval(async () => {
   if (live) await fetch('/api/refresh', { method: 'POST' }).catch(() => {});
   void load();
 }, 5000);
-

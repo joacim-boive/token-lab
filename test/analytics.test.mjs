@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -8,6 +8,9 @@ import {
   selectData,
   computeKpis,
   computeBreakdowns,
+  computeBranchCosts,
+  computeBranchTotalForSession,
+  attributePromptCosts,
   computeHeatmaps,
   computeSessionXray,
   computeRecentFeed,
@@ -31,8 +34,22 @@ test('period-over-period KPIs, cache savings, tokens/turn and 15m burn rate', ()
       turns: 2,
       quotas: [],
       events: [
-        { time: now - 8 * 60000, model: 'claude-sonnet-5', input: 100000, cached: 80000, output: 10000, reasoning: 4000 },
-        { time: now - 2 * 60000, model: 'claude-sonnet-5', input: 50000, cached: 40000, output: 5000, reasoning: 1000 }
+        {
+          time: now - 8 * 60000,
+          model: 'claude-sonnet-5',
+          input: 100000,
+          cached: 80000,
+          output: 10000,
+          reasoning: 4000
+        },
+        {
+          time: now - 2 * 60000,
+          model: 'claude-sonnet-5',
+          input: 50000,
+          cached: 40000,
+          output: 5000,
+          reasoning: 1000
+        }
       ]
     },
     {
@@ -43,7 +60,14 @@ test('period-over-period KPIs, cache savings, tokens/turn and 15m burn rate', ()
       turns: 2,
       quotas: [],
       events: [
-        { time: now - 10 * DAY, model: 'claude-sonnet-5', input: 100000, cached: 50000, output: 10000, reasoning: 2000 }
+        {
+          time: now - 10 * DAY,
+          model: 'claude-sonnet-5',
+          input: 100000,
+          cached: 50000,
+          output: 10000,
+          reasoning: 2000
+        }
       ]
     }
   ];
@@ -73,8 +97,18 @@ test('breakdowns aggregate top consumers, roll up Other and retain quotas', () =
     project: `/work/proj-${i}`,
     started: now - i * 60000,
     turns: 1,
-    quotas: i === 0 ? [{ time: now, slot: 'primary', percent: 42, minutes: 300, limit: 'default' }] : [],
-    events: [{ time: now - i * 60000, model: `model-${i}`, input: (10 - i) * 1000, cached: 0, output: 100, reasoning: 0 }]
+    quotas:
+      i === 0 ? [{ time: now, slot: 'primary', percent: 42, minutes: 300, limit: 'default' }] : [],
+    events: [
+      {
+        time: now - i * 60000,
+        model: `model-${i}`,
+        input: (10 - i) * 1000,
+        cached: 0,
+        output: 100,
+        reasoning: 0
+      }
+    ]
   }));
 
   const sel = selectData(sessions, { period: '7' }, now);
@@ -87,7 +121,13 @@ test('breakdowns aggregate top consumers, roll up Other and retain quotas', () =
   assert.equal(bd.quotas[0].percent, 42);
 
   // Cross-filter mode keeps sibling projects selectable while narrowing models to selected project.
-  const cross = computeBreakdowns(sel.sessions, sessions, 4, { period: '7', project: '/work/proj-0', provider: '', model: '', customDay: null }, now);
+  const cross = computeBreakdowns(
+    sel.sessions,
+    sessions,
+    4,
+    { period: '7', project: '/work/proj-0', provider: '', model: '', customDay: null },
+    now
+  );
   assert.equal(cross.projects.length, 5);
   assert.equal(cross.models.length, 1);
   assert.equal(cross.models[0].key, 'model-0');
@@ -102,9 +142,30 @@ test('session X-Ray tracks cumulative burn, peak prompt and model switches', () 
     started: t0,
     turns: 3,
     events: [
-      { time: t0 + 1000, model: 'claude-sonnet-5', input: 20000, cached: 0, output: 500, reasoning: 100 },
-      { time: t0 + 60000, model: 'claude-opus-5.5', input: 95000, cached: 70000, output: 1200, reasoning: 400 },
-      { time: t0 + 120000, model: 'claude-opus-5.5', input: 60000, cached: 50000, output: 800, reasoning: 200 }
+      {
+        time: t0 + 1000,
+        model: 'claude-sonnet-5',
+        input: 20000,
+        cached: 0,
+        output: 500,
+        reasoning: 100
+      },
+      {
+        time: t0 + 60000,
+        model: 'claude-opus-5.5',
+        input: 95000,
+        cached: 70000,
+        output: 1200,
+        reasoning: 400
+      },
+      {
+        time: t0 + 120000,
+        model: 'claude-opus-5.5',
+        input: 60000,
+        cached: 50000,
+        output: 800,
+        reasoning: 200
+      }
     ]
   });
 
@@ -136,12 +197,16 @@ test('heatmaps compute streaks, peak hour and customDay intraday zoom', () => {
   assert.equal(hm.peakSlot.hour, 14);
 
   const dayKey = localDateKey(d1);
-  const sel = selectData([{ id: 's', provider: 'copilot', project: '/p', started: d0, turns: 3, quotas: [], events }], { period: '30', customDay: dayKey }, now);
+  const sel = selectData(
+    [{ id: 's', provider: 'copilot', project: '/p', started: d0, turns: 3, quotas: [], events }],
+    { period: '30', customDay: dayKey },
+    now
+  );
   assert.equal(sel.bounds.intraday, true);
   assert.equal(sel.events.length, 1);
   const ts = buildTimeSeries(sel.events, sel.bounds, now);
   assert.equal(ts.length, 96);
-  assert.equal(ts.find(b => b.key === '14:15').stats.total, 42000);
+  assert.equal(ts.find((b) => b.key === '14:15').stats.total, 42000);
 
   const feed = computeRecentFeed(sel.sessions, 5);
   assert.equal(feed.length, 1);
@@ -159,9 +224,30 @@ test('computeInsights flags bloat, model switches, reasoning tax and copilot-cha
       turns: 4,
       quotas: [],
       events: [
-        { time: now - 3500000, model: 'claude-sonnet-5.5', input: 90000, cached: 80000, output: 10000, reasoning: 8000 },
-        { time: now - 3400000, model: 'gemini-4-neon', input: 220000, cached: 80000, output: 2000, reasoning: 200 },
-        { time: now - 3300000, model: 'claude-sonnet-5.5', input: 200000, cached: 190000, output: 10000, reasoning: 7500 }
+        {
+          time: now - 3500000,
+          model: 'claude-sonnet-5.5',
+          input: 90000,
+          cached: 80000,
+          output: 10000,
+          reasoning: 8000
+        },
+        {
+          time: now - 3400000,
+          model: 'gemini-4-neon',
+          input: 220000,
+          cached: 80000,
+          output: 2000,
+          reasoning: 200
+        },
+        {
+          time: now - 3300000,
+          model: 'claude-sonnet-5.5',
+          input: 200000,
+          cached: 190000,
+          output: 10000,
+          reasoning: 7500
+        }
       ]
     },
     {
@@ -172,7 +258,14 @@ test('computeInsights flags bloat, model switches, reasoning tax and copilot-cha
       turns: 1,
       quotas: [],
       events: [
-        { time: now - 1800000, model: 'claude-opus-5-5', input: 70000, cached: 0, output: 1000, reasoning: 0 }
+        {
+          time: now - 1800000,
+          model: 'claude-opus-5-5',
+          input: 70000,
+          cached: 0,
+          output: 1000,
+          reasoning: 0
+        }
       ]
     }
   ];
@@ -182,7 +275,7 @@ test('computeInsights flags bloat, model switches, reasoning tax and copilot-cha
   const kpis = computeKpis(sel, sessions, now);
   const bd = computeBreakdowns(sel.sessions, sessions, 8, filters, now);
   const items = computeInsights(sel, kpis, bd, filters);
-  const ids = new Set(items.map(i => i.id));
+  const ids = new Set(items.map((i) => i.id));
 
   assert.ok(ids.has('context-bloat'));
   assert.ok(ids.has('startup-overhead'));
@@ -191,14 +284,145 @@ test('computeInsights flags bloat, model switches, reasoning tax and copilot-cha
   assert.ok(ids.has('pareto-project'));
   assert.ok(ids.has('chat-telemetry-caveat'));
   // Must NOT falsely blame copilot-chat's claude-opus-5-5 as a low-cache model.
-  const cacheGap = items.find(i => i.id === 'cache-gap');
+  const cacheGap = items.find((i) => i.id === 'cache-gap');
   assert.ok(!cacheGap || cacheGap.title.includes('gemini-4-neon'));
 
   // Filtering to provider=copilot removes the copilot-chat caveat immediately.
   const copilotFilters = { ...filters, provider: 'copilot' };
   const selCop = selectData(sessions, copilotFilters, now);
-  const itemsCop = computeInsights(selCop, computeKpis(selCop, sessions, now), computeBreakdowns(selCop.sessions, sessions, 8, copilotFilters, now), copilotFilters);
-  assert.ok(!itemsCop.some(i => i.id === 'chat-telemetry-caveat'));
+  const itemsCop = computeInsights(
+    selCop,
+    computeKpis(selCop, sessions, now),
+    computeBreakdowns(selCop.sessions, sessions, 8, copilotFilters, now),
+    copilotFilters
+  );
+  assert.ok(!itemsCop.some((i) => i.id === 'chat-telemetry-caveat'));
+});
+
+test('branch feature costs, branch filter and per-prompt cost attribution', () => {
+  const t0 = new Date('2026-12-08T10:00:00Z').getTime();
+  const sessions = [
+    {
+      id: 'b1',
+      provider: 'copilot',
+      project: '/repos/app',
+      branch: 'feat/checkout',
+      started: t0,
+      turns: 2,
+      quotas: [],
+      events: [
+        {
+          time: t0 + 1000,
+          model: 'claude-sonnet-5',
+          input: 100000,
+          cached: 50000,
+          output: 2000,
+          reasoning: 0
+        },
+        {
+          time: t0 + 5000,
+          model: 'claude-sonnet-5',
+          input: 120000,
+          cached: 100000,
+          output: 1000,
+          reasoning: 0
+        },
+        {
+          time: t0 + 25000,
+          model: 'claude-sonnet-5',
+          input: 150000,
+          cached: 130000,
+          output: 3000,
+          reasoning: 0
+        }
+      ]
+    },
+    {
+      id: 'b2',
+      provider: 'copilot',
+      project: '/repos/app',
+      branch: 'feat/checkout',
+      started: t0 + 3600000,
+      turns: 1,
+      quotas: [],
+      events: [
+        {
+          time: t0 + 3601000,
+          model: 'claude-sonnet-5',
+          input: 80000,
+          cached: 40000,
+          output: 1000,
+          reasoning: 0
+        }
+      ]
+    },
+    {
+      id: 'b3',
+      provider: 'copilot',
+      project: '/repos/other',
+      branch: 'main',
+      started: t0,
+      turns: 1,
+      quotas: [],
+      events: [
+        {
+          time: t0 + 2000,
+          model: 'claude-sonnet-5',
+          input: 10000,
+          cached: 0,
+          output: 500,
+          reasoning: 0
+        }
+      ]
+    },
+    {
+      id: 'b4',
+      provider: 'copilot-chat',
+      project: '/repos/app',
+      branch: '',
+      started: t0,
+      turns: 1,
+      quotas: [],
+      events: [
+        {
+          time: t0 + 3000,
+          model: 'claude-sonnet-5',
+          input: 20000,
+          cached: 0,
+          output: 500,
+          reasoning: 0
+        }
+      ]
+    }
+  ];
+
+  const sel = selectData(sessions, { period: '7' }, t0 + 4000000);
+  const bc = computeBranchCosts(sel.sessions);
+  assert.equal(bc.items.length, 2);
+  assert.equal(bc.items[0].branch, 'feat/checkout');
+  assert.equal(bc.items[0].sessions, 2);
+  assert.equal(bc.items[0].isDefaultBranch, false);
+  assert.equal(bc.items[1].isDefaultBranch, true);
+  assert.equal(bc.unattributedSessions, 1);
+
+  const branchTotal = computeBranchTotalForSession(sessions, sessions[0]);
+  assert.equal(branchTotal.sessions, 2);
+  assert.equal(branchTotal.turns, 3);
+  assert.ok(branchTotal.cost > 0);
+
+  const filtered = selectData(sessions, { period: '7', branch: 'feat/checkout' }, t0 + 4000000);
+  assert.equal(filtered.sessions.length, 2);
+
+  // Per-prompt attribution with explicit endTime prevents trailing prompt from absorbing later events.
+  const prompts = [
+    { time: t0 + 500, endTime: t0 + 20000, text: 'First prompt' },
+    { time: t0 + 20000, endTime: t0 + 30000, text: 'Second prompt' }
+  ];
+  const attr = attributePromptCosts(prompts, sessions[0].events);
+  assert.equal(attr.matchedEvents, 3);
+  assert.equal(attr.items[0].calls, 2);
+  assert.equal(attr.items[1].calls, 1);
+  assert.ok(Math.abs(attr.items[0].cost + attr.items[1].cost - attr.sessionCost) < 1e-9);
 });
 
 test('server serves /analytics.js and streams SSE ready + update on log change', async () => {
@@ -208,11 +432,19 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
   await writeFile(path.join(dir, '.keep'), '');
   const app = await createApp({
     dataDir,
-    sources: [{ provider: 'copilot', dir: logsDir, files: d => walk(d), match: f => path.basename(f) === 'events.jsonl', parse: parseCopilot }]
+    sources: [
+      {
+        provider: 'copilot',
+        dir: logsDir,
+        files: (d) => walk(d),
+        match: (f) => path.basename(f) === 'events.jsonl',
+        parse: parseCopilot
+      }
+    ]
   });
 
   try {
-    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
     const port = app.server.address().port;
     const base = `http://127.0.0.1:${port}`;
 
@@ -222,11 +454,11 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
 
     const eventsReceived = [];
     await new Promise((resolve, reject) => {
-      const req = http.get(`${base}/api/events?live=1`, res => {
+      const req = http.get(`${base}/api/events?live=1`, (res) => {
         assert.equal(res.statusCode, 200);
         assert.match(res.headers['content-type'], /text\/event-stream/);
         let buf = '';
-        res.on('data', chunk => {
+        res.on('data', (chunk) => {
           buf += chunk.toString('utf8');
           const parts = buf.split('\n\n');
           buf = parts.pop();
@@ -237,20 +469,51 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
           if (eventsReceived.includes('ready') && eventsReceived.length === 1) {
             // Write a new session log and trigger refresh to verify live SSE update broadcast
             const sessDir = path.join(logsDir, 's1');
-            import('node:fs/promises').then(async fs => {
-              await fs.mkdir(sessDir, { recursive: true });
-              await fs.writeFile(path.join(sessDir, 'workspace.yaml'), 'name: Live demo session\nbranch: main\n');
-              await fs.writeFile(
+            void (async () => {
+              await mkdir(sessDir, { recursive: true });
+              await writeFile(
+                path.join(sessDir, 'workspace.yaml'),
+                'name: Live demo session\nbranch: main\n'
+              );
+              await writeFile(
                 path.join(sessDir, 'events.jsonl'),
                 [
-                  JSON.stringify({ type: 'session.start', timestamp: '2026-12-08T10:00:00Z', data: { sessionId: 'live-1', startTime: '2026-12-08T10:00:00Z', context: { cwd: '/repos/demo' } } }),
-                  JSON.stringify({ type: 'user.message', timestamp: '2026-12-08T10:00:05Z', data: { content: 'Build live dashboard' } }),
-                  JSON.stringify({ type: 'tool.execution_start', timestamp: '2026-12-08T10:00:10Z', data: { toolName: 'edit', arguments: { path: '/repos/demo/index.js' } } }),
-                  JSON.stringify({ type: 'session.usage_record', timestamp: '2026-12-08T10:01:00Z', data: { usage: { model: 'claude-sonnet-5', inputTokens: 5000, cacheReadTokens: 3000, outputTokens: 400, reasoningTokens: 100 } } })
+                  JSON.stringify({
+                    type: 'session.start',
+                    timestamp: '2026-12-08T10:00:00Z',
+                    data: {
+                      sessionId: 'live-1',
+                      startTime: '2026-12-08T10:00:00Z',
+                      context: { cwd: '/repos/demo' }
+                    }
+                  }),
+                  JSON.stringify({
+                    type: 'user.message',
+                    timestamp: '2026-12-08T10:00:05Z',
+                    data: { content: 'Build live dashboard' }
+                  }),
+                  JSON.stringify({
+                    type: 'tool.execution_start',
+                    timestamp: '2026-12-08T10:00:10Z',
+                    data: { toolName: 'edit', arguments: { path: '/repos/demo/index.js' } }
+                  }),
+                  JSON.stringify({
+                    type: 'session.usage_record',
+                    timestamp: '2026-12-08T10:01:00Z',
+                    data: {
+                      usage: {
+                        model: 'claude-sonnet-5',
+                        inputTokens: 5000,
+                        cacheReadTokens: 3000,
+                        outputTokens: 400,
+                        reasoningTokens: 100
+                      }
+                    }
+                  })
                 ].join('\n')
               );
               await app.refresh();
-            }).catch(reject);
+            })().catch(reject);
           }
           if (eventsReceived.includes('update')) {
             req.destroy();
@@ -258,7 +521,7 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
           }
         });
       });
-      req.on('error', err => {
+      req.on('error', (err) => {
         if (eventsReceived.includes('update')) resolve();
         else reject(err);
       });

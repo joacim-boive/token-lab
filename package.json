@@ -1,1 +1,23 @@
-{"name":"token-lab","version":"0.1.0","private":true,"type":"module","engines":{"node":">=22.13.0"},"scripts":{"start":"node server.mjs","test":"node --test"}}
+{
+  "name": "token-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test",
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "doctor": "react-doctor"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
+    "react-doctor": "^0.9.23"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

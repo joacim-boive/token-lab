@@ -6,11 +6,15 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const fields = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
-const num = x => (Number.isSafeInteger(x) && x >= 0 ? x : 0);
-const uriToPath = u => {
+const num = (x) => (Number.isSafeInteger(x) && x >= 0 ? x : 0);
+const uriToPath = (u) => {
   if (!u || typeof u !== 'string') return null;
   if (u.startsWith('file://')) {
-    try { return fileURLToPath(u); } catch { return u; }
+    try {
+      return fileURLToPath(u);
+    } catch {
+      return u;
+    }
   }
   return u;
 };
@@ -18,7 +22,10 @@ const cleanText = (s, max = 140) => {
   if (!s || typeof s !== 'string') return '';
   let t = s.trim();
   if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
-    t = t.slice(1, -1).replace(/\\[nrt]/g, ' ').replace(/\\(["'\\])/g, '$1');
+    t = t
+      .slice(1, -1)
+      .replace(/\\[nrt]/g, ' ')
+      .replace(/\\(["'\\])/g, '$1');
   }
   t = t.replace(/\s+/g, ' ').trim();
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
@@ -27,7 +34,8 @@ const cleanText = (s, max = 140) => {
 async function readWorkspaceYaml(file) {
   try {
     const raw = await readFile(path.join(path.dirname(file), 'workspace.yaml'), 'utf8');
-    let name = '', branch = '';
+    let name = '',
+      branch = '';
     for (const line of raw.split(/\r?\n/)) {
       if (!name && line.startsWith('name:')) name = cleanText(line.slice(5), 140);
       else if (!branch && line.startsWith('branch:')) branch = cleanText(line.slice(7), 100);
@@ -41,7 +49,12 @@ async function readWorkspaceYaml(file) {
 
 export async function* walk(dir) {
   let list;
-  try { list = await readdir(dir, { withFileTypes: true }); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+  try {
+    list = await readdir(dir, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return;
+    throw e;
+  }
   for (const x of list) {
     const p = path.join(dir, x.name);
     if (x.isDirectory()) yield* walk(p);
@@ -50,33 +63,64 @@ export async function* walk(dir) {
 }
 
 export async function parseCodex(file) {
-  let meta = {}, model = 'unknown', prev = null, events = [], quotas = [], warnings = 0, turns = 0;
+  let meta = {},
+    model = 'unknown',
+    prev = null,
+    events = [],
+    quotas = [],
+    warnings = 0,
+    turns = 0;
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
   for await (const line of lines) {
     if (!line.trim()) continue;
     let r;
-    try { r = JSON.parse(line); } catch { warnings++; continue; }
+    try {
+      r = JSON.parse(line);
+    } catch {
+      warnings++;
+      continue;
+    }
     const p = r.payload ?? {};
-    if (r.type === 'session_meta') { meta = { ...meta, ...p }; model = p.model ?? model; }
+    if (r.type === 'session_meta') {
+      meta = { ...meta, ...p };
+      model = p.model ?? model;
+    }
     if (r.type === 'turn_context') model = p.model ?? model;
     if (r.type !== 'event_msg') continue;
     if (p.type === 'task_complete' || p.type === 'turn_complete') turns++;
     if (p.type !== 'token_count') continue;
     const time = Date.parse(r.timestamp);
-    if (!Number.isFinite(time)) { warnings++; continue; }
+    if (!Number.isFinite(time)) {
+      warnings++;
+      continue;
+    }
     if (p.rate_limits) {
       for (const slot of ['primary', 'secondary']) {
         const q = p.rate_limits[slot];
         if (q && Number.isFinite(q.used_percent)) {
-          quotas.push({ time, slot, percent: q.used_percent, minutes: q.window_minutes ?? null, reset: q.resets_at ?? null, limit: p.rate_limits.limit_id ?? 'default' });
+          quotas.push({
+            time,
+            slot,
+            percent: q.used_percent,
+            minutes: q.window_minutes ?? null,
+            reset: q.resets_at ?? null,
+            limit: p.rate_limits.limit_id ?? 'default'
+          });
         }
       }
     }
     const t = p.info?.total_token_usage;
-    if (!t || !Number.isSafeInteger(t.input_tokens) || !Number.isSafeInteger(t.output_tokens)) continue;
-    const next = Object.fromEntries(fields.map(k => [k, num(t[k])]));
-    if (prev && (next.input_tokens < prev.input_tokens || next.output_tokens < prev.output_tokens)) { warnings++; continue; }
-    const d = Object.fromEntries(fields.map(k => [k, Math.max(0, next[k] - (prev?.[k] ?? 0))]));
+    if (!t || !Number.isSafeInteger(t.input_tokens) || !Number.isSafeInteger(t.output_tokens))
+      continue;
+    const next = Object.fromEntries(fields.map((k) => [k, num(t[k])]));
+    if (
+      prev &&
+      (next.input_tokens < prev.input_tokens || next.output_tokens < prev.output_tokens)
+    ) {
+      warnings++;
+      continue;
+    }
+    const d = Object.fromEntries(fields.map((k) => [k, Math.max(0, next[k] - (prev?.[k] ?? 0))]));
     prev = next;
     if (!d.input_tokens && !d.output_tokens) continue;
     const cached = Math.min(d.input_tokens, d.cached_input_tokens);
@@ -86,19 +130,49 @@ export async function parseCodex(file) {
   }
   const branch = cleanText(meta.git?.branch ?? meta.branch ?? '', 100);
   const title = cleanText(meta.title ?? '', 140);
-  return { id: meta.id ?? file, provider: 'codex', project: meta.cwd ?? 'unknown', started: Date.parse(meta.timestamp) || events[0]?.time || 0, events, quotas, warnings, turns, title, branch };
+  return {
+    id: meta.id ?? file,
+    provider: 'codex',
+    project: meta.cwd ?? 'unknown',
+    started: Date.parse(meta.timestamp) || events[0]?.time || 0,
+    events,
+    quotas,
+    warnings,
+    turns,
+    title,
+    branch
+  };
 }
 
 export async function parseCopilot(file) {
-  let id = null, project = 'unknown', started = 0, defaultModel = 'unknown', events = [], lastShutdown = null, warnings = 0, turns = 0, branch = '';
+  let id = null,
+    project = 'unknown',
+    started = 0,
+    defaultModel = 'unknown',
+    events = [],
+    lastShutdown = null,
+    warnings = 0,
+    turns = 0,
+    branch = '';
   const wy = await readWorkspaceYaml(file);
   branch = wy.branch;
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
   for await (const line of lines) {
     if (!line.trim()) continue;
-    if (!line.includes('"session.start"') && !line.includes('"session.usage_record"') && !line.includes('"session.shutdown"') && !line.includes('"assistant.turn_end"')) continue;
+    if (
+      !line.includes('"session.start"') &&
+      !line.includes('"session.usage_record"') &&
+      !line.includes('"session.shutdown"') &&
+      !line.includes('"assistant.turn_end"')
+    )
+      continue;
     let r;
-    try { r = JSON.parse(line); } catch { warnings++; continue; }
+    try {
+      r = JSON.parse(line);
+    } catch {
+      warnings++;
+      continue;
+    }
     const d = r.data ?? {};
     if (r.type === 'session.start') {
       id = d.sessionId ?? id;
@@ -112,13 +186,28 @@ export async function parseCopilot(file) {
       const u = d.usage;
       if (!u) continue;
       const time = Date.parse(r.timestamp);
-      if (!Number.isFinite(time)) { warnings++; continue; }
-      const input = num(u.inputTokens), output = num(u.outputTokens);
+      if (!Number.isFinite(time)) {
+        warnings++;
+        continue;
+      }
+      const input = num(u.inputTokens),
+        output = num(u.outputTokens);
       if (!input && !output) continue;
       const cached = Math.min(input, num(u.cacheReadTokens));
       const reasoning = Math.min(output, num(u.reasoningTokens));
-      events.push({ time, model: u.model || u.responseModel || defaultModel, input, cached, output, reasoning });
-    } else if (r.type === 'session.shutdown' && d.modelMetrics && typeof d.modelMetrics === 'object') {
+      events.push({
+        time,
+        model: u.model || u.responseModel || defaultModel,
+        input,
+        cached,
+        output,
+        reasoning
+      });
+    } else if (
+      r.type === 'session.shutdown' &&
+      d.modelMetrics &&
+      typeof d.modelMetrics === 'object'
+    ) {
       const time = Date.parse(r.timestamp);
       lastShutdown = { time: Number.isFinite(time) ? time : 0, metrics: d.modelMetrics };
     }
@@ -128,28 +217,53 @@ export async function parseCopilot(file) {
     for (const [model, m] of Object.entries(lastShutdown.metrics)) {
       const u = m?.usage;
       if (!u) continue;
-      const input = num(u.inputTokens), output = num(u.outputTokens);
+      const input = num(u.inputTokens),
+        output = num(u.outputTokens);
       if (!input && !output) continue;
-      events.push({ time: t, model: model || defaultModel, input, cached: Math.min(input, num(u.cacheReadTokens)), output, reasoning: Math.min(output, num(u.reasoningTokens)) });
+      events.push({
+        time: t,
+        model: model || defaultModel,
+        input,
+        cached: Math.min(input, num(u.cacheReadTokens)),
+        output,
+        reasoning: Math.min(output, num(u.reasoningTokens))
+      });
     }
   }
-  return { id: id ?? file, provider: 'copilot', project, started: started || events[0]?.time || 0, events, quotas: [], warnings, turns, title: wy.title, branch };
+  return {
+    id: id ?? file,
+    provider: 'copilot',
+    project,
+    started: started || events[0]?.time || 0,
+    events,
+    quotas: [],
+    warnings,
+    turns,
+    title: wy.title,
+    branch
+  };
 }
 
-const reqStub = r => ({
+const reqStub = (r) => ({
   timestamp: Number.isFinite(r?.timestamp) ? r.timestamp : 0,
   modelId: typeof r?.modelId === 'string' ? r.modelId : null,
   promptTokens: Number.isSafeInteger(r?.promptTokens) ? r.promptTokens : null,
   completionTokens: Number.isSafeInteger(r?.completionTokens) ? r.completionTokens : null,
   resolvedModel: r?.result?.metadata?.resolvedModel ?? null,
-  metaPrompt: Number.isSafeInteger(r?.result?.metadata?.promptTokens) ? r.result.metadata.promptTokens : null,
-  metaOutput: Number.isSafeInteger(r?.result?.metadata?.outputTokens) ? r.result.metadata.outputTokens : null,
+  metaPrompt: Number.isSafeInteger(r?.result?.metadata?.promptTokens)
+    ? r.result.metadata.promptTokens
+    : null,
+  metaOutput: Number.isSafeInteger(r?.result?.metadata?.outputTokens)
+    ? r.result.metadata.outputTokens
+    : null,
   completedAt: Number.isFinite(r?.modelState?.completedAt) ? r.modelState.completedAt : 0
 });
 
 async function workspaceProject(file) {
   try {
-    const ws = JSON.parse(await readFile(path.join(path.dirname(path.dirname(file)), 'workspace.json'), 'utf8'));
+    const ws = JSON.parse(
+      await readFile(path.join(path.dirname(path.dirname(file)), 'workspace.json'), 'utf8')
+    );
     return uriToPath(ws.folder ?? ws.workspace) ?? 'unknown';
   } catch {
     return 'unknown';
@@ -157,8 +271,12 @@ async function workspaceProject(file) {
 }
 
 export async function parseVscodeCopilot(file, projectOverride) {
-  let id = null, started = 0, requests = [], warnings = 0, title = '';
-  const project = projectOverride ?? await workspaceProject(file);
+  let id = null,
+    started = 0,
+    requests = [],
+    warnings = 0,
+    title = '';
+  const project = projectOverride ?? (await workspaceProject(file));
   if (file.endsWith('.json')) {
     try {
       const s = JSON.parse(await readFile(file, 'utf8'));
@@ -166,31 +284,68 @@ export async function parseVscodeCopilot(file, projectOverride) {
       started = Number.isFinite(s.creationDate) ? s.creationDate : 0;
       title = cleanText(s.customTitle ?? '', 140);
       if (Array.isArray(s.requests)) requests = s.requests.map(reqStub);
-    } catch { warnings++; }
+    } catch {
+      warnings++;
+    }
   } else {
     const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
     for await (const line of lines) {
       if (!line.trim()) continue;
-      if (!line.includes('"kind":0') && !line.includes('"customTitle"') && !line.includes('"k":["requests"]') && !line.includes(',"promptTokens"]') && !line.includes(',"completionTokens"]') && !line.includes(',"result"]') && !line.includes(',"modelState"]')) continue;
+      if (
+        !line.includes('"kind":0') &&
+        !line.includes('"customTitle"') &&
+        !line.includes('"k":["requests"]') &&
+        !line.includes(',"promptTokens"]') &&
+        !line.includes(',"completionTokens"]') &&
+        !line.includes(',"result"]') &&
+        !line.includes(',"modelState"]')
+      )
+        continue;
       let o;
-      try { o = JSON.parse(line); } catch { warnings++; continue; }
+      try {
+        o = JSON.parse(line);
+      } catch {
+        warnings++;
+        continue;
+      }
       if (o.kind === 0 && o.v && typeof o.v === 'object') {
         id = o.v.sessionId ?? id;
         started = Number.isFinite(o.v.creationDate) ? o.v.creationDate : started;
         if (typeof o.v.customTitle === 'string') title = cleanText(o.v.customTitle, 140);
         if (Array.isArray(o.v.requests)) requests = o.v.requests.map(reqStub);
-      } else if (o.kind === 1 && Array.isArray(o.k) && o.k.length === 1 && o.k[0] === 'customTitle' && typeof o.v === 'string') {
+      } else if (
+        o.kind === 1 &&
+        Array.isArray(o.k) &&
+        o.k.length === 1 &&
+        o.k[0] === 'customTitle' &&
+        typeof o.v === 'string'
+      ) {
         title = cleanText(o.v, 140);
-      } else if (o.kind === 2 && Array.isArray(o.k) && o.k.length === 1 && o.k[0] === 'requests' && Array.isArray(o.v)) {
+      } else if (
+        o.kind === 2 &&
+        Array.isArray(o.k) &&
+        o.k.length === 1 &&
+        o.k[0] === 'requests' &&
+        Array.isArray(o.v)
+      ) {
         const items = o.v.map(reqStub);
-        if (Number.isSafeInteger(o.i) && o.i >= 0) requests.splice(o.i, requests.length - o.i, ...items);
+        if (Number.isSafeInteger(o.i) && o.i >= 0)
+          requests.splice(o.i, requests.length - o.i, ...items);
         else requests.push(...items);
-      } else if (o.kind === 1 && Array.isArray(o.k) && o.k.length === 3 && o.k[0] === 'requests' && Number.isSafeInteger(o.k[1])) {
+      } else if (
+        o.kind === 1 &&
+        Array.isArray(o.k) &&
+        o.k.length === 3 &&
+        o.k[0] === 'requests' &&
+        Number.isSafeInteger(o.k[1])
+      ) {
         const req = requests[o.k[1]];
         if (!req) continue;
         if (o.k[2] === 'promptTokens' && Number.isSafeInteger(o.v)) req.promptTokens = o.v;
-        else if (o.k[2] === 'completionTokens' && Number.isSafeInteger(o.v)) req.completionTokens = o.v;
-        else if (o.k[2] === 'modelState' && Number.isFinite(o.v?.completedAt)) req.completedAt = o.v.completedAt;
+        else if (o.k[2] === 'completionTokens' && Number.isSafeInteger(o.v))
+          req.completionTokens = o.v;
+        else if (o.k[2] === 'modelState' && Number.isFinite(o.v?.completedAt))
+          req.completedAt = o.v.completedAt;
         else if (o.k[2] === 'result' && o.v && typeof o.v === 'object') {
           const m = o.v.metadata;
           if (m?.resolvedModel) req.resolvedModel = m.resolvedModel;
@@ -207,13 +362,33 @@ export async function parseVscodeCopilot(file, projectOverride) {
     if (!input && !output) continue;
     const time = req.completedAt || req.timestamp || started;
     if (!Number.isFinite(time) || time <= 0) continue;
-    const model = req.resolvedModel || (req.modelId ? req.modelId.replace(/^copilot\//, '') : 'unknown');
+    const model =
+      req.resolvedModel || (req.modelId ? req.modelId.replace(/^copilot\//, '') : 'unknown');
     events.push({ time, model, input, cached: 0, output, reasoning: 0 });
   }
-  return { id: id ?? file, provider: 'copilot-chat', project, started: started || events[0]?.time || 0, events, quotas: [], warnings, turns: requests.length, title, branch: '' };
+  return {
+    id: id ?? file,
+    provider: 'copilot-chat',
+    project,
+    started: started || events[0]?.time || 0,
+    events,
+    quotas: [],
+    warnings,
+    turns: requests.length,
+    title,
+    branch: ''
+  };
 }
 
-const EDIT_TOOLS = new Set(['edit', 'create', 'apply_patch', 'write_file', 'replace_string_in_file', 'multi_replace_string_in_file', 'create_file']);
+const EDIT_TOOLS = new Set([
+  'edit',
+  'create',
+  'apply_patch',
+  'write_file',
+  'replace_string_in_file',
+  'multi_replace_string_in_file',
+  'create_file'
+]);
 
 function addTouched(map, rawPath, op = 'edit') {
   const p = uriToPath(rawPath);
@@ -228,7 +403,8 @@ function addTouched(map, rawPath, op = 'edit') {
 export async function previewSession(file, provider = 'codex') {
   const prompts = [];
   const filesMap = new Map();
-  let title = '', branch = '';
+  let title = '',
+    branch = '';
 
   try {
     await stat(file);
@@ -250,9 +426,18 @@ export async function previewSession(file, provider = 'codex') {
     const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
     for await (const line of lines) {
       if (!line.trim()) continue;
-      if (!line.includes('"user.message"') && !line.includes('"tool.execution_start"') && !line.includes('"session.start"')) continue;
+      if (
+        !line.includes('"user.message"') &&
+        !line.includes('"tool.execution_start"') &&
+        !line.includes('"session.start"')
+      )
+        continue;
       let o;
-      try { o = JSON.parse(line); } catch { continue; }
+      try {
+        o = JSON.parse(line);
+      } catch {
+        continue;
+      }
       const d = o.data ?? {};
       if (o.type === 'session.start' && !branch && d.context?.branch) {
         branch = cleanText(d.context.branch, 100);
@@ -264,14 +449,15 @@ export async function previewSession(file, provider = 'codex') {
       }
     }
   } else if (provider === 'copilot-chat') {
-    const extractReq = r => {
+    const extractReq = (r) => {
       if (!r || typeof r !== 'object') return;
       if (!r.hiddenFromTranscript && typeof r.message?.text === 'string') {
         pushPrompt(r.timestamp, r.message.text);
       }
       if (Array.isArray(r.response)) {
         for (const item of r.response) {
-          if (item?.kind === 'textEditGroup' && item.uri) addTouched(filesMap, item.uri.fsPath || item.uri.path, 'edit');
+          if (item?.kind === 'textEditGroup' && item.uri)
+            addTouched(filesMap, item.uri.fsPath || item.uri.path, 'edit');
         }
       }
       if (Array.isArray(r.editedFileEvents)) {
@@ -291,21 +477,57 @@ export async function previewSession(file, provider = 'codex') {
       const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
       for await (const line of lines) {
         if (!line.trim()) continue;
-        if (!line.includes('"kind":0') && !line.includes('"customTitle"') && !line.includes('"requests"') && !line.includes('"textEditGroup"') && !line.includes('"editedFileEvents"')) continue;
+        if (
+          !line.includes('"kind":0') &&
+          !line.includes('"customTitle"') &&
+          !line.includes('"requests"') &&
+          !line.includes('"textEditGroup"') &&
+          !line.includes('"editedFileEvents"')
+        )
+          continue;
         let o;
-        try { o = JSON.parse(line); } catch { continue; }
+        try {
+          o = JSON.parse(line);
+        } catch {
+          continue;
+        }
         if (o.kind === 0 && o.v && typeof o.v === 'object') {
           if (typeof o.v.customTitle === 'string') title = cleanText(o.v.customTitle, 140);
           if (Array.isArray(o.v.requests)) o.v.requests.forEach(extractReq);
-        } else if (o.kind === 1 && Array.isArray(o.k) && o.k.length === 1 && o.k[0] === 'customTitle' && typeof o.v === 'string') {
+        } else if (
+          o.kind === 1 &&
+          Array.isArray(o.k) &&
+          o.k.length === 1 &&
+          o.k[0] === 'customTitle' &&
+          typeof o.v === 'string'
+        ) {
           title = cleanText(o.v, 140);
-        } else if (o.kind === 2 && Array.isArray(o.k) && o.k.length === 1 && o.k[0] === 'requests' && Array.isArray(o.v)) {
+        } else if (
+          o.kind === 2 &&
+          Array.isArray(o.k) &&
+          o.k.length === 1 &&
+          o.k[0] === 'requests' &&
+          Array.isArray(o.v)
+        ) {
           o.v.forEach(extractReq);
-        } else if (o.kind === 2 && Array.isArray(o.k) && o.k[0] === 'requests' && o.k[2] === 'response' && Array.isArray(o.v)) {
+        } else if (
+          o.kind === 2 &&
+          Array.isArray(o.k) &&
+          o.k[0] === 'requests' &&
+          o.k[2] === 'response' &&
+          Array.isArray(o.v)
+        ) {
           for (const item of o.v) {
-            if (item?.kind === 'textEditGroup' && item.uri) addTouched(filesMap, item.uri.fsPath || item.uri.path, 'edit');
+            if (item?.kind === 'textEditGroup' && item.uri)
+              addTouched(filesMap, item.uri.fsPath || item.uri.path, 'edit');
           }
-        } else if (o.kind === 1 && Array.isArray(o.k) && o.k[0] === 'requests' && o.k[2] === 'editedFileEvents' && Array.isArray(o.v)) {
+        } else if (
+          o.kind === 1 &&
+          Array.isArray(o.k) &&
+          o.k[0] === 'requests' &&
+          o.k[2] === 'editedFileEvents' &&
+          Array.isArray(o.v)
+        ) {
           for (const ev of o.v) {
             if (ev?.uri) addTouched(filesMap, ev.uri.fsPath || ev.uri.path, 'edit');
           }
@@ -317,48 +539,88 @@ export async function previewSession(file, provider = 'codex') {
     for await (const line of lines) {
       if (!line.trim()) continue;
       let o;
-      try { o = JSON.parse(line); } catch { continue; }
+      try {
+        o = JSON.parse(line);
+      } catch {
+        continue;
+      }
       const p = o.payload ?? {};
       if (o.type === 'session_meta') {
         branch = branch || cleanText(p.git?.branch ?? p.branch ?? '', 100);
         title = title || cleanText(p.title ?? '', 140);
-      } else if (o.type === 'event_msg' && p.type === 'user_message' && typeof p.message === 'string') {
+      } else if (
+        o.type === 'event_msg' &&
+        p.type === 'user_message' &&
+        typeof p.message === 'string'
+      ) {
         pushPrompt(Date.parse(o.timestamp), p.message);
       } else if (o.type === 'response_item' && p.role === 'user' && Array.isArray(p.content)) {
-        const txt = p.content.map(c => c?.text || '').join(' ');
+        const txt = p.content.map((c) => c?.text || '').join(' ');
         pushPrompt(Date.parse(o.timestamp), txt);
       }
     }
   }
 
-  const files = [...filesMap.values()].sort((a, b) => b.count - a.count).slice(0, 30);
+  const files = [...filesMap.values()].toSorted((a, b) => b.count - a.count).slice(0, 30);
+  const annotatedPrompts = prompts.map((p, i) => ({
+    ...p,
+    endTime: prompts[i + 1]?.time ?? null
+  }));
   return {
     missing: false,
     title,
     branch,
-    promptCount: prompts.length,
-    prompts: prompts.slice(0, 12),
+    promptCount: annotatedPrompts.length,
+    prompts: annotatedPrompts.slice(0, 40),
     files
   };
 }
 
 export async function fingerprint(root) {
-  const files = [];
-  const names = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md', '.cursor/rules', '.agents/skills', '.codex/skills', '.graphify', 'graphify-out/GRAPH_REPORT.md'];
-  for (const name of names) {
-    const p = path.join(root, name);
-    try {
-      const s = await stat(p);
-      const entries = s.isFile() ? [p] : await collect(walk(p));
-      for (const f of entries.sort().slice(0, 200)) {
-        const st = await stat(f);
-        if (st.size > 1024 * 1024) continue;
-        files.push({ path: path.relative(root, f), hash: createHash('sha256').update(await readFile(f)).digest('hex') });
+  const names = [
+    'AGENTS.md',
+    'CLAUDE.md',
+    'GEMINI.md',
+    '.github/copilot-instructions.md',
+    '.cursor/rules',
+    '.agents/skills',
+    '.codex/skills',
+    '.graphify',
+    'graphify-out/GRAPH_REPORT.md'
+  ];
+  const groups = await Promise.all(
+    names.map(async (name) => {
+      const p = path.join(root, name);
+      try {
+        const s = await stat(p);
+        const entries = s.isFile() ? [p] : await collect(walk(p));
+        const hashed = await Promise.all(
+          entries
+            .toSorted()
+            .slice(0, 200)
+            .map(async (f) => {
+              const st = await stat(f);
+              if (st.size > 1024 * 1024) return null;
+              return {
+                path: path.relative(root, f),
+                hash: createHash('sha256')
+                  .update(await readFile(f))
+                  .digest('hex')
+              };
+            })
+        );
+        return hashed.filter(Boolean);
+      } catch {
+        return [];
       }
-    } catch {}
-  }
-  files.sort((a, b) => a.path.localeCompare(b.path));
-  return { files, hash: createHash('sha256').update(JSON.stringify(files)).digest('hex'), captured: new Date().toISOString() };
+    })
+  );
+  const files = groups.flat().toSorted((a, b) => a.path.localeCompare(b.path));
+  return {
+    files,
+    hash: createHash('sha256').update(JSON.stringify(files)).digest('hex'),
+    captured: new Date().toISOString()
+  };
 }
 
 async function collect(it) {
@@ -366,4 +628,3 @@ async function collect(it) {
   for await (const x of it) a.push(x);
   return a;
 }
-
