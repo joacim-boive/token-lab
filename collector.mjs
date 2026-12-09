@@ -2,6 +2,7 @@ import { createReadStream } from 'node:fs';
 import { readdir, stat, readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -420,6 +421,122 @@ export async function parseVscodeCopilot(file, projectOverride) {
   };
 }
 
+const asText = (v) => {
+  if (v == null) return null;
+  if (typeof v === 'string') return v;
+  if (typeof v === 'object' && !ArrayBuffer.isView(v)) return null;
+  return Buffer.from(v).toString('utf8');
+};
+
+const parseJson = (v) => {
+  if (v == null) return null;
+  if (typeof v === 'object' && !ArrayBuffer.isView(v)) return v;
+  try {
+    return JSON.parse(asText(v));
+  } catch {
+    return null;
+  }
+};
+
+const cursorProject = (obj) => {
+  const uri = obj?.workspaceIdentifier?.uri;
+  const fsPath = typeof uri?.fsPath === 'string' ? uri.fsPath : '';
+  if (fsPath) return fsPath;
+  const repo = obj?.trackedGitRepos?.[0]?.repoPath;
+  return typeof repo === 'string' && repo ? repo : 'unknown';
+};
+
+const cursorBranch = (obj) => {
+  const repos = obj?.trackedGitRepos;
+  if (!Array.isArray(repos)) return '';
+  let name = '';
+  let at = -1;
+  for (const repo of repos) {
+    const branches = Array.isArray(repo?.branches) ? repo.branches : [];
+    for (const b of branches) {
+      const branchName = cleanText(b?.branchName ?? '', 100);
+      const stamp = Number(b?.lastInteractionAt) || 0;
+      if (branchName && stamp >= at) {
+        name = branchName;
+        at = stamp;
+      }
+    }
+  }
+  return name;
+};
+
+// Latest context-window snapshot from a Cursor composer. Not per-turn billed usage.
+export function parseCursorComposer(headerRow, dataRaw) {
+  const header = parseJson(headerRow?.value) ?? {};
+  const data = parseJson(dataRaw) ?? {};
+  const id = header.composerId || headerRow?.composerId || data.composerId;
+  if (!id) return null;
+  const input = num(data.contextTokensUsed);
+  if (!input) return null;
+  const modified =
+    Number(headerRow?.lastUpdatedAt ?? data.lastUpdatedAt ?? header.lastUpdatedAt) || 0;
+  const started = Number(headerRow?.createdAt ?? data.createdAt ?? header.createdAt) || modified;
+  let project = cursorProject(header);
+  if (project === 'unknown') project = cursorProject(data);
+  const model = cleanText(data.modelConfig?.modelName || 'unknown', 80) || 'unknown';
+  return {
+    id: `cursor:${id}`,
+    file: `cursor:${id}`,
+    provider: 'cursor',
+    project,
+    started,
+    modified,
+    size: input,
+    events: [{ time: modified || started, model, input, cached: 0, output: 0, reasoning: 0 }],
+    quotas: [],
+    warnings: 0,
+    turns: 1,
+    title: cleanText(data.name || header.name || '', 140),
+    branch: cursorBranch(header) || cursorBranch(data)
+  };
+}
+
+export function loadCursorSessions(dbPath, isUnchanged = () => false) {
+  if (!dbPath) return { sessions: [], scanned: 0 };
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+  } catch (e) {
+    if (e?.code === 'ERR_SQLITE_ERROR' || e?.code === 'ENOENT') return { sessions: [], scanned: 0 };
+    throw e;
+  }
+  try {
+    let headers;
+    try {
+      headers = db
+        .prepare('SELECT composerId, createdAt, lastUpdatedAt, value FROM composerHeaders')
+        .all();
+    } catch (e) {
+      if (String(e?.message || '').includes('no such table')) return { sessions: [], scanned: 0 };
+      throw e;
+    }
+    let dataStmt;
+    try {
+      dataStmt = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?');
+    } catch (e) {
+      if (String(e?.message || '').includes('no such table')) return { sessions: [], scanned: 0 };
+      throw e;
+    }
+    const sessions = [];
+    for (const row of headers) {
+      const file = `cursor:${row.composerId}`;
+      const modified = Number(row.lastUpdatedAt) || 0;
+      if (isUnchanged(file, modified)) continue;
+      const dataRaw = dataStmt.get(`composerData:${row.composerId}`)?.value ?? null;
+      const session = parseCursorComposer(row, dataRaw);
+      if (session) sessions.push(session);
+    }
+    return { sessions, scanned: headers.length };
+  } finally {
+    db.close();
+  }
+}
+
 const EDIT_TOOLS = new Set([
   'edit',
   'create',
@@ -441,6 +558,8 @@ function addTouched(map, rawPath, op = 'edit') {
 
 // On-demand session context preview read directly from local log (never persisted to SQLite).
 export async function previewSession(file, provider = 'codex') {
+  if (provider === 'cursor')
+    return { missing: false, title: '', branch: '', prompts: [], files: [] };
   const prompts = [];
   const filesMap = new Map();
   let title = '',

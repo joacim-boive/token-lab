@@ -1,16 +1,17 @@
+import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import http from 'node:http';
-import { DatabaseSync } from 'node:sqlite';
-import { mkdir, stat, readFile, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
-  walk,
+  fingerprint,
+  loadCursorSessions,
   parseCodex,
   parseCopilot,
   parseVscodeCopilot,
   previewSession,
-  fingerprint
+  walk
 } from './collector.mjs';
 import {
   appendRepeatRound,
@@ -41,7 +42,10 @@ const vscodeDefault = () =>
       : path.join(os.homedir(), '.config', 'Code', 'User', 'workspaceStorage');
 
 const json = (res, x, status = 200) => {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'cache-control': 'no-store'
+  });
   res.end(JSON.stringify(x));
 };
 
@@ -123,9 +127,15 @@ export async function createApp({
       match: () => true,
       parse: parseVscodeCopilot
     }
-  ]
+  ],
+  cursorState = null
 } = {}) {
-  const source = sources.map((s) => `${s.provider}: ${s.dir}`).join(' | ');
+  const source = [
+    sources.map((s) => `${s.provider}: ${s.dir}`).join(' | '),
+    cursorState ? `cursor: ${cursorState}` : ''
+  ]
+    .filter(Boolean)
+    .join(' | ');
   await mkdir(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'usage.sqlite'));
   db.exec(`PRAGMA journal_mode=WAL;
@@ -209,11 +219,55 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           changed++;
         }
       }
+      let cursorError = null;
+      if (cursorState) {
+        try {
+          const cursor = loadCursorSessions(cursorState, (file, modified) => {
+            const old = saved.get(file);
+            return !!(old && old.modified === modified);
+          });
+          count += cursor.scanned;
+          for (const x of cursor.sessions) {
+            up.run(
+              x.id,
+              x.file,
+              x.project,
+              x.started,
+              x.modified,
+              x.size,
+              JSON.stringify(x.events),
+              JSON.stringify(x.quotas),
+              x.warnings,
+              x.turns,
+              x.provider,
+              x.title ?? '',
+              x.branch ?? ''
+            );
+            changed++;
+          }
+        } catch (e) {
+          cursorError = e instanceof Error ? e.message : String(e);
+        }
+      }
       if (changed > 0) version++;
-      scan = { last: new Date().toISOString(), error: null, files: count, changed };
+      scan = {
+        last: new Date().toISOString(),
+        error: cursorError,
+        files: count,
+        changed
+      };
       if (changed > 0)
-        broadcast('update', { version, changed, scan: { ...scan, scanning: false, source } });
-      else broadcast('scan', { version, changed: 0, scan: { ...scan, scanning: false, source } });
+        broadcast('update', {
+          version,
+          changed,
+          scan: { ...scan, scanning: false, source }
+        });
+      else
+        broadcast('scan', {
+          version,
+          changed: 0,
+          scan: { ...scan, scanning: false, source }
+        });
     } catch (e) {
       scan.error = e.message;
     } finally {
@@ -257,7 +311,11 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         return json(res, { error: 'Invalid origin' }, 403);
 
       if (req.method === 'GET' && u.pathname === '/api/data') {
-        return json(res, { sessions: rows(), scan: { ...scan, scanning, source }, version });
+        return json(res, {
+          sessions: rows(),
+          scan: { ...scan, scanning, source },
+          version
+        });
       }
       if (req.method === 'GET' && u.pathname === '/api/session/preview') {
         const id = u.searchParams.get('id') || '';
@@ -317,7 +375,11 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           revision
         );
         version++;
-        broadcast('update', { version, changed: 1, scan: { ...scan, scanning, source } });
+        broadcast('update', {
+          version,
+          changed: 1,
+          scan: { ...scan, scanning, source }
+        });
         return json(res, { ok: true, version });
       }
       if (req.method === 'GET' && u.pathname === '/api/experiments/capabilities') {
@@ -340,7 +402,10 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           return json(res, { error: err.message }, 400);
         }
         const exp = createExperimentRecord(db, spec, baseSha);
-        broadcast('experiment', { kind: 'experiment_created', experimentId: exp.id });
+        broadcast('experiment', {
+          kind: 'experiment_created',
+          experimentId: exp.id
+        });
         void expRunner.enqueue(exp.id);
         return json(res, { experiment: exp }, 201);
       }
@@ -377,7 +442,10 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         }
         if (action === 'rerun') {
           const exp = appendRepeatRound(db, expId);
-          broadcast('experiment', { kind: 'experiment_queued', experimentId: expId });
+          broadcast('experiment', {
+            kind: 'experiment_queued',
+            experimentId: expId
+          });
           void expRunner.enqueue(expId);
           return json(res, { experiment: exp });
         }
@@ -401,7 +469,10 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           await expRunner.cancel(expId);
           const ok = deleteExperiment(db, expId);
           if (!ok) return json(res, { error: 'Unknown experiment' }, 404);
-          broadcast('experiment', { kind: 'experiment_deleted', experimentId: expId });
+          broadcast('experiment', {
+            kind: 'experiment_deleted',
+            experimentId: expId
+          });
           return json(res, { ok: true });
         }
       }
@@ -469,11 +540,75 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
   return { server, refresh, close, source, sseClients, runner: expRunner };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
-  const app = await createApp();
-  app.server.listen(Number(process.env.PORT ?? 4317), '127.0.0.1', () => {
-    console.log(`Token Lab: http://localhost:${app.server.address().port} | ${app.source}`);
+const DEFAULT_PORT = 4317;
+const PORT_ATTEMPTS = 100;
+
+export function listenOnFreePort(server, preferredPort, host = '127.0.0.1') {
+  const start = Number(preferredPort);
+  if (!Number.isInteger(start) || start < 0 || start > 65535) {
+    return Promise.reject(new Error(`Invalid port: ${preferredPort}`));
+  }
+
+  return new Promise((resolve, reject) => {
+    const attempt = (port, remaining) => {
+      const onError = (err) => {
+        server.removeListener('listening', onListening);
+        if (err.code === 'EADDRINUSE' && remaining > 1 && port > 0 && port < 65535) {
+          attempt(port + 1, remaining - 1);
+          return;
+        }
+        if (err.code === 'EADDRINUSE') {
+          reject(new Error(`No free port found from ${start} through ${port}`));
+          return;
+        }
+        reject(err);
+      };
+      const onListening = () => {
+        server.removeListener('error', onError);
+        resolve(server.address().port);
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, host);
+    };
+    attempt(start, PORT_ATTEMPTS);
   });
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const cursorStateDefault = () =>
+  process.platform === 'darwin'
+    ? path.join(
+        os.homedir(),
+        'Library',
+        'Application Support',
+        'Cursor',
+        'User',
+        'globalStorage',
+        'state.vscdb'
+      )
+    : process.platform === 'win32'
+      ? path.join(
+          process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'),
+          'Cursor',
+          'User',
+          'globalStorage',
+          'state.vscdb'
+        )
+      : path.join(os.homedir(), '.config', 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+
+if (isMain) {
+  const app = await createApp({
+    cursorState: process.env.CURSOR_STATE ?? cursorStateDefault()
+  });
+  const preferred = process.env.PORT === undefined ? DEFAULT_PORT : Number(process.env.PORT);
+  try {
+    const port = await listenOnFreePort(app.server, preferred);
+    const moved = port === preferred ? '' : ` (${preferred} was in use)`;
+    console.log(`Token Lab: http://localhost:${port}${moved} | ${app.source}`);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  }
   void app.refresh();
 }

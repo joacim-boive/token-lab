@@ -1,431 +1,566 @@
-import { test } from 'node:test';
-import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
 import {
+  fingerprint,
+  loadCursorSessions,
   parseCodex,
   parseCopilot,
+  parseCursorComposer,
   parseVscodeCopilot,
   previewSession,
-  fingerprint
-} from '../collector.mjs';
-const timestamp = '2026-12-07T08:00:00Z';
+} from "../collector.mjs";
+const timestamp = "2026-12-07T08:00:00Z";
 const line = (type, payload) => JSON.stringify({ timestamp, type, payload });
 const count = (input, cached, output, reasoning, rate_limits) =>
-  line('event_msg', {
-    type: 'token_count',
+  line("event_msg", {
+    type: "token_count",
     info: {
       total_token_usage: {
         input_tokens: input,
         cached_input_tokens: cached,
         output_tokens: output,
-        reasoning_output_tokens: reasoning
-      }
+        reasoning_output_tokens: reasoning,
+      },
     },
-    rate_limits
+    rate_limits,
   });
-test('cumulative usage, repeated events, null info, model changes, quotas and malformed trailing line', async () => {
-  const d = await mkdtemp(path.join(os.tmpdir(), 'token-lab-test-'));
+test("cumulative usage, repeated events, null info, model changes, quotas and malformed trailing line", async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), "token-lab-test-"));
   try {
-    const f = path.join(d, 'rollout.jsonl');
+    const f = path.join(d, "rollout.jsonl");
     await writeFile(
       f,
       [
-        line('session_meta', { id: 's1', cwd: d, timestamp }),
-        line('turn_context', { model: 'gpt-test' }),
+        line("session_meta", { id: "s1", cwd: d, timestamp }),
+        line("turn_context", { model: "gpt-test" }),
         count(100, 50, 20, 10),
         count(100, 50, 20, 10),
-        line('event_msg', {
-          type: 'token_count',
+        line("event_msg", {
+          type: "token_count",
           info: null,
-          rate_limits: { primary: { used_percent: 30, window_minutes: 300, resets_at: 1796630400 } }
+          rate_limits: {
+            primary: {
+              used_percent: 30,
+              window_minutes: 300,
+              resets_at: 1796630400,
+            },
+          },
         }),
-        line('turn_context', { model: 'gpt-test-2' }),
+        line("turn_context", { model: "gpt-test-2" }),
         count(250, 110, 50, 25),
-        '{partial'
-      ].join('\n')
+        "{partial",
+      ].join("\n"),
     );
     const r = await parseCodex(f);
-    assert.equal(r.id, 's1');
-    assert.equal(r.provider, 'codex');
+    assert.equal(r.id, "s1");
+    assert.equal(r.provider, "codex");
     assert.equal(r.events.length, 2);
     assert.deepEqual(
       r.events.map((e) => [e.input, e.cached, e.output, e.reasoning]),
       [
         [100, 50, 20, 10],
-        [150, 60, 30, 15]
-      ]
+        [150, 60, 30, 15],
+      ],
     );
-    assert.equal(r.events[1].model, 'gpt-test-2');
+    assert.equal(r.events[1].model, "gpt-test-2");
     assert.equal(r.quotas[0].percent, 30);
     assert.equal(r.warnings, 1);
     assert.equal(
       r.events.reduce((a, e) => a + e.input + e.output, 0),
-      300
+      300,
     );
   } finally {
     await rm(d, { recursive: true, force: true });
   }
 });
-test('copilot events.jsonl usage records, reasoning clamp, turns and shutdown fallback', async () => {
-  const d = await mkdtemp(path.join(os.tmpdir(), 'token-lab-test-'));
+test("copilot events.jsonl usage records, reasoning clamp, turns and shutdown fallback", async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), "token-lab-test-"));
   try {
-    const f1 = path.join(d, 'events.jsonl');
+    const f1 = path.join(d, "events.jsonl");
     await writeFile(
       f1,
       [
         JSON.stringify({
-          type: 'session.start',
+          type: "session.start",
           timestamp,
           data: {
-            sessionId: 'c1',
+            sessionId: "c1",
             startTime: timestamp,
-            selectedModel: 'gpt-6.1-terra',
-            context: { cwd: d }
-          }
+            selectedModel: "gpt-6.1-terra",
+            context: { cwd: d },
+          },
         }),
         JSON.stringify({
-          type: 'session.usage_record',
+          type: "session.usage_record",
           timestamp,
           data: {
             usage: {
-              model: 'gpt-6.1-terra',
+              model: "gpt-6.1-terra",
               inputTokens: 300,
               cacheReadTokens: 200,
               outputTokens: 50,
-              reasoningTokens: 30
-            }
-          }
+              reasoningTokens: 30,
+            },
+          },
         }),
         JSON.stringify({
-          type: 'session.usage_record',
+          type: "session.usage_record",
           timestamp,
           data: {
             usage: {
-              model: 'gemini-4-argon',
+              model: "gemini-4-argon",
               inputTokens: 100,
               cacheReadTokens: 40,
               outputTokens: 20,
-              reasoningTokens: 80
-            }
-          }
+              reasoningTokens: 80,
+            },
+          },
         }),
-        JSON.stringify({ type: 'assistant.turn_end', timestamp, data: {} }),
-        '{"type":"session.usage_record",broken'
-      ].join('\n')
+        JSON.stringify({ type: "assistant.turn_end", timestamp, data: {} }),
+        '{"type":"session.usage_record",broken',
+      ].join("\n"),
     );
     const r1 = await parseCopilot(f1);
-    assert.equal(r1.id, 'c1');
-    assert.equal(r1.provider, 'copilot');
+    assert.equal(r1.id, "c1");
+    assert.equal(r1.provider, "copilot");
     assert.equal(r1.project, d);
     assert.equal(r1.turns, 1);
     assert.equal(r1.warnings, 1);
     assert.deepEqual(
       r1.events.map((e) => [e.model, e.input, e.cached, e.output, e.reasoning]),
       [
-        ['gpt-6.1-terra', 300, 200, 50, 30],
-        ['gemini-4-argon', 100, 40, 20, 20]
-      ]
+        ["gpt-6.1-terra", 300, 200, 50, 30],
+        ["gemini-4-argon", 100, 40, 20, 20],
+      ],
     );
-    const f2 = path.join(d, 'events-shutdown.jsonl');
+    const f2 = path.join(d, "events-shutdown.jsonl");
     await writeFile(
       f2,
       [
         JSON.stringify({
-          type: 'session.start',
+          type: "session.start",
           timestamp,
-          data: { sessionId: 'c2', startTime: timestamp, context: { cwd: d } }
+          data: { sessionId: "c2", startTime: timestamp, context: { cwd: d } },
         }),
         JSON.stringify({
-          type: 'session.shutdown',
+          type: "session.shutdown",
           timestamp,
           data: {
             modelMetrics: {
-              'claude-sonnet-5': {
+              "claude-sonnet-5": {
                 usage: {
                   inputTokens: 1000,
                   cacheReadTokens: 900,
                   outputTokens: 80,
-                  reasoningTokens: 10
-                }
-              }
-            }
-          }
+                  reasoningTokens: 10,
+                },
+              },
+            },
+          },
         }),
         JSON.stringify({
-          type: 'session.shutdown',
-          timestamp: '2026-12-07T08:10:00Z',
+          type: "session.shutdown",
+          timestamp: "2026-12-07T08:10:00Z",
           data: {
             modelMetrics: {
-              'claude-sonnet-5': {
+              "claude-sonnet-5": {
                 usage: {
                   inputTokens: 1500,
                   cacheReadTokens: 1200,
                   outputTokens: 120,
-                  reasoningTokens: 20
-                }
-              }
-            }
-          }
-        })
-      ].join('\n')
+                  reasoningTokens: 20,
+                },
+              },
+            },
+          },
+        }),
+      ].join("\n"),
     );
     const r2 = await parseCopilot(f2);
-    assert.equal(r2.id, 'c2');
+    assert.equal(r2.id, "c2");
     assert.equal(r2.events.length, 1);
     assert.deepEqual(r2.events[0], {
-      time: Date.parse('2026-12-07T08:10:00Z'),
-      model: 'claude-sonnet-5',
+      time: Date.parse("2026-12-07T08:10:00Z"),
+      model: "claude-sonnet-5",
       input: 1500,
       cached: 1200,
       output: 120,
-      reasoning: 20
+      reasoning: 20,
     });
   } finally {
     await rm(d, { recursive: true, force: true });
   }
 });
-test('vscode copilot chat jsonl patches and workspace project resolution', async () => {
-  const d = await mkdtemp(path.join(os.tmpdir(), 'token-lab-test-'));
+test("vscode copilot chat jsonl patches and workspace project resolution", async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), "token-lab-test-"));
   try {
-    const cs = path.join(d, 'chatSessions');
+    const cs = path.join(d, "chatSessions");
     await mkdir(cs, { recursive: true });
     await writeFile(
-      path.join(d, 'workspace.json'),
-      JSON.stringify({ folder: 'file:///tmp/my-repo' })
+      path.join(d, "workspace.json"),
+      JSON.stringify({ folder: "file:///tmp/my-repo" }),
     );
-    const f = path.join(cs, 'v1.jsonl');
+    const f = path.join(cs, "v1.jsonl");
     await writeFile(
       f,
       [
         JSON.stringify({
           kind: 0,
           v: {
-            sessionId: 'v1',
+            sessionId: "v1",
             creationDate: 1789631177901,
-            requests: [{ timestamp: 1789631185010, modelId: 'copilot/auto' }]
-          }
+            requests: [{ timestamp: 1789631185010, modelId: "copilot/auto" }],
+          },
         }),
-        JSON.stringify({ kind: 1, k: ['requests', 0, 'promptTokens'], v: 32000 }),
-        JSON.stringify({ kind: 1, k: ['requests', 0, 'completionTokens'], v: 900 }),
-        JSON.stringify({
-          kind: 2,
-          k: ['requests', 0, 'response'],
-          v: [{ value: 'ignored huge markdown' }]
-        }),
-        JSON.stringify({ kind: 1, k: ['requests', 0, 'promptTokens'], v: 35455 }),
-        JSON.stringify({ kind: 1, k: ['requests', 0, 'completionTokens'], v: 1439 }),
         JSON.stringify({
           kind: 1,
-          k: ['requests', 0, 'result'],
+          k: ["requests", 0, "promptTokens"],
+          v: 32000,
+        }),
+        JSON.stringify({
+          kind: 1,
+          k: ["requests", 0, "completionTokens"],
+          v: 900,
+        }),
+        JSON.stringify({
+          kind: 2,
+          k: ["requests", 0, "response"],
+          v: [{ value: "ignored huge markdown" }],
+        }),
+        JSON.stringify({
+          kind: 1,
+          k: ["requests", 0, "promptTokens"],
+          v: 35455,
+        }),
+        JSON.stringify({
+          kind: 1,
+          k: ["requests", 0, "completionTokens"],
+          v: 1439,
+        }),
+        JSON.stringify({
+          kind: 1,
+          k: ["requests", 0, "result"],
           v: {
-            metadata: { resolvedModel: 'gpt-5.6-terra', promptTokens: 35455, outputTokens: 245 }
-          }
+            metadata: {
+              resolvedModel: "gpt-5.6-terra",
+              promptTokens: 35455,
+              outputTokens: 245,
+            },
+          },
         }),
         JSON.stringify({
           kind: 1,
-          k: ['requests', 0, 'modelState'],
-          v: { value: 1, completedAt: 1789631376127 }
+          k: ["requests", 0, "modelState"],
+          v: { value: 1, completedAt: 1789631376127 },
         }),
         JSON.stringify({
           kind: 2,
-          k: ['requests'],
+          k: ["requests"],
           v: [
             {
               timestamp: 1789631376130,
-              modelId: 'copilot/claude-sonnet-5',
+              modelId: "copilot/claude-sonnet-5",
               promptTokens: 4000,
-              completionTokens: 250
-            }
-          ]
-        })
-      ].join('\n')
+              completionTokens: 250,
+            },
+          ],
+        }),
+      ].join("\n"),
     );
     const r = await parseVscodeCopilot(f);
-    assert.equal(r.id, 'v1');
-    assert.equal(r.provider, 'copilot-chat');
-    assert.equal(r.project, '/tmp/my-repo');
+    assert.equal(r.id, "v1");
+    assert.equal(r.provider, "copilot-chat");
+    assert.equal(r.project, "/tmp/my-repo");
     assert.equal(r.turns, 2);
     assert.equal(r.warnings, 0);
     assert.deepEqual(r.events, [
       {
         time: 1789631376127,
-        model: 'gpt-5.6-terra',
+        model: "gpt-5.6-terra",
         input: 35455,
         cached: 0,
         output: 1439,
-        reasoning: 0
+        reasoning: 0,
       },
       {
         time: 1789631376130,
-        model: 'claude-sonnet-5',
+        model: "claude-sonnet-5",
         input: 4000,
         cached: 0,
         output: 250,
-        reasoning: 0
-      }
+        reasoning: 0,
+      },
     ]);
   } finally {
     await rm(d, { recursive: true, force: true });
   }
 });
-test('configuration hashes change only when content changes', async () => {
-  const d = await mkdtemp(path.join(os.tmpdir(), 'token-lab-test-'));
+test("configuration hashes change only when content changes", async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), "token-lab-test-"));
   try {
-    const f = path.join(d, 'AGENTS.md');
-    await writeFile(f, 'Be brief');
+    const f = path.join(d, "AGENTS.md");
+    await writeFile(f, "Be brief");
     const a = await fingerprint(d),
       b = await fingerprint(d);
     assert.equal(a.hash, b.hash);
-    await writeFile(f, 'Caveman');
+    await writeFile(f, "Caveman");
     const c = await fingerprint(d);
     assert.notEqual(a.hash, c.hash);
-    assert.equal(c.files[0].path, 'AGENTS.md');
+    assert.equal(c.files[0].path, "AGENTS.md");
   } finally {
     await rm(d, { recursive: true, force: true });
   }
 });
-test('titles, branches and on-demand session previews for copilot and copilot-chat', async () => {
-  const d = await mkdtemp(path.join(os.tmpdir(), 'token-lab-preview-'));
+test("titles, branches and on-demand session previews for copilot and copilot-chat", async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), "token-lab-preview-"));
   try {
-    const copDir = path.join(d, 'cop');
+    const copDir = path.join(d, "cop");
     await mkdir(copDir, { recursive: true });
     await writeFile(
-      path.join(copDir, 'workspace.yaml'),
-      'name: "Fix auth redirect\\nsecond line"\nbranch: feat/auth\n'
+      path.join(copDir, "workspace.yaml"),
+      'name: "Fix auth redirect\\nsecond line"\nbranch: feat/auth\n',
     );
-    const copFile = path.join(copDir, 'events.jsonl');
+    const copFile = path.join(copDir, "events.jsonl");
     await writeFile(
       copFile,
       [
         JSON.stringify({
-          type: 'session.start',
+          type: "session.start",
           timestamp,
-          data: { sessionId: 'p1', startTime: timestamp, context: { cwd: '/repos/app' } }
+          data: {
+            sessionId: "p1",
+            startTime: timestamp,
+            context: { cwd: "/repos/app" },
+          },
         }),
         JSON.stringify({
-          type: 'user.message',
+          type: "user.message",
           timestamp,
-          data: { content: 'Fix redirect loop on refresh' }
+          data: { content: "Fix redirect loop on refresh" },
         }),
         JSON.stringify({
-          type: 'tool.execution_start',
+          type: "tool.execution_start",
           timestamp,
-          data: { toolName: 'edit', arguments: { path: '/repos/app/src/auth.ts' } }
+          data: {
+            toolName: "edit",
+            arguments: { path: "/repos/app/src/auth.ts" },
+          },
         }),
         JSON.stringify({
-          type: 'tool.execution_start',
+          type: "tool.execution_start",
           timestamp,
-          data: { toolName: 'create', arguments: { path: '/repos/app/src/auth.test.ts' } }
+          data: {
+            toolName: "create",
+            arguments: { path: "/repos/app/src/auth.test.ts" },
+          },
         }),
         JSON.stringify({
-          type: 'session.usage_record',
+          type: "session.usage_record",
           timestamp,
           data: {
             usage: {
-              model: 'claude-sonnet-5',
+              model: "claude-sonnet-5",
               inputTokens: 1000,
               cacheReadTokens: 500,
               outputTokens: 100,
-              reasoningTokens: 20
-            }
-          }
-        })
-      ].join('\n')
+              reasoningTokens: 20,
+            },
+          },
+        }),
+      ].join("\n"),
     );
     const rCop = await parseCopilot(copFile);
-    assert.equal(rCop.title, 'Fix auth redirect second line');
-    assert.equal(rCop.branch, 'feat/auth');
-    const pCop = await previewSession(copFile, 'copilot');
+    assert.equal(rCop.title, "Fix auth redirect second line");
+    assert.equal(rCop.branch, "feat/auth");
+    const pCop = await previewSession(copFile, "copilot");
     assert.equal(pCop.missing, false);
-    assert.equal(pCop.prompts[0].text, 'Fix redirect loop on refresh');
+    assert.equal(pCop.prompts[0].text, "Fix redirect loop on refresh");
     assert.deepEqual(
       pCop.files.map((x) => [x.path, x.op]),
       [
-        ['/repos/app/src/auth.ts', 'edit'],
-        ['/repos/app/src/auth.test.ts', 'create']
-      ]
+        ["/repos/app/src/auth.ts", "edit"],
+        ["/repos/app/src/auth.test.ts", "create"],
+      ],
     );
 
-    const chatFile = path.join(d, 'chat.jsonl');
+    const chatFile = path.join(d, "chat.jsonl");
     await writeFile(
       chatFile,
       [
         JSON.stringify({
           kind: 0,
           v: {
-            sessionId: 'c9',
+            sessionId: "c9",
             creationDate: 1789631177901,
-            customTitle: 'Build chart HUD',
-            requests: [{ timestamp: 1789631180000, message: { text: 'Add floating tooltip' } }]
-          }
+            customTitle: "Build chart HUD",
+            requests: [
+              {
+                timestamp: 1789631180000,
+                message: { text: "Add floating tooltip" },
+              },
+            ],
+          },
         }),
         JSON.stringify({
           kind: 2,
-          k: ['requests', 0, 'response'],
-          v: [{ kind: 'textEditGroup', uri: { fsPath: '/repos/app/public/app.js' } }]
-        })
-      ].join('\n')
+          k: ["requests", 0, "response"],
+          v: [
+            {
+              kind: "textEditGroup",
+              uri: { fsPath: "/repos/app/public/app.js" },
+            },
+          ],
+        }),
+      ].join("\n"),
     );
-    const rChat = await parseVscodeCopilot(chatFile, '/repos/app');
-    assert.equal(rChat.title, 'Build chart HUD');
-    const pChat = await previewSession(chatFile, 'copilot-chat');
-    assert.equal(pChat.title, 'Build chart HUD');
-    assert.equal(pChat.prompts[0].text, 'Add floating tooltip');
-    assert.equal(pChat.files[0].path, '/repos/app/public/app.js');
+    const rChat = await parseVscodeCopilot(chatFile, "/repos/app");
+    assert.equal(rChat.title, "Build chart HUD");
+    const pChat = await previewSession(chatFile, "copilot-chat");
+    assert.equal(pChat.title, "Build chart HUD");
+    assert.equal(pChat.prompts[0].text, "Add floating tooltip");
+    assert.equal(pChat.files[0].path, "/repos/app/public/app.js");
 
-    const pMiss = await previewSession(path.join(d, 'gone.jsonl'), 'copilot');
+    const pMiss = await previewSession(path.join(d, "gone.jsonl"), "copilot");
     assert.equal(pMiss.missing, true);
   } finally {
     await rm(d, { recursive: true, force: true });
   }
 });
 
-test('copilot-chat detects git branch for recent repo sessions and worktrees', async () => {
-  const d = await mkdtemp(path.join(os.tmpdir(), 'token-lab-branch-'));
+test("copilot-chat detects git branch for recent repo sessions and worktrees", async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), "token-lab-branch-"));
   try {
-    const repo = path.join(d, 'repo');
-    const sub = path.join(repo, 'apps', 'portal');
-    await mkdir(path.join(repo, '.git'), { recursive: true });
+    const repo = path.join(d, "repo");
+    const sub = path.join(repo, "apps", "portal");
+    await mkdir(path.join(repo, ".git"), { recursive: true });
     await mkdir(sub, { recursive: true });
     await writeFile(
-      path.join(repo, '.git', 'HEAD'),
-      'ref: refs/heads/feature/179209-portfoliosimulation-from-be\n'
+      path.join(repo, ".git", "HEAD"),
+      "ref: refs/heads/feature/179209-portfoliosimulation-from-be\n",
     );
 
-    const chatFile = path.join(d, 'chat.jsonl');
+    const chatFile = path.join(d, "chat.jsonl");
     await writeFile(
       chatFile,
-      JSON.stringify({ kind: 0, v: { sessionId: 'b1', creationDate: Date.now(), requests: [] } })
+      JSON.stringify({
+        kind: 0,
+        v: { sessionId: "b1", creationDate: Date.now(), requests: [] },
+      }),
     );
 
     // Recent session in subdirectory of a normal repo resolves branch
     const recent = await parseVscodeCopilot(chatFile, sub);
-    assert.equal(recent.branch, 'feature/179209-portfoliosimulation-from-be');
+    assert.equal(recent.branch, "feature/179209-portfoliosimulation-from-be");
 
     // Detached HEAD returns empty string
-    await writeFile(path.join(repo, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
+    await writeFile(
+      path.join(repo, ".git", "HEAD"),
+      "0123456789abcdef0123456789abcdef01234567\n",
+    );
     const detached = await parseVscodeCopilot(chatFile, repo);
-    assert.equal(detached.branch, '');
+    assert.equal(detached.branch, "");
 
     // Stale session in normal repo skips branch detection
-    await writeFile(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
     const oldTime = new Date(Date.now() - 60 * 60 * 1000);
     await utimes(chatFile, oldTime, oldTime);
     const staleRepo = await parseVscodeCopilot(chatFile, repo);
-    assert.equal(staleRepo.branch, '');
+    assert.equal(staleRepo.branch, "");
 
     // Stale session in a git worktree still resolves branch via gitdir pointer
-    const wt = path.join(d, 'wt');
-    const wtGitDir = path.join(repo, '.git', 'worktrees', 'wt');
+    const wt = path.join(d, "wt");
+    const wtGitDir = path.join(repo, ".git", "worktrees", "wt");
     await mkdir(wt, { recursive: true });
     await mkdir(wtGitDir, { recursive: true });
-    await writeFile(path.join(wt, '.git'), `gitdir: ${wtGitDir}\n`);
-    await writeFile(path.join(wtGitDir, 'HEAD'), 'ref: refs/heads/fix/worktree-branch\n');
+    await writeFile(path.join(wt, ".git"), `gitdir: ${wtGitDir}\n`);
+    await writeFile(
+      path.join(wtGitDir, "HEAD"),
+      "ref: refs/heads/fix/worktree-branch\n",
+    );
     const staleWt = await parseVscodeCopilot(chatFile, wt);
-    assert.equal(staleWt.branch, 'fix/worktree-branch');
+    assert.equal(staleWt.branch, "fix/worktree-branch");
   } finally {
     await rm(d, { recursive: true, force: true });
   }
+});
+
+test("cursor composer snapshot uses latest context window and newest branch", async () => {
+  const header = {
+    composerId: "c1",
+    createdAt: 1000,
+    lastUpdatedAt: 5000,
+    value: JSON.stringify({
+      composerId: "c1",
+      name: "Fix billing",
+      workspaceIdentifier: { uri: { fsPath: "/repos/app" } },
+      trackedGitRepos: [
+        {
+          repoPath: "/repos/app",
+          branches: [
+            { branchName: "old", lastInteractionAt: 10 },
+            { branchName: "feature/billing", lastInteractionAt: 40 },
+          ],
+        },
+      ],
+    }),
+  };
+  const data = JSON.stringify({
+    contextTokensUsed: 1200,
+    modelConfig: { modelName: "grok-4.7" },
+    name: "Fix billing",
+  });
+  const session = parseCursorComposer(header, data);
+  assert.equal(session.id, "cursor:c1");
+  assert.equal(session.provider, "cursor");
+  assert.equal(session.project, "/repos/app");
+  assert.equal(session.branch, "feature/billing");
+  assert.equal(session.modified, 5000);
+  assert.equal(session.size, 1200);
+  assert.deepEqual(session.events, [
+    {
+      time: 5000,
+      model: "grok-4.7",
+      input: 1200,
+      cached: 0,
+      output: 0,
+      reasoning: 0,
+    },
+  ]);
+  assert.equal(
+    parseCursorComposer(header, JSON.stringify({ contextTokensUsed: 0 })),
+    null,
+  );
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "token-lab-cursor-"));
+  const dbPath = path.join(dir, "state.vscdb");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, createdAt INTEGER, lastUpdatedAt INTEGER, value TEXT);
+CREATE TABLE cursorDiskKV (key TEXT UNIQUE, value BLOB);`);
+  db.prepare(
+    "INSERT INTO composerHeaders(composerId, createdAt, lastUpdatedAt, value) VALUES(?,?,?,?)",
+  ).run("c1", 1000, 5000, header.value);
+  db.prepare("INSERT INTO cursorDiskKV(key, value) VALUES(?,?)").run(
+    "composerData:c1",
+    data,
+  );
+  db.close();
+
+  const loaded = loadCursorSessions(dbPath);
+  assert.equal(loaded.scanned, 1);
+  assert.equal(loaded.sessions.length, 1);
+  assert.equal(loaded.sessions[0].events[0].input, 1200);
+  const skipped = loadCursorSessions(
+    dbPath,
+    (file, modified) => file === "cursor:c1" && modified === 5000,
+  );
+  assert.equal(skipped.scanned, 1);
+  assert.equal(skipped.sessions.length, 0);
+  const preview = await previewSession("cursor:c1", "cursor");
+  assert.equal(preview.missing, false);
+  assert.deepEqual(preview.prompts, []);
+  await rm(dir, { recursive: true, force: true });
 });

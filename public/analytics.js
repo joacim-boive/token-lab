@@ -13,11 +13,11 @@ const RATE_RULES = [
   { match: /gemini/i, in: 1.25, cache: 0.125, out: 10.0 },
   { match: /grok/i, in: 3.0, cache: 0.3, out: 15.0 },
   { match: /mai/i, in: 1.5, cache: 0.15, out: 6.0 },
-  { match: /gpt|codex|o[134]/i, in: 2.5, cache: 0.25, out: 10.0 }
+  { match: /gpt|codex|o[134]/i, in: 2.5, cache: 0.25, out: 10.0 },
 ];
 const DEFAULT_RATE = { in: 2.5, cache: 0.25, out: 10.0 };
 
-export const pad2 = (n) => String(n).padStart(2, '0');
+export const pad2 = (n) => String(n).padStart(2, "0");
 
 export function localDateKey(ms) {
   const d = new Date(ms);
@@ -31,7 +31,7 @@ export function startOfLocalDay(ms) {
 }
 
 export function parseLocalDateKey(dayStr) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayStr || '');
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayStr || "");
   if (!m) return null;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
   return Number.isFinite(d.getTime()) ? d.getTime() : null;
@@ -39,20 +39,20 @@ export function parseLocalDateKey(dayStr) {
 
 export function stripTrailingSlashes(value) {
   let end = value.length;
-  while (end > 0 && (value[end - 1] === '/' || value[end - 1] === '\\')) {
+  while (end > 0 && (value[end - 1] === "/" || value[end - 1] === "\\")) {
     end -= 1;
   }
   return value.slice(0, end);
 }
 
 export function projectName(p) {
-  if (!p || p === 'unknown') return 'unknown';
+  if (!p || p === "unknown") return "unknown";
   const parts = stripTrailingSlashes(String(p)).split(/[\\/]/);
   return parts.at(-1) || p;
 }
 
 export function filterOptions(items, query, format = (x) => x) {
-  const q = String(query || '')
+  const q = String(query || "")
     .trim()
     .toLowerCase();
   if (!q) return items;
@@ -64,7 +64,7 @@ export function filterOptions(items, query, format = (x) => x) {
 }
 
 export function modelPricing(model) {
-  const name = String(model || '');
+  const name = String(model || "");
   for (const r of RATE_RULES) {
     if (r.match.test(name)) return r;
   }
@@ -77,7 +77,8 @@ export function eventCost(e) {
   const cached = Math.min(input, e.cached || 0);
   const uncached = Math.max(0, input - cached);
   const output = e.output || 0;
-  const cost = (uncached * rate.in + cached * rate.cache + output * rate.out) / 1e6;
+  const cost =
+    (uncached * rate.in + cached * rate.cache + output * rate.out) / 1e6;
   const saved = (cached * Math.max(0, rate.in - rate.cache)) / 1e6;
   return { cost, saved };
 }
@@ -119,7 +120,7 @@ export function sumEvents(events) {
     cacheSaved,
     cacheRate: input ? (cached / input) * 100 : 0,
     reasoningRate: output ? (reasoning / output) * 100 : 0,
-    count: events.length
+    count: events.length,
   };
 }
 
@@ -134,7 +135,7 @@ export function modelOf(session) {
   return (
     [...new Set((session.events || []).map((e) => e.model))]
       .toSorted((a, b) => String(a).localeCompare(String(b)))
-      .join(' + ') || 'unknown'
+      .join(" + ") || "unknown"
   );
 }
 
@@ -155,11 +156,11 @@ export function periodBounds(period, now = Date.now(), customDay = null) {
         slotMs: SLOT_MS,
         windowMs: DAY_MS,
         customDay,
-        compareLabel: isSameDay ? 'vs yesterday (same time)' : 'vs prior day'
+        compareLabel: isSameDay ? "vs yesterday (same time)" : "vs prior day",
       };
     }
   }
-  if (period === 'live1h') {
+  if (period === "live1h") {
     const start = Math.floor(now / MIN_MS) * MIN_MS - 59 * MIN_MS;
     return {
       start,
@@ -171,10 +172,10 @@ export function periodBounds(period, now = Date.now(), customDay = null) {
       slotMs: MIN_MS,
       windowMs: HOUR_MS,
       customDay: null,
-      compareLabel: 'vs prior hour'
+      compareLabel: "vs prior hour",
     };
   }
-  if (period === 'today') {
+  if (period === "today") {
     const start = startOfLocalDay(now);
     return {
       start,
@@ -187,7 +188,7 @@ export function periodBounds(period, now = Date.now(), customDay = null) {
       slotMs: SLOT_MS,
       windowMs: DAY_MS,
       customDay: null,
-      compareLabel: 'vs yesterday (same time)'
+      compareLabel: "vs yesterday (same time)",
     };
   }
   const days = Number(period);
@@ -201,7 +202,7 @@ export function periodBounds(period, now = Date.now(), customDay = null) {
       intraday: false,
       isLive: false,
       customDay: null,
-      compareLabel: `vs prior ${days}d`
+      compareLabel: `vs prior ${days}d`,
     };
   }
   return {
@@ -212,7 +213,7 @@ export function periodBounds(period, now = Date.now(), customDay = null) {
     intraday: false,
     isLive: false,
     customDay: null,
-    compareLabel: null
+    compareLabel: null,
   };
 }
 
@@ -226,8 +227,15 @@ function scaledTurns(session, subsetLen) {
 
 export function selectData(
   sessions,
-  { period = '30', provider = '', project = '', branch = '', model = '', customDay = null } = {},
-  now = Date.now()
+  {
+    period = "30",
+    provider = "",
+    project = "",
+    branch = "",
+    model = "",
+    customDay = null,
+  } = {},
+  now = Date.now(),
 ) {
   const bounds = periodBounds(period, now, customDay);
   const visibleSessions = [];
@@ -238,10 +246,10 @@ export function selectData(
   const scopedEvents = [];
 
   for (const s of sessions) {
-    const prov = s.provider || 'codex';
+    const prov = s.provider || "codex";
     if (provider && prov !== provider) continue;
     if (project && s.project !== project) continue;
-    if (branch && (s.branch || '') !== branch) continue;
+    if (branch && (s.branch || "") !== branch) continue;
 
     const scoped = [];
     const vis = [];
@@ -250,7 +258,11 @@ export function selectData(
       if (model && e.model !== model) continue;
       scoped.push(e);
       if (e.time >= bounds.start && e.time <= bounds.end) vis.push(e);
-      else if (bounds.prevStart !== null && e.time >= bounds.prevStart && e.time < bounds.prevEnd)
+      else if (
+        bounds.prevStart !== null &&
+        e.time >= bounds.prevStart &&
+        e.time < bounds.prevEnd
+      )
         prev.push(e);
     }
     if (scoped.length) {
@@ -261,11 +273,21 @@ export function selectData(
       const visibleStats = sumEvents(vis);
       const visibleTurns = scaledTurns(s, vis.length);
       const lastEventTime = vis.reduce((m, e) => Math.max(m, e.time), 0);
-      visibleSessions.push({ ...s, visible: vis, visibleStats, visibleTurns, lastEventTime });
+      visibleSessions.push({
+        ...s,
+        visible: vis,
+        visibleStats,
+        visibleTurns,
+        lastEventTime,
+      });
       for (const e of vis) events.push(e);
     }
     if (prev.length) {
-      prevSessions.push({ ...s, visible: prev, visibleTurns: scaledTurns(s, prev.length) });
+      prevSessions.push({
+        ...s,
+        visible: prev,
+        visibleTurns: scaledTurns(s, prev.length),
+      });
       for (const e of prev) prevEvents.push(e);
     }
   }
@@ -277,7 +299,7 @@ export function selectData(
     prevEvents,
     scopedSessions,
     scopedEvents,
-    bounds
+    bounds,
   };
 }
 
@@ -285,7 +307,10 @@ export function buildTimeSeries(events, bounds, now = Date.now()) {
   const map = new Map();
   if (bounds.intraday) {
     const slotMs = bounds.slotMs || SLOT_MS;
-    const totalSlots = Math.max(1, Math.round((bounds.windowMs || DAY_MS) / slotMs));
+    const totalSlots = Math.max(
+      1,
+      Math.round((bounds.windowMs || DAY_MS) / slotMs),
+    );
     const maxSlot = totalSlots - 1;
     const origin = bounds.start;
     const endSlot = bounds.isLive
@@ -295,7 +320,10 @@ export function buildTimeSeries(events, bounds, now = Date.now()) {
     if (bounds.trimLeading && events.length) {
       let minIdx = endSlot;
       for (const e of events) {
-        const idx = Math.max(0, Math.min(maxSlot, Math.floor((e.time - origin) / slotMs)));
+        const idx = Math.max(
+          0,
+          Math.min(maxSlot, Math.floor((e.time - origin) / slotMs)),
+        );
         if (idx < minIdx) minIdx = idx;
       }
       startSlot = minIdx;
@@ -310,7 +338,10 @@ export function buildTimeSeries(events, bounds, now = Date.now()) {
       map.set(start, { key: label, label, start, events: [] });
     }
     for (const e of events) {
-      const idx = Math.max(0, Math.min(maxSlot, Math.floor((e.time - origin) / slotMs)));
+      const idx = Math.max(
+        0,
+        Math.min(maxSlot, Math.floor((e.time - origin) / slotMs)),
+      );
       const start = origin + idx * slotMs;
       if (!map.has(start)) {
         const label = labelFor(start);
@@ -322,20 +353,30 @@ export function buildTimeSeries(events, bounds, now = Date.now()) {
     for (const e of events) {
       const key = localDateKey(e.time);
       if (!map.has(key))
-        map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
+        map.set(key, {
+          key,
+          label: key,
+          start: parseLocalDateKey(key),
+          events: [],
+        });
       map.get(key).events.push(e);
     }
     const keys = [...map.keys()].toSorted((a, b) => a.localeCompare(b));
     if (keys.length) {
-      const start = new Date(keys[0] + 'T12:00:00');
-      const end = new Date(keys.at(-1) + 'T12:00:00');
+      const start = new Date(keys[0] + "T12:00:00");
+      const end = new Date(keys.at(-1) + "T12:00:00");
       for (let i = 0; i < 2000; i++) {
         const d = new Date(start);
         d.setDate(start.getDate() + i);
         if (d > end) break;
         const key = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
         if (!map.has(key))
-          map.set(key, { key, label: key, start: parseLocalDateKey(key), events: [] });
+          map.set(key, {
+            key,
+            label: key,
+            start: parseLocalDateKey(key),
+            events: [],
+          });
       }
     }
   }
@@ -347,7 +388,7 @@ export function buildTimeSeries(events, bounds, now = Date.now()) {
       label: b.label,
       start: b.start,
       stats: sumEvents(b.events),
-      count: b.events.length
+      count: b.events.length,
     }));
 }
 
@@ -364,7 +405,9 @@ export function computeKpis(selection, allSessions, now = Date.now()) {
   const prev = hasPrev ? sumEvents(prevEvents) : null;
 
   const currTurns = sessions.reduce((n, s) => n + s.visibleTurns, 0);
-  const prevTurns = hasPrev ? prevSessions.reduce((n, s) => n + s.visibleTurns, 0) : null;
+  const prevTurns = hasPrev
+    ? prevSessions.reduce((n, s) => n + s.visibleTurns, 0)
+    : null;
   const tokPerTurn = currTurns ? curr.total / currTurns : 0;
   const prevTokPerTurn = prevTurns ? prev.total / prevTurns : null;
 
@@ -395,9 +438,9 @@ export function computeKpis(selection, allSessions, now = Date.now()) {
         id: s.id,
         project: s.project,
         projectName: projectName(s.project),
-        provider: s.provider || 'codex',
+        provider: s.provider || "codex",
         recentTokens: sRecent,
-        lastTime: lastT
+        lastTime: lastT,
       });
   }
   activeSessions.sort((a, b) => b.lastTime - a.lastTime);
@@ -418,41 +461,52 @@ export function computeKpis(selection, allSessions, now = Date.now()) {
     outInRatio: curr.output ? curr.input / curr.output : 0,
     deltas: {
       totalPct: hasPrev ? pctDelta(curr.total, prev.total) : null,
-      cachePp: hasPrev && prev.input > 0 && curr.input > 0 ? curr.cacheRate - prev.cacheRate : null,
+      cachePp:
+        hasPrev && prev.input > 0 && curr.input > 0
+          ? curr.cacheRate - prev.cacheRate
+          : null,
       outputPct: hasPrev ? pctDelta(curr.output, prev.output) : null,
-      tokPerTurnPct: hasPrev && prevTokPerTurn ? pctDelta(tokPerTurn, prevTokPerTurn) : null
+      tokPerTurnPct:
+        hasPrev && prevTokPerTurn ? pctDelta(tokPerTurn, prevTokPerTurn) : null,
     },
     compareLabel: bounds.compareLabel,
-    sparklines: { total: sparkTotal, cache: sparkCache, output: sparkOutput, turns: sparkTurns },
+    sparklines: {
+      total: sparkTotal,
+      cache: sparkCache,
+      output: sparkOutput,
+      turns: sparkTurns,
+    },
     live: {
       burnPerMin15m: recentTokens / 15,
       recentTokens15m: recentTokens,
       recentEvents15m: recentEvents,
       todayTokens,
       todayPerHour: todayTokens / elapsedHours,
-      activeSessions
-    }
+      activeSessions,
+    },
   };
 }
 
-function finalizeBreakdown(map, grandTotal, topN = 8, sortBy = 'total') {
+function finalizeBreakdown(map, grandTotal, topN = 8, sortBy = "total") {
   const items = [...map.values()]
     .map((g) => {
       const stats = sumEvents(g.events);
       return {
         key: g.key,
         label: g.label,
-        subtitle: g.subtitle || '',
-        project: g.project || '',
-        branch: g.branch || '',
+        subtitle: g.subtitle || "",
+        project: g.project || "",
+        branch: g.branch || "",
         ...stats,
         sessions: g.sessionIds.size,
-        share: grandTotal ? (stats.total / grandTotal) * 100 : 0
+        share: grandTotal ? (stats.total / grandTotal) * 100 : 0,
       };
     })
     .filter((x) => x.total > 0)
     .toSorted((a, b) =>
-      sortBy === 'cost' ? b.cost - a.cost || b.total - a.total : b.total - a.total
+      sortBy === "cost"
+        ? b.cost - a.cost || b.total - a.total
+        : b.total - a.total,
     );
 
   if (items.length <= topN) return items;
@@ -465,13 +519,13 @@ function finalizeBreakdown(map, grandTotal, topN = 8, sortBy = 'total') {
     for (const id of map.get(t.key).sessionIds) otherSessions.add(id);
   }
   head.push({
-    key: '__other__',
+    key: "__other__",
     label: `Other (${tail.length})`,
     subtitle: `${tail.length} remaining items`,
     ...otherStats,
     sessions: otherSessions.size,
     share: grandTotal ? (otherStats.total / grandTotal) * 100 : 0,
-    isOther: true
+    isOther: true,
   });
   return head;
 }
@@ -491,7 +545,7 @@ export function computeBreakdowns(
   allSessions = sessions,
   topN = 8,
   filters = null,
-  now = Date.now()
+  now = Date.now(),
 ) {
   const models = new Map();
   const projects = new Map();
@@ -507,9 +561,9 @@ export function computeBreakdowns(
     // Non-self-filtering cross-breakdowns: each dimension keeps sibling options clickable.
     const bounds = periodBounds(filters.period, now, filters.customDay);
     for (const s of allSessions) {
-      const prov = s.provider || 'codex';
+      const prov = s.provider || "codex";
       const pname = projectName(s.project);
-      const br = s.branch || '';
+      const br = s.branch || "";
       const matchProv = !filters.provider || prov === filters.provider;
       const matchProj = !filters.project || s.project === filters.project;
       const matchBranch = !filters.branch || br === filters.branch;
@@ -519,7 +573,14 @@ export function computeBreakdowns(
         const matchModel = !filters.model || e.model === filters.model;
         if (matchProv && matchProj && matchBranch) {
           modelsTotal += tot;
-          pushBreakdown(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
+          pushBreakdown(
+            models,
+            e.model || "unknown",
+            e.model || "unknown",
+            "",
+            s.id,
+            e,
+          );
         }
         if (matchProv && matchModel && matchBranch) {
           projectsTotal += tot;
@@ -527,35 +588,42 @@ export function computeBreakdowns(
         }
         if (matchProj && matchModel && matchBranch) {
           providersTotal += tot;
-          pushBreakdown(providers, prov, prov, '', s.id, e);
+          pushBreakdown(providers, prov, prov, "", s.id, e);
         }
         if (br && matchProv && matchProj && matchModel) {
           branchesTotal += tot;
           pushBreakdown(branches, `${s.project}\0${br}`, br, pname, s.id, e, {
             branch: br,
-            project: s.project
+            project: s.project,
           });
         }
       }
     }
   } else {
     for (const s of sessions) {
-      const prov = s.provider || 'codex';
+      const prov = s.provider || "codex";
       const pname = projectName(s.project);
-      const br = s.branch || '';
+      const br = s.branch || "";
       for (const e of s.visible || s.events || []) {
         const tot = (e.input || 0) + (e.output || 0);
         modelsTotal += tot;
         projectsTotal += tot;
         providersTotal += tot;
-        pushBreakdown(models, e.model || 'unknown', e.model || 'unknown', '', s.id, e);
+        pushBreakdown(
+          models,
+          e.model || "unknown",
+          e.model || "unknown",
+          "",
+          s.id,
+          e,
+        );
         pushBreakdown(projects, s.project, pname, s.project, s.id, e);
-        pushBreakdown(providers, prov, prov, '', s.id, e);
+        pushBreakdown(providers, prov, prov, "", s.id, e);
         if (br) {
           branchesTotal += tot;
           pushBreakdown(branches, `${s.project}\0${br}`, br, pname, s.id, e, {
             branch: br,
-            project: s.project
+            project: s.project,
           });
         }
       }
@@ -573,9 +641,11 @@ export function computeBreakdowns(
   return {
     models: finalizeBreakdown(models, modelsTotal, topN),
     projects: finalizeBreakdown(projects, projectsTotal, topN),
-    branches: finalizeBreakdown(branches, branchesTotal, topN, 'cost'),
+    branches: finalizeBreakdown(branches, branchesTotal, topN, "cost"),
     providers: finalizeBreakdown(providers, providersTotal, topN),
-    quotas: Object.values(quotaMap).toSorted((a, b) => (a.minutes || 0) - (b.minutes || 0))
+    quotas: Object.values(quotaMap).toSorted(
+      (a, b) => (a.minutes || 0) - (b.minutes || 0),
+    ),
   };
 }
 
@@ -587,7 +657,7 @@ export function computeBranchCosts(sessions) {
   for (const s of sessions) {
     const evs = s.visible || s.events || [];
     if (!evs.length) continue;
-    const br = (s.branch || '').trim();
+    const br = (s.branch || "").trim();
     if (!br) {
       unattributedSessions++;
       unattributedCost += sumEvents(evs).cost;
@@ -607,7 +677,7 @@ export function computeBranchCosts(sessions) {
         turns: 0,
         models: new Map(),
         firstTime: Infinity,
-        lastTime: 0
+        lastTime: 0,
       };
       groups.set(key, g);
     }
@@ -617,8 +687,11 @@ export function computeBranchCosts(sessions) {
       g.events.push(e);
       if (e.time < g.firstTime) g.firstTime = e.time;
       if (e.time > g.lastTime) g.lastTime = e.time;
-      const m = e.model || 'unknown';
-      g.models.set(m, (g.models.get(m) || 0) + (e.input || 0) + (e.output || 0));
+      const m = e.model || "unknown";
+      g.models.set(
+        m,
+        (g.models.get(m) || 0) + (e.input || 0) + (e.output || 0),
+      );
     }
   }
 
@@ -644,7 +717,7 @@ export function computeBranchCosts(sessions) {
         costPerTurn: g.turns ? stats.cost / g.turns : 0,
         firstTime: Number.isFinite(g.firstTime) ? g.firstTime : 0,
         lastTime: g.lastTime,
-        topModels
+        topModels,
       };
     })
     .toSorted((a, b) => b.cost - a.cost || b.total - a.total);
@@ -656,26 +729,36 @@ export function computeBranchCosts(sessions) {
     item.costShare = totalCost ? (item.cost / totalCost) * 100 : 0;
   }
 
-  return { items, totalCost, totalSaved, totalTokens, unattributedSessions, unattributedCost };
+  return {
+    items,
+    totalCost,
+    totalSaved,
+    totalTokens,
+    unattributedSessions,
+    unattributedCost,
+  };
 }
 
 export function computeBranchTotalForSession(allSessions, session) {
-  const br = (session?.branch || '').trim();
+  const br = (session?.branch || "").trim();
   if (!br) return null;
   const matching = allSessions.filter(
-    (s) => s.project === session.project && (s.branch || '').trim() === br
+    (s) => s.project === session.project && (s.branch || "").trim() === br,
   );
   if (!matching.length) return null;
   const allEvs = matching.flatMap((s) => s.events || []);
   const stats = sumEvents(allEvs);
-  const turns = matching.reduce((n, s) => n + (s.turns || s.events?.length || 0), 0);
+  const turns = matching.reduce(
+    (n, s) => n + (s.turns || s.events?.length || 0),
+    0,
+  );
   return {
     branch: br,
     project: session.project,
     projectName: projectName(session.project),
     sessions: matching.length,
     turns,
-    ...stats
+    ...stats,
   };
 }
 
@@ -687,7 +770,7 @@ export function attributePromptCosts(prompts, events) {
       items: [],
       matchedEvents: 0,
       totalEvents: sortedEvs.length,
-      sessionCost: sessionStats.cost
+      sessionCost: sessionStats.cost,
     };
   }
 
@@ -695,7 +778,8 @@ export function attributePromptCosts(prompts, events) {
   const items = prompts.map((p, i) => {
     const start = p.time || 0;
     const end = p.endTime ?? prompts[i + 1]?.time ?? Infinity;
-    const matched = start > 0 ? sortedEvs.filter((e) => e.time >= start && e.time < end) : [];
+    const matched =
+      start > 0 ? sortedEvs.filter((e) => e.time >= start && e.time < end) : [];
     matchedEvents += matched.length;
     const stats = sumEvents(matched);
     return {
@@ -705,11 +789,18 @@ export function attributePromptCosts(prompts, events) {
       calls: matched.length,
       ...stats,
       costShare: sessionStats.cost ? (stats.cost / sessionStats.cost) * 100 : 0,
-      tokenShare: sessionStats.total ? (stats.total / sessionStats.total) * 100 : 0
+      tokenShare: sessionStats.total
+        ? (stats.total / sessionStats.total) * 100
+        : 0,
     };
   });
 
-  return { items, matchedEvents, totalEvents: sortedEvs.length, sessionCost: sessionStats.cost };
+  return {
+    items,
+    matchedEvents,
+    totalEvents: sortedEvs.length,
+    sessionCost: sessionStats.cost,
+  };
 }
 
 function intensityLevel(value, maxVal) {
@@ -725,7 +816,11 @@ function intensityLevel(value, maxVal) {
 export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
   const dayBuckets = new Map();
   const matrixBuckets = Array.from({ length: 7 }, (_row, wd) =>
-    Array.from({ length: 24 }, (_col, hr) => ({ weekday: wd, hour: hr, events: [] }))
+    Array.from({ length: 24 }, (_col, hr) => ({
+      weekday: wd,
+      hour: hr,
+      events: [],
+    })),
   );
 
   for (const e of events) {
@@ -765,7 +860,7 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
       month: d.getMonth(),
       dayOfMonth: d.getDate(),
       future: key > todayKey,
-      stats
+      stats,
     });
   }
 
@@ -795,10 +890,11 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
         peakSlot = { weekday: cell.weekday, hour: cell.hour, stats };
       }
       return { weekday: cell.weekday, hour: cell.hour, stats };
-    })
+    }),
   );
   for (const row of matrix) {
-    for (const cell of row) cell.level = intensityLevel(cell.stats.total, maxCell);
+    for (const cell of row)
+      cell.level = intensityLevel(cell.stats.total, maxCell);
   }
 
   return {
@@ -810,7 +906,7 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
     peakDay,
     peakSlot,
     maxDay,
-    maxCell
+    maxCell,
   };
 }
 
@@ -822,8 +918,8 @@ export function computeSessionXray(session) {
   const turns = session.turns || evs.length;
 
   let cumTotal = 0;
-  let peakInput = { value: 0, index: -1, model: 'unknown' };
-  let peakTotal = { value: 0, index: -1, model: 'unknown' };
+  let peakInput = { value: 0, index: -1, model: "unknown" };
+  let peakTotal = { value: 0, index: -1, model: "unknown" };
   const switches = [];
   const byModelMap = new Map();
 
@@ -838,11 +934,19 @@ export function computeSessionXray(session) {
     cumTotal += total;
     const { cost, saved } = eventCost(e);
     const switched = i > 0 && evs[i - 1].model !== e.model;
-    if (switched) switches.push({ index: i, from: evs[i - 1].model, to: e.model, time: e.time });
-    if (input > peakInput.value) peakInput = { value: input, index: i, model: e.model };
-    if (total > peakTotal.value) peakTotal = { value: total, index: i, model: e.model };
+    if (switched)
+      switches.push({
+        index: i,
+        from: evs[i - 1].model,
+        to: e.model,
+        time: e.time,
+      });
+    if (input > peakInput.value)
+      peakInput = { value: input, index: i, model: e.model };
+    if (total > peakTotal.value)
+      peakTotal = { value: total, index: i, model: e.model };
 
-    const m = e.model || 'unknown';
+    const m = e.model || "unknown";
     if (!byModelMap.has(m)) byModelMap.set(m, []);
     byModelMap.get(m).push(e);
 
@@ -862,7 +966,7 @@ export function computeSessionXray(session) {
       cumTotal,
       cacheRate: input ? (cached / input) * 100 : 0,
       cost,
-      cacheSaved: saved
+      cacheSaved: saved,
     };
   });
 
@@ -872,7 +976,7 @@ export function computeSessionXray(session) {
 
   return {
     id: session.id,
-    provider: session.provider || 'codex',
+    provider: session.provider || "codex",
     project: session.project,
     projectName: projectName(session.project),
     started: session.started || firstTime,
@@ -885,7 +989,7 @@ export function computeSessionXray(session) {
     switches,
     peakInput,
     peakTotal,
-    byModel
+    byModel,
   };
 }
 
@@ -906,7 +1010,7 @@ export function downsample(values, maxPts = 24) {
 export function computeRecentFeed(sessions, limit = 12) {
   const flat = [];
   for (const s of sessions) {
-    const prov = s.provider || 'codex';
+    const prov = s.provider || "codex";
     const pname = projectName(s.project);
     const list = s.visible || s.events || [];
     for (let i = 0; i < list.length; i++) {
@@ -923,7 +1027,7 @@ export function computeRecentFeed(sessions, limit = 12) {
         provider: prov,
         project: s.project,
         projectName: pname,
-        model: e.model || 'unknown',
+        model: e.model || "unknown",
         time: e.time,
         input,
         cached,
@@ -931,7 +1035,7 @@ export function computeRecentFeed(sessions, limit = 12) {
         reasoning: Math.min(output, e.reasoning || 0),
         total,
         cacheRate: input ? (cached / input) * 100 : 0,
-        cost
+        cost,
       });
     }
   }
@@ -948,7 +1052,7 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
   const insights = [];
   const xrays = sessions.map((s) => ({
     session: s,
-    xray: computeSessionXray({ ...s, events: s.visible || s.events || [] })
+    xray: computeSessionXray({ ...s, events: s.visible || s.events || [] }),
   }));
 
   // Detect which providers actually emit cache/reasoning telemetry in this visible slice.
@@ -959,7 +1063,7 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
   let visibleTotal = 0;
 
   for (const { session, xray } of xrays) {
-    const prov = session.provider || 'codex';
+    const prov = session.provider || "codex";
     const tot = xray.stats.total;
     visibleTotal += tot;
     if (xray.stats.cached > 0) cacheCapableProvs.add(prov);
@@ -974,7 +1078,7 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
       key: session.project,
       label: projectName(session.project),
       total: 0,
-      sessions: 0
+      sessions: 0,
     };
     pj.total += tot;
     pj.sessions += 1;
@@ -985,56 +1089,73 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
   const bloated = xrays.filter((x) => x.xray.peakInput.value >= 180000);
   if (bloated.length) {
     const worst = bloated.reduce((a, b) =>
-      b.xray.peakInput.value > a.xray.peakInput.value ? b : a
+      b.xray.peakInput.value > a.xray.peakInput.value ? b : a,
     );
     insights.push({
-      id: 'context-bloat',
-      severity: 'action',
-      tag: 'Context bloat',
-      title: `${bloated.length} session${bloated.length > 1 ? 's' : ''} exceeded 180K peak prompt`,
+      id: "context-bloat",
+      severity: "action",
+      tag: "Context bloat",
+      title: `${bloated.length} session${bloated.length > 1 ? "s" : ""} exceeded 180K peak prompt`,
       detail: `Max single turn hit ${Math.round(worst.xray.peakInput.value / 1000)}K tokens in ${worst.xray.projectName}. Compact or start a fresh thread around ~150K tokens once a subtask wraps.`,
       metric: `${Math.round(worst.xray.peakInput.value / 1000)}K peak`,
-      action: { type: 'xray', sessionId: worst.session.id, label: 'X-Ray peak session →' }
+      action: {
+        type: "xray",
+        sessionId: worst.session.id,
+        label: "X-Ray peak session →",
+      },
     });
   }
 
   // 2. Heavy cold-start overhead on Event #1.
   const firstInputs = xrays
-    .map((x) => ({ session: x.session, xray: x.xray, firstIn: x.xray.points[0]?.input || 0 }))
+    .map((x) => ({
+      session: x.session,
+      xray: x.xray,
+      firstIn: x.xray.points[0]?.input || 0,
+    }))
     .filter((x) => x.firstIn > 0);
   const medFirstIn = median(firstInputs.map((x) => x.firstIn)) || 0;
   if (medFirstIn >= 60000) {
-    const heaviestStart = firstInputs.reduce((a, b) => (b.firstIn > a.firstIn ? b : a));
+    const heaviestStart = firstInputs.reduce((a, b) =>
+      b.firstIn > a.firstIn ? b : a,
+    );
     insights.push({
-      id: 'startup-overhead',
-      severity: 'action',
-      tag: 'Startup payload',
+      id: "startup-overhead",
+      severity: "action",
+      tag: "Startup payload",
       title: `New sessions start heavy (~${Math.round(medFirstIn / 1000)}K median turn #1)`,
       detail: `High turn-1 input usually comes from large AGENTS.md/CLAUDE.md rules, idle MCP tool schemas, or auto-attached files. Trim always-on context to cut every turn's baseline.`,
       metric: `${Math.round(medFirstIn / 1000)}K / start`,
       action: {
-        type: 'xray',
+        type: "xray",
         sessionId: heaviestStart.session.id,
-        label: 'Inspect heaviest start →'
-      }
+        label: "Inspect heaviest start →",
+      },
     });
   }
 
   // 3. Mid-session model switches (busts prompt cache).
   const switchSessions = xrays.filter((x) => x.xray.switches.length >= 2);
   if (switchSessions.length) {
-    const totalSwitches = switchSessions.reduce((n, x) => n + x.xray.switches.length, 0);
+    const totalSwitches = switchSessions.reduce(
+      (n, x) => n + x.xray.switches.length,
+      0,
+    );
     const worstSw = switchSessions.reduce((a, b) =>
-      b.xray.switches.length > a.xray.switches.length ? b : a
+      b.xray.switches.length > a.xray.switches.length ? b : a,
     );
     insights.push({
-      id: 'model-switches',
-      severity: 'warn',
-      tag: 'Cache churn',
+      id: "model-switches",
+      severity: "warn",
+      tag: "Cache churn",
       title: `${totalSwitches} mid-session model switches across ${switchSessions.length} sessions`,
       detail: `Switching models mid-thread drops warm prompt cache and forces fresh input billing. Keep one model per task or open a fresh session when switching.`,
       metric: `${worstSw.xray.switches.length} max switches`,
-      action: { type: 'xray', sessionId: worstSw.session.id, label: 'X-Ray top churn →' }
+      action: {
+        type: "xray",
+        sessionId: worstSw.session.id,
+        label: "X-Ray top churn →",
+      },
     });
   }
 
@@ -1043,10 +1164,10 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
     const capEvents = [];
     const byModel = new Map();
     for (const { session } of xrays) {
-      if (!cacheCapableProvs.has(session.provider || 'codex')) continue;
+      if (!cacheCapableProvs.has(session.provider || "codex")) continue;
       for (const e of session.visible || []) {
         capEvents.push(e);
-        const m = e.model || 'unknown';
+        const m = e.model || "unknown";
         if (!byModel.has(m)) byModel.set(m, []);
         byModel.get(m).push(e);
       }
@@ -1062,14 +1183,15 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
         st.cacheRate < 75 &&
         st.cacheRate < overallCap.cacheRate - 12
       ) {
-        if (!worstModel || st.uncached > worstModel.st.uncached) worstModel = { model, st, share };
+        if (!worstModel || st.uncached > worstModel.st.uncached)
+          worstModel = { model, st, share };
       }
     }
     if (worstModel) {
       insights.push({
-        id: 'cache-gap',
-        severity: 'warn',
-        tag: 'Cache gap',
+        id: "cache-gap",
+        severity: "warn",
+        tag: "Cache gap",
         title: `${worstModel.model} cache hit is ${worstModel.st.cacheRate.toFixed(1)}% (vs ${overallCap.cacheRate.toFixed(1)}% avg)`,
         detail: `Low cache reuse multiplies effective input cost up to 10×. Avoid 1-turn cold prompts or >5m idle gaps on this model, or route quick lookups to a lighter tier.`,
         metric: `${worstModel.st.cacheRate.toFixed(0)}% hit`,
@@ -1077,28 +1199,33 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
           filters.model === worstModel.model
             ? null
             : {
-                type: 'filter',
-                key: 'model',
+                type: "filter",
+                key: "model",
                 value: worstModel.model,
-                label: `Filter ${worstModel.model} →`
-              }
+                label: `Filter ${worstModel.model} →`,
+              },
       });
     }
 
     // Positive reinforcement when cache discipline is strong.
     if (overallCap.cacheRate >= 85 && overallCap.cacheSaved >= 5) {
-      const capLabel = [...cacheCapableProvs].join('/');
+      const capLabel = [...cacheCapableProvs].join("/");
       insights.push({
-        id: 'cache-win',
-        severity: 'win',
-        tag: 'Cache win',
+        id: "cache-win",
+        severity: "win",
+        tag: "Cache win",
         title: `Prompt caching saved ~$${Math.round(overallCap.cacheSaved).toLocaleString()} (${overallCap.cacheRate.toFixed(1)}% hit on ${capLabel})`,
         detail: `Strong cache reuse on active threads cuts effective input spend by ~8–9×. Keep follow-up prompts inside the same session window when working on one feature.`,
         metric: `${overallCap.cacheRate.toFixed(1)}% hit`,
         action:
           cacheCapableProvs.size === 1 && filters.provider !== capLabel
-            ? { type: 'filter', key: 'provider', value: capLabel, label: `Filter ${capLabel} →` }
-            : null
+            ? {
+                type: "filter",
+                key: "provider",
+                value: capLabel,
+                label: `Filter ${capLabel} →`,
+              }
+            : null,
       });
     }
   }
@@ -1108,10 +1235,10 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
     const byModel = new Map();
     let totalOut = 0;
     for (const { session } of xrays) {
-      if (!reasoningCapableProvs.has(session.provider || 'codex')) continue;
+      if (!reasoningCapableProvs.has(session.provider || "codex")) continue;
       for (const e of session.visible || []) {
         totalOut += e.output || 0;
-        const m = e.model || 'unknown';
+        const m = e.model || "unknown";
         if (!byModel.has(m)) byModel.set(m, []);
         byModel.get(m).push(e);
       }
@@ -1121,14 +1248,15 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
       const st = sumEvents(evs);
       const outShare = totalOut ? (st.output / totalOut) * 100 : 0;
       if (outShare >= 12 && st.reasoningRate >= 55) {
-        if (!topReasoner || st.reasoning > topReasoner.st.reasoning) topReasoner = { model, st };
+        if (!topReasoner || st.reasoning > topReasoner.st.reasoning)
+          topReasoner = { model, st };
       }
     }
     if (topReasoner) {
       insights.push({
-        id: 'reasoning-tax',
-        severity: 'warn',
-        tag: 'Reasoning tax',
+        id: "reasoning-tax",
+        severity: "warn",
+        tag: "Reasoning tax",
         title: `${topReasoner.model} spends ${topReasoner.st.reasoningRate.toFixed(0)}% of output on reasoning`,
         detail: `Hidden thinking tokens bill at full output rates. Dial down reasoning effort for simple edits or lookups and keep high effort for debugging & architecture.`,
         metric: `${topReasoner.st.reasoningRate.toFixed(0)}% thinking`,
@@ -1136,74 +1264,106 @@ export function computeInsights(selection, kpis, breakdowns, filters = {}) {
           filters.model === topReasoner.model
             ? null
             : {
-                type: 'filter',
-                key: 'model',
+                type: "filter",
+                key: "model",
                 value: topReasoner.model,
-                label: `Filter ${topReasoner.model} →`
-              }
+                label: `Filter ${topReasoner.model} →`,
+              },
       });
     }
   }
 
   // 6. Pareto repo focus (only when viewing multiple projects).
-  const sortedProjs = [...visibleProjs.values()].toSorted((a, b) => b.total - a.total);
+  const sortedProjs = [...visibleProjs.values()].toSorted(
+    (a, b) => b.total - a.total,
+  );
   const topProj = sortedProjs[0];
-  const topProjShare = topProj && visibleTotal ? (topProj.total / visibleTotal) * 100 : 0;
-  if (topProj && sortedProjs.length >= 2 && topProjShare >= 50 && !filters.project) {
+  const topProjShare =
+    topProj && visibleTotal ? (topProj.total / visibleTotal) * 100 : 0;
+  if (
+    topProj &&
+    sortedProjs.length >= 2 &&
+    topProjShare >= 50 &&
+    !filters.project
+  ) {
     insights.push({
-      id: 'pareto-project',
-      severity: 'info',
-      tag: 'Top leverage',
+      id: "pareto-project",
+      severity: "info",
+      tag: "Top leverage",
       title: `${topProj.label} accounts for ${topProjShare.toFixed(1)}% of all tokens`,
       detail: `Most spend concentrates in one repo (${topProj.sessions} sessions). Optimizing instructions, ignore files, or running a Baseline vs Brief/Caveman test here pays off fastest.`,
       metric: `${topProjShare.toFixed(0)}% share`,
       action: {
-        type: 'filter',
-        key: 'project',
+        type: "filter",
+        key: "project",
         value: topProj.key,
-        label: `Focus ${topProj.label} →`
-      }
+        label: `Focus ${topProj.label} →`,
+      },
     });
   }
 
-  // 7. Data caveat: VS Code copilot-chat lacks cache & reasoning telemetry (only when visible).
-  const chatProv = visibleProvs.get('copilot-chat');
+  // 7. Data caveat: Cursor local state is a context-window snapshot, not billed turns.
+  const cursorProv = visibleProvs.get("cursor");
+  if (cursorProv && cursorProv.total > 0) {
+    const share = visibleTotal ? (cursorProv.total / visibleTotal) * 100 : 0;
+    insights.push({
+      id: "cursor-telemetry-caveat",
+      severity: "info",
+      tag: "Data caveat",
+      title: "Cursor rows are the latest context window",
+      detail:
+        "Each Cursor chat contributes one number: contextTokensUsed at last update. That is the current prompt size, not the sum of billed turns, and it omits output and cache tokens.",
+      metric: `${share.toFixed(0)}% of vol.`,
+      action: null,
+    });
+  }
+
+  // 8. Data caveat: VS Code copilot-chat lacks cache & reasoning telemetry (only when visible).
+  const chatProv = visibleProvs.get("copilot-chat");
   if (chatProv && chatProv.total > 0 && chatProv.cached === 0) {
     const share = visibleTotal ? (chatProv.total / visibleTotal) * 100 : 0;
     insights.push({
-      id: 'chat-telemetry-caveat',
-      severity: 'info',
-      tag: 'Data caveat',
+      id: "chat-telemetry-caveat",
+      severity: "info",
+      tag: "Data caveat",
       title: `copilot-chat logs omit cache & reasoning counts`,
       detail: `VS Code Chat logs report prompt/output totals without cacheReadTokens, which inflates its est. API cost. Filter to copilot CLI/SDK for true cache & reasoning ratios.`,
       metric: `${share.toFixed(0)}% of vol.`,
-      action: visibleProvs.has('copilot')
-        ? { type: 'filter', key: 'provider', value: 'copilot', label: 'Filter copilot →' }
-        : null
+      action: visibleProvs.has("copilot")
+        ? {
+            type: "filter",
+            key: "provider",
+            value: "copilot",
+            label: "Filter copilot →",
+          }
+        : null,
     });
   }
 
-  // 8. Prompt user to tag a controlled experiment when none exist.
+  // 9. Prompt user to tag a controlled experiment when none exist.
   const hasExperiment = sessions.some(
-    (s) => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome)
+    (s) => s.task && s.strategy && ["pass", "fail"].includes(s.outcome),
   );
   if (!hasExperiment && sessions.length >= 5) {
     insights.push({
-      id: 'tag-experiment',
-      severity: 'info',
-      tag: 'Prove gains',
+      id: "tag-experiment",
+      severity: "info",
+      tag: "Prove gains",
       title: `No controlled A/B baselines tagged yet`,
       detail: `Overview metrics are observational. Tag a Baseline vs optimized run with the same Task ID and pass/fail test outcome to measure real tokens per successful task.`,
-      metric: '0 benchmarks',
-      action: { type: 'tab', tab: 'sessions', label: 'Label in Sessions →' }
+      metric: "0 benchmarks",
+      action: { type: "tab", tab: "sessions", label: "Label in Sessions →" },
     });
   }
 
-  insights.sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9));
+  insights.sort(
+    (a, b) =>
+      (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9),
+  );
   return insights;
 }
 
-const COMPLETED_RUN_STATUSES = new Set(['done', 'failed', 'timeout']);
+const COMPLETED_RUN_STATUSES = new Set(["done", "failed", "timeout"]);
 
 function mean(values) {
   if (!values.length) return null;
@@ -1216,8 +1376,10 @@ function ratioDelta(val, base) {
 }
 
 export function runPassed(run, experiment = null) {
-  if (!run || run.status !== 'done') return false;
-  const hasVerify = Boolean(String(experiment?.verify_cmd ?? experiment?.verifyCmd ?? '').trim());
+  if (!run || run.status !== "done") return false;
+  const hasVerify = Boolean(
+    String(experiment?.verify_cmd ?? experiment?.verifyCmd ?? "").trim(),
+  );
   if (hasVerify) return run.verify_exit_code === 0;
   return run.verify_exit_code == null || run.verify_exit_code === 0;
 }
@@ -1225,8 +1387,8 @@ export function runPassed(run, experiment = null) {
 export function computeExperimentSummary(experiment, runs = []) {
   const configuredVariants = Array.isArray(experiment?.variants)
     ? experiment.variants
-    : typeof experiment?.variants_json === 'string'
-      ? JSON.parse(experiment.variants_json || '[]')
+    : typeof experiment?.variants_json === "string"
+      ? JSON.parse(experiment.variants_json || "[]")
       : [];
 
   const order = new Map();
@@ -1241,7 +1403,7 @@ export function computeExperimentSummary(experiment, runs = []) {
       label: v.label || v.id,
       isBaseline: Boolean(v.isBaseline),
       config: v,
-      runs: []
+      runs: [],
     });
   }
   for (const r of runs) {
@@ -1249,17 +1411,17 @@ export function computeExperimentSummary(experiment, runs = []) {
     let bucket = byVariant.get(vid);
     if (!bucket) {
       const cfg =
-        r.config && typeof r.config === 'object'
+        r.config && typeof r.config === "object"
           ? r.config
-          : typeof r.config_json === 'string'
-            ? JSON.parse(r.config_json || '{}')
+          : typeof r.config_json === "string"
+            ? JSON.parse(r.config_json || "{}")
             : {};
       bucket = {
         variantId: vid,
         label: r.variant_label || cfg.label || vid,
         isBaseline: Boolean(r.is_baseline || cfg.isBaseline),
         config: cfg,
-        runs: []
+        runs: [],
       };
       byVariant.set(vid, bucket);
     }
@@ -1267,12 +1429,17 @@ export function computeExperimentSummary(experiment, runs = []) {
   }
 
   const variants = [...byVariant.values()]
-    .toSorted((a, b) => (order.get(a.variantId) ?? 9999) - (order.get(b.variantId) ?? 9999))
+    .toSorted(
+      (a, b) =>
+        (order.get(a.variantId) ?? 9999) - (order.get(b.variantId) ?? 9999),
+    )
     .map((bucket) => {
       const sortedRuns = bucket.runs.toSorted(
-        (a, b) => (a.repeat_index ?? 0) - (b.repeat_index ?? 0)
+        (a, b) => (a.repeat_index ?? 0) - (b.repeat_index ?? 0),
       );
-      const completed = sortedRuns.filter((r) => COMPLETED_RUN_STATUSES.has(r.status));
+      const completed = sortedRuns.filter((r) =>
+        COMPLETED_RUN_STATUSES.has(r.status),
+      );
       const passed = completed.filter((r) => runPassed(r, experiment));
       const durations = completed
         .map((r) => r.duration_ms)
@@ -1298,12 +1465,19 @@ export function computeExperimentSummary(experiment, runs = []) {
       const costs = completed
         .map((r) => r.est_cost_usd)
         .filter((x) => Number.isFinite(x) && x >= 0);
-      const turns = completed.map((r) => r.turns).filter((x) => Number.isFinite(x) && x >= 0);
+      const turns = completed
+        .map((r) => r.turns)
+        .filter((x) => Number.isFinite(x) && x >= 0);
       const toolCalls = completed
         .map((r) => r.tool_calls)
         .filter((x) => Number.isFinite(x) && x >= 0);
       const tokPerSecs = completed
-        .filter((r) => Number.isFinite(r.duration_ms) && r.duration_ms > 0 && r.output_tokens > 0)
+        .filter(
+          (r) =>
+            Number.isFinite(r.duration_ms) &&
+            r.duration_ms > 0 &&
+            r.output_tokens > 0,
+        )
         .map((r) => r.output_tokens / (r.duration_ms / 1000));
       const diffFiles = completed
         .map((r) => r.diff_files)
@@ -1317,8 +1491,9 @@ export function computeExperimentSummary(experiment, runs = []) {
 
       const rtkParsed = completed
         .map((r) => {
-          if (r.rtk_stats && typeof r.rtk_stats === 'object') return r.rtk_stats;
-          if (typeof r.rtk_stats_json === 'string' && r.rtk_stats_json) {
+          if (r.rtk_stats && typeof r.rtk_stats === "object")
+            return r.rtk_stats;
+          if (typeof r.rtk_stats_json === "string" && r.rtk_stats_json) {
             try {
               return JSON.parse(r.rtk_stats_json);
             } catch {
@@ -1329,13 +1504,19 @@ export function computeExperimentSummary(experiment, runs = []) {
         })
         .filter(Boolean);
       const rtkSavedTokens = median(
-        rtkParsed.map((x) => x.savedTokens).filter((n) => Number.isFinite(n) && n >= 0)
+        rtkParsed
+          .map((x) => x.savedTokens)
+          .filter((n) => Number.isFinite(n) && n >= 0),
       );
       const rtkSavedPct = median(
-        rtkParsed.map((x) => x.savingsPct).filter((n) => Number.isFinite(n) && n >= 0)
+        rtkParsed
+          .map((x) => x.savingsPct)
+          .filter((n) => Number.isFinite(n) && n >= 0),
       );
       const rtkCommands = median(
-        rtkParsed.map((x) => x.commands).filter((n) => Number.isFinite(n) && n >= 0)
+        rtkParsed
+          .map((x) => x.commands)
+          .filter((n) => Number.isFinite(n) && n >= 0),
       );
 
       const judgeScores = sortedRuns
@@ -1359,8 +1540,10 @@ export function computeExperimentSummary(experiment, runs = []) {
         completedRuns: completed.length,
         passedRuns: passed.length,
         failedRuns: completed.length - passed.length,
-        runningRuns: sortedRuns.filter((r) => r.status === 'running').length,
-        passRate: completed.length ? (passed.length / completed.length) * 100 : null,
+        runningRuns: sortedRuns.filter((r) => r.status === "running").length,
+        passRate: completed.length
+          ? (passed.length / completed.length) * 100
+          : null,
         medianDurationMs: median(durations),
         minDurationMs: durations.length ? Math.min(...durations) : null,
         maxDurationMs: durations.length ? Math.max(...durations) : null,
@@ -1378,7 +1561,8 @@ export function computeExperimentSummary(experiment, runs = []) {
         cacheRate: inputSum ? (cachedSum / inputSum) * 100 : 0,
         tokensPerSuccess: passed.length ? totalTokensSum / passed.length : null,
         medianCostUsd: median(costs),
-        costPerSuccess: passed.length && costs.length ? totalCostSum / passed.length : null,
+        costPerSuccess:
+          passed.length && costs.length ? totalCostSum / passed.length : null,
         rtkSavedTokens,
         rtkSavedPct,
         rtkCommands,
@@ -1387,25 +1571,31 @@ export function computeExperimentSummary(experiment, runs = []) {
         medianDiffDeleted: median(diffDeleted),
         judgeScore: mean(judgeScores),
         humanScore: mean(humanScores),
-        runs: sortedRuns
+        runs: sortedRuns,
       };
     });
 
   const baseline =
     variants.find((v) => v.isBaseline) ||
-    variants.find((v) => v.label.toLowerCase() === 'baseline') ||
+    variants.find((v) => v.label.toLowerCase() === "baseline") ||
     variants[0] ||
     null;
 
   for (const v of variants) {
     const isRef = baseline && v.variantId === baseline.variantId;
     v.isEffectiveBaseline = Boolean(isRef);
-    v.deltaDurationPct = isRef ? 0 : ratioDelta(v.medianDurationMs, baseline?.medianDurationMs);
-    v.deltaTokensPct = isRef ? 0 : ratioDelta(v.medianTokens, baseline?.medianTokens);
+    v.deltaDurationPct = isRef
+      ? 0
+      : ratioDelta(v.medianDurationMs, baseline?.medianDurationMs);
+    v.deltaTokensPct = isRef
+      ? 0
+      : ratioDelta(v.medianTokens, baseline?.medianTokens);
     v.deltaTokensPerSuccessPct = isRef
       ? 0
       : ratioDelta(v.tokensPerSuccess, baseline?.tokensPerSuccess);
-    v.deltaCostPct = isRef ? 0 : ratioDelta(v.medianCostUsd, baseline?.medianCostUsd);
+    v.deltaCostPct = isRef
+      ? 0
+      : ratioDelta(v.medianCostUsd, baseline?.medianCostUsd);
     v.deltaJudge = isRef
       ? 0
       : v.judgeScore != null && baseline?.judgeScore != null
@@ -1422,18 +1612,21 @@ export function computeExperimentSummary(experiment, runs = []) {
     variants,
     baselineId: baseline?.variantId ?? null,
     totalRuns: runs.length,
-    completedRuns: runs.filter((r) => COMPLETED_RUN_STATUSES.has(r.status)).length,
+    completedRuns: runs.filter((r) => COMPLETED_RUN_STATUSES.has(r.status))
+      .length,
     passedRuns: runs.filter((r) => runPassed(r, experiment)).length,
-    runningRuns: runs.filter((r) => r.status === 'running').length
+    runningRuns: runs.filter((r) => r.status === "running").length,
   };
 }
 
 export function computeManualCohorts(sessions, { crossModel = false } = {}) {
   const eligible = sessions.filter(
-    (s) => s.task && s.strategy && ['pass', 'fail'].includes(s.outcome)
+    (s) => s.task && s.strategy && ["pass", "fail"].includes(s.outcome),
   );
   const grouped = Map.groupBy(eligible, (s) =>
-    crossModel ? JSON.stringify([s.task]) : JSON.stringify([s.task, modelOf(s)])
+    crossModel
+      ? JSON.stringify([s.task])
+      : JSON.stringify([s.task, modelOf(s)]),
   );
 
   return [...grouped.values()].map((ss) => {
@@ -1441,21 +1634,25 @@ export function computeManualCohorts(sessions, { crossModel = false } = {}) {
     const models = [...new Set(ss.map((s) => modelOf(s)))].toSorted();
     const projects = [...new Set(ss.map((s) => projectName(s.project)))];
     const stratGroups = Map.groupBy(ss, (s) =>
-      crossModel ? `${s.strategy} · ${modelOf(s)}` : s.strategy
+      crossModel ? `${s.strategy} · ${modelOf(s)}` : s.strategy,
     );
     const stats = [...stratGroups].map(([name, rs]) => {
       const totals = rs.map((s) => sumEvents(s.events).total);
       const costs = rs.map((s) => sumEvents(s.events).cost);
       const durations = rs
         .map((s) => {
-          const times = (s.events || []).map((e) => e.time).filter(Number.isFinite);
+          const times = (s.events || [])
+            .map((e) => e.time)
+            .filter(Number.isFinite);
           if (!times.length) return null;
           const start =
-            Number.isFinite(s.started) && s.started > 0 ? s.started : Math.min(...times);
+            Number.isFinite(s.started) && s.started > 0
+              ? s.started
+              : Math.min(...times);
           return Math.max(0, Math.max(...times) - start);
         })
         .filter((d) => d !== null);
-      const passed = rs.filter((s) => s.outcome === 'pass').length;
+      const passed = rs.filter((s) => s.outcome === "pass").length;
       return {
         name,
         strategy: rs[0].strategy,
@@ -1467,25 +1664,28 @@ export function computeManualCohorts(sessions, { crossModel = false } = {}) {
         max: Math.max(...totals),
         medCost: median(costs),
         medDurationMs: median(durations),
-        per: passed ? totals.reduce((a, b) => a + b, 0) / passed : null
+        per: passed ? totals.reduce((a, b) => a + b, 0) / passed : null,
       };
     });
     const baseline =
-      stats.find((x) => x.strategy.toLowerCase() === 'baseline') ||
-      stats.find((x) => x.name.toLowerCase() === 'baseline') ||
+      stats.find((x) => x.strategy.toLowerCase() === "baseline") ||
+      stats.find((x) => x.name.toLowerCase() === "baseline") ||
       null;
     for (const x of stats) {
-      x.deltaPct = baseline?.per && x.per !== null ? (x.per / baseline.per - 1) * 100 : null;
+      x.deltaPct =
+        baseline?.per && x.per !== null
+          ? (x.per / baseline.per - 1) * 100
+          : null;
       x.deltaDurationPct = ratioDelta(x.medDurationMs, baseline?.medDurationMs);
     }
     return {
       task,
       modelLabel: crossModel
-        ? `${models.length} model${models.length === 1 ? '' : 's'}`
+        ? `${models.length} model${models.length === 1 ? "" : "s"}`
         : models[0],
       models,
-      projectLabel: projects.join(' · '),
-      stats
+      projectLabel: projects.join(" · "),
+      stats,
     };
   });
 }
