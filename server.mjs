@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { watch } from 'node:fs';
 import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -128,7 +130,9 @@ export async function createApp({
       parse: parseVscodeCopilot
     }
   ],
-  cursorState = null
+  cursorState = null,
+  watchPublic = false,
+  publicDir = path.join(root, 'public')
 } = {}) {
   const source = [
     sources.map((s) => `${s.provider}: ${s.dir}`).join(' | '),
@@ -164,6 +168,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
     "INSERT INTO sessions(id,file,project,started,modified,size,events,quotas,warnings,turns,provider,title,branch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET file=excluded.file,project=excluded.project,started=excluded.started,modified=excluded.modified,size=excluded.size,events=excluded.events,quotas=excluded.quotas,warnings=excluded.warnings,turns=excluded.turns,provider=excluded.provider,title=excluded.title,branch=COALESCE(NULLIF(excluded.branch,''),sessions.branch) WHERE excluded.modified>=sessions.modified"
   );
 
+  const bootId = randomUUID();
   let scanning = false;
   let version = 1;
   let scan = { last: null, error: null, files: 0, changed: 0 };
@@ -295,6 +300,24 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
     '/analytics.js': 'analytics.js',
     '/style.css': 'style.css'
   };
+  const assetNames = new Set(Object.values(assets));
+
+  let reloadTimer = null;
+  const changedAssets = new Set();
+  const publicWatcher = watchPublic
+    ? watch(publicDir, (_event, filename) => {
+        if (filename && !assetNames.has(String(filename))) return;
+        changedAssets.add(filename ? String(filename) : '*');
+        clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(() => {
+          const files = [...changedAssets];
+          changedAssets.clear();
+          const cssOnly = files.length > 0 && files.every((f) => f.endsWith('.css'));
+          broadcast('reload', { files, cssOnly });
+        }, 80);
+      })
+    : null;
+  publicWatcher?.on('error', () => {});
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -342,7 +365,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         const client = { res, live: u.searchParams.get('live') === '1' };
         sseClients.add(client);
         res.write(
-          `event: ready\ndata: ${JSON.stringify({ version, scan: { ...scan, scanning, source } })}\n\n`
+          `event: ready\ndata: ${JSON.stringify({ bootId, version, scan: { ...scan, scanning, source } })}\n\n`
         );
         const cleanup = () => sseClients.delete(client);
         req.on('close', cleanup);
@@ -496,7 +519,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           'content-security-policy':
             "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
         });
-        return res.end(await readFile(path.join(root, 'public', f)));
+        return res.end(await readFile(path.join(publicDir, f)));
       }
       return json(res, { error: 'Not found' }, 404);
     } catch (e) {
@@ -526,6 +549,8 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
   async function close() {
     clearInterval(pollTimer);
     clearInterval(pingTimer);
+    clearTimeout(reloadTimer);
+    publicWatcher?.close();
     await expRunner.close();
     for (const c of sseClients) {
       try {
@@ -534,10 +559,13 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
     }
     sseClients.clear();
     db.close();
-    return new Promise((resolve) => server.close(() => resolve()));
+    return new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
   }
 
-  return { server, refresh, close, source, sseClients, runner: expRunner };
+  return { server, refresh, close, source, sseClients, runner: expRunner, bootId };
 }
 
 const DEFAULT_PORT = 4317;
@@ -599,8 +627,19 @@ const cursorStateDefault = () =>
 
 if (isMain) {
   const app = await createApp({
-    cursorState: process.env.CURSOR_STATE ?? cursorStateDefault()
+    cursorState: process.env.CURSOR_STATE ?? cursorStateDefault(),
+    watchPublic: process.env.TOKEN_LAB_NO_WATCH !== '1'
   });
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await app.close();
+    process.exit(0);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+
   const preferred = process.env.PORT === undefined ? DEFAULT_PORT : Number(process.env.PORT);
   try {
     const port = await listenOnFreePort(app.server, preferred);

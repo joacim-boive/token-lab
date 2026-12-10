@@ -209,18 +209,19 @@ test('heatmaps compute streaks, peak hour and customDay intraday zoom', () => {
   assert.equal(sel.bounds.intraday, true);
   assert.equal(sel.events.length, 1);
   const ts = buildTimeSeries(sel.events, sel.bounds, now);
-  assert.equal(ts.length, 96);
-  assert.equal(ts.find((b) => b.key === '14:15').stats.total, 42000);
+  assert.equal(ts.length, 1);
+  assert.equal(ts[0].key, '14:15');
+  assert.equal(ts[0].stats.total, 42000);
 
   const feed = computeRecentFeed(sel.sessions, 5);
   assert.equal(feed.length, 1);
   assert.equal(feed[0].total, 42000);
 });
 
-test('live1h period builds 60 rolling 1-min buckets in chronological order across midnight', () => {
+test('live1h period builds rolling 1-min buckets bounded to data across midnight', () => {
   const now = new Date('2026-12-08T00:15:42').getTime();
   const inWindowOld = new Date('2026-12-07T23:20:10').getTime();
-  const inWindowNow = new Date('2026-12-08T00:15:10').getTime();
+  const inWindowLast = new Date('2026-12-08T00:10:10').getTime();
   const tooOld = new Date('2026-12-07T23:10:00').getTime();
   const events = [
     { time: tooOld, model: 'gpt-6-sol', input: 5000, cached: 0, output: 500, reasoning: 0 },
@@ -233,7 +234,7 @@ test('live1h period builds 60 rolling 1-min buckets in chronological order acros
       reasoning: 0
     },
     {
-      time: inWindowNow,
+      time: inWindowLast,
       model: 'gpt-6-sol',
       input: 20000,
       cached: 5000,
@@ -255,15 +256,16 @@ test('live1h period builds 60 rolling 1-min buckets in chronological order acros
   assert.equal(sel.events.length, 2);
 
   const ts = buildTimeSeries(sel.events, sel.bounds, now);
-  assert.equal(ts.length, 60);
-  assert.equal(ts[0].label, '23:16');
-  assert.equal(ts.at(-1).label, '00:15');
-  assert.equal(ts.find((b) => b.label === '23:20').stats.total, 11000);
+  assert.equal(ts.length, 51);
+  assert.equal(ts[0].label, '23:20');
+  assert.equal(ts.at(-1).label, '00:10');
+  assert.equal(ts[0].stats.total, 11000);
   assert.equal(ts.at(-1).stats.total, 22000);
+  assert.deepEqual(buildTimeSeries([], sel.bounds, now), []);
 });
 
-test('today period trims leading empty slots before first event', () => {
-  const now = new Date('2026-12-08T13:43:00').getTime();
+test('today and customDay periods trim both leading and trailing empty slots while keeping interior gaps', () => {
+  const now = new Date('2026-12-08T18:43:00').getTime();
   const first = new Date('2026-12-08T13:05:00').getTime();
   const second = new Date('2026-12-08T13:32:00').getTime();
   const events = [
@@ -271,18 +273,30 @@ test('today period trims leading empty slots before first event', () => {
     { time: second, model: 'gpt-6-sol', input: 20000, cached: 0, output: 2000, reasoning: 0 }
   ];
 
-  const sel = selectData(
+  const todaySel = selectData(
     [{ id: 's', provider: 'copilot', project: '/p', started: first, turns: 2, quotas: [], events }],
     { period: 'today' },
     now
   );
-  const ts = buildTimeSeries(sel.events, sel.bounds, now);
+  const ts = buildTimeSeries(todaySel.events, todaySel.bounds, now);
   assert.equal(ts.length, 3);
   assert.equal(ts[0].label, '13:00');
   assert.equal(ts.at(-1).label, '13:30');
   assert.equal(ts[0].stats.total, 11000);
   assert.equal(ts[1].stats.total, 0);
   assert.equal(ts[2].stats.total, 22000);
+
+  // Past customDay also trims leading & trailing silence.
+  const nextDay = new Date('2026-12-09T10:00:00').getTime();
+  const pastSel = selectData(
+    [{ id: 's', provider: 'copilot', project: '/p', started: first, turns: 2, quotas: [], events }],
+    { period: '30', customDay: '2026-12-08' },
+    nextDay
+  );
+  const pastTs = buildTimeSeries(pastSel.events, pastSel.bounds, nextDay);
+  assert.equal(pastTs.length, 3);
+  assert.equal(pastTs[0].label, '13:00');
+  assert.equal(pastTs.at(-1).label, '13:30');
 });
 
 test('computeInsights flags bloat, model switches, reasoning tax and copilot-chat caveat without false cache blame', () => {
@@ -636,6 +650,82 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
   }
 });
 
+test('server emits bootId on ready and broadcasts SSE reload on public asset edits', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'token-lab-hr-'));
+  const dataDir = path.join(dir, 'data');
+  const publicDir = path.join(dir, 'public');
+  await mkdir(publicDir, { recursive: true });
+  await writeFile(path.join(publicDir, 'style.css'), 'body { color: #111; }');
+  await writeFile(path.join(publicDir, 'app.js'), 'console.log(1);');
+
+  const app = await createApp({
+    dataDir,
+    sources: [],
+    watchPublic: true,
+    publicDir
+  });
+
+  try {
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    const port = app.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    const received = [];
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        req.destroy();
+        reject(new Error(`Timed out waiting for reload events; got: ${JSON.stringify(received)}`));
+      }, 4000);
+      const req = http.get(`${base}/api/events?live=0`, (res) => {
+        let buf = '';
+        res.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          const parts = buf.split('\n\n');
+          buf = parts.pop();
+          for (const p of parts) {
+            const ev = /event: (\w+)/.exec(p)?.[1];
+            const dataRaw = /data: (.+)/.exec(p)?.[1];
+            if (!ev || !dataRaw) continue;
+            const data = JSON.parse(dataRaw);
+            received.push({ ev, data });
+            if (ev === 'ready') {
+              void writeFile(path.join(publicDir, 'style.css'), 'body { color: #222; }').catch(
+                reject
+              );
+            } else if (ev === 'reload' && received.filter((r) => r.ev === 'reload').length === 1) {
+              void writeFile(path.join(publicDir, 'app.js'), 'console.log(2);').catch(reject);
+            } else if (ev === 'reload' && received.filter((r) => r.ev === 'reload').length === 2) {
+              clearTimeout(timeout);
+              req.destroy();
+              resolve();
+            }
+          }
+        });
+      });
+      req.on('error', (err) => {
+        if (received.filter((r) => r.ev === 'reload').length >= 2) resolve();
+        else {
+          clearTimeout(timeout);
+          reject(err);
+        }
+      });
+    });
+
+    const readyEv = received.find((r) => r.ev === 'ready');
+    assert.equal(readyEv?.data.bootId, app.bootId);
+    assert.ok(typeof app.bootId === 'string' && app.bootId.length > 0);
+
+    const reloads = received.filter((r) => r.ev === 'reload').map((r) => r.data);
+    assert.equal(reloads[0].cssOnly, true);
+    assert.deepEqual(reloads[0].files, ['style.css']);
+    assert.equal(reloads[1].cssOnly, false);
+    assert.deepEqual(reloads[1].files, ['app.js']);
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('computeExperimentSummary aggregates speed, tokens/success, RTK savings and quality deltas', () => {
   const experiment = {
     id: 'exp-1',
@@ -786,4 +876,107 @@ test('computeManualCohorts supports isolated-model and cross-model grouping', ()
   assert.equal(cross[0].stats[0].medDurationMs, 30000);
   assert.equal(cross[0].stats[1].medDurationMs, 20000);
   assert.ok(cross[0].stats[1].deltaPct < 0);
+});
+
+test('cache hit rate excludes non-reporting providers (copilot-chat, cursor) and returns null when unreported', () => {
+  const now = new Date('2026-12-09T10:00:00Z').getTime();
+  const sessions = [
+    {
+      id: 'chat-1',
+      provider: 'copilot-chat',
+      project: '/repos/client-apps',
+      branch: 'feat/ui',
+      started: now - 10 * 60000,
+      turns: 1,
+      events: [
+        {
+          time: now - 5 * 60000,
+          model: 'gemini-4-neon',
+          input: 100000,
+          cached: 0,
+          output: 2000,
+          reasoning: 0
+        }
+      ]
+    },
+    {
+      id: 'cur-1',
+      provider: 'cursor',
+      project: '/repos/client-apps',
+      branch: 'feat/ui',
+      started: now - 9 * 60000,
+      turns: 1,
+      events: [
+        {
+          time: now - 4 * 60000,
+          model: 'claude-sonnet-5',
+          input: 50000,
+          cached: 0,
+          output: 0,
+          reasoning: 0
+        }
+      ]
+    },
+    {
+      id: 'cli-1',
+      provider: 'copilot',
+      project: '/repos/token-lab',
+      branch: 'main',
+      started: now - 8 * 60000,
+      turns: 1,
+      events: [
+        {
+          time: now - 3 * 60000,
+          model: 'claude-sonnet-5',
+          input: 100000,
+          cached: 80000,
+          output: 1000,
+          reasoning: 0
+        }
+      ]
+    },
+    {
+      id: 'cli-zero',
+      provider: 'copilot',
+      project: '/repos/zero',
+      branch: 'cold',
+      started: now - 7 * 60000,
+      turns: 1,
+      events: [
+        {
+          time: now - 2 * 60000,
+          model: 'claude-sonnet-5',
+          input: 10000,
+          cached: 0,
+          output: 500,
+          reasoning: 0
+        }
+      ]
+    }
+  ];
+
+  // Unreported-only slice: cacheRate is null, not 0.
+  const chatOnly = selectData(sessions, { period: '7', project: '/repos/client-apps' }, now);
+  const chatKpis = computeKpis(chatOnly, sessions, now);
+  assert.equal(chatKpis.curr.cacheRate, null);
+  assert.equal(chatKpis.curr.cacheInput, 0);
+  assert.equal(chatKpis.deltas.cachePp, null);
+  assert.deepEqual(chatKpis.sparklines.cache, []);
+  const chatBranches = computeBranchCosts(chatOnly.sessions);
+  assert.equal(chatBranches.items[0].cacheRate, null);
+  const chatXray = computeSessionXray(sessions[0]);
+  assert.equal(chatXray.stats.cacheRate, null);
+  assert.equal(chatXray.points[0].cacheRate, null);
+
+  // Mixed slice: copilot-chat & cursor input must not dilute copilot's 80% cache hit rate.
+  const mixed = selectData(sessions.slice(0, 3), { period: '7' }, now);
+  const mixedKpis = computeKpis(mixed, sessions.slice(0, 3), now);
+  assert.equal(mixedKpis.curr.input, 250000);
+  assert.equal(mixedKpis.curr.cacheInput, 100000);
+  assert.equal(Number(mixedKpis.curr.cacheRate.toFixed(1)), 80.0);
+
+  // Reporting provider with genuine 0 cached tokens still reports 0, not null.
+  const cold = selectData(sessions, { period: '7', project: '/repos/zero' }, now);
+  const coldKpis = computeKpis(cold, sessions, now);
+  assert.equal(coldKpis.curr.cacheRate, 0);
 });
