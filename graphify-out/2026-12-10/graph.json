@@ -4,54 +4,6 @@
   "graph": {},
   "nodes": [
     {
-      "id": "bench_fmtdelta",
-      "label": "fmtDelta()",
-      "_callable": true,
-      "_origin": "ast",
-      "community": 0,
-      "community_name": "analytics.js",
-      "file_type": "code",
-      "norm_label": "fmtdelta()",
-      "source_file": "bench.mjs",
-      "source_location": "L25"
-    },
-    {
-      "id": "bench_fmtdur",
-      "label": "fmtDur()",
-      "_callable": true,
-      "_origin": "ast",
-      "community": 0,
-      "community_name": "analytics.js",
-      "file_type": "code",
-      "norm_label": "fmtdur()",
-      "source_file": "bench.mjs",
-      "source_location": "L18"
-    },
-    {
-      "id": "bench_opendb",
-      "label": "openDb()",
-      "_callable": true,
-      "_origin": "ast",
-      "community": 0,
-      "community_name": "analytics.js",
-      "file_type": "code",
-      "norm_label": "opendb()",
-      "source_file": "bench.mjs",
-      "source_location": "L30"
-    },
-    {
-      "id": "bench_printsummary",
-      "label": "printSummary()",
-      "_callable": true,
-      "_origin": "ast",
-      "community": 0,
-      "community_name": "analytics.js",
-      "file_type": "code",
-      "norm_label": "printsummary()",
-      "source_file": "bench.mjs",
-      "source_location": "L39"
-    },
-    {
       "id": "public_analytics_attributepromptcosts",
       "label": "attributePromptCosts()",
       "_callable": true,
@@ -460,16 +412,52 @@
       "source_location": "L12"
     },
     {
-      "id": "collector_previewsession",
-      "label": "previewSession()",
+      "id": "bench_fmtdelta",
+      "label": "fmtDelta()",
       "_callable": true,
       "_origin": "ast",
       "community": 1,
       "community_name": "runner.mjs",
       "file_type": "code",
-      "norm_label": "previewsession()",
-      "source_file": "collector.mjs",
-      "source_location": "L443"
+      "norm_label": "fmtdelta()",
+      "source_file": "bench.mjs",
+      "source_location": "L25"
+    },
+    {
+      "id": "bench_fmtdur",
+      "label": "fmtDur()",
+      "_callable": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "runner.mjs",
+      "file_type": "code",
+      "norm_label": "fmtdur()",
+      "source_file": "bench.mjs",
+      "source_location": "L18"
+    },
+    {
+      "id": "bench_opendb",
+      "label": "openDb()",
+      "_callable": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "runner.mjs",
+      "file_type": "code",
+      "norm_label": "opendb()",
+      "source_file": "bench.mjs",
+      "source_location": "L30"
+    },
+    {
+      "id": "bench_printsummary",
+      "label": "printSummary()",
+      "_callable": true,
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "runner.mjs",
+      "file_type": "code",
+      "norm_label": "printsummary()",
+      "source_file": "bench.mjs",
+      "source_location": "L39"
     },
     {
       "id": "runner_appendrepeatround",
@@ -1804,6 +1792,18 @@
       "source_location": "L305"
     },
     {
+      "id": "collector_previewsession",
+      "label": "previewSession()",
+      "_callable": true,
+      "_origin": "ast",
+      "community": 5,
+      "community_name": "collector.mjs",
+      "file_type": "code",
+      "norm_label": "previewsession()",
+      "source_file": "collector.mjs",
+      "source_location": "L443"
+    },
+    {
       "id": "collector_readgitbranch",
       "label": "readGitBranch()",
       "_callable": true,
@@ -2356,17 +2356,6 @@
       "source_location": "L311"
     },
     {
-      "id": "bench",
-      "label": "bench.mjs",
-      "_origin": "ast",
-      "community": 0,
-      "community_name": "analytics.js",
-      "file_type": "code",
-      "norm_label": "bench.mjs",
-      "source_file": "bench.mjs",
-      "source_location": "L1"
-    },
-    {
       "id": "public_analytics",
       "label": "analytics.js",
       "_origin": "ast",
@@ -2441,6 +2430,17 @@
       "file_type": "code",
       "norm_label": "analytics.test.mjs",
       "source_file": "test/analytics.test.mjs",
+      "source_location": "L1"
+    },
+    {
+      "id": "bench",
+      "label": "bench.mjs",
+      "_origin": "ast",
+      "community": 1,
+      "community_name": "runner.mjs",
+      "file_type": "code",
+      "norm_label": "bench.mjs",
+      "source_file": "bench.mjs",
       "source_location": "L1"
     },
     {
@@ -2848,6 +2848,210 @@
       "norm_label": "$schema",
       "source_file": "doctor.config.json",
       "source_location": "L2"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design",
+      "label": "2026-12-10-parallel-agents-xray-design.md",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "page",
+      "norm_label": "2026-12-10-parallel-agents-xray-design.md",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L1"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_architecture_overview",
+      "label": "Architecture Overview",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "architecture overview",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L17"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_cancellation_timeouts_schema",
+      "label": "Cancellation, Timeouts & Schema",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "cancellation, timeouts & schema",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L41"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_concurrency_model",
+      "label": "Concurrency Model",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "concurrency model",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L32"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_error_handling_testing",
+      "label": "Error Handling & Testing",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "error handling & testing",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L106"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_goal",
+      "label": "Goal",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "goal",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L6"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_in_memory_live_registry_sse",
+      "label": "In-Memory Live Registry & SSE",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "in-memory live registry & sse",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L76"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_live_multi_agent_strip",
+      "label": "Live Multi-Agent Strip",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "live multi-agent strip",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L90"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_non_destructive_live_diff_get_api_experiments_runs_id_live",
+      "label": "Non-Destructive Live Diff (`GET /api/experiments/runs/:id/live`)",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "non-destructive live diff (`get /api/experiments/runs/:id/live`)",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L82"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "label": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "parallel agent execution & live agent x-ray design",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L1"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_problem_motivation",
+      "label": "Problem & Motivation",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "problem & motivation",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L10"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_section_1_parallel_execution_engine_synchronization",
+      "label": "Section 1: Parallel Execution Engine & Synchronization",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "section 1: parallel execution engine & synchronization",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L30"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_section_2_live_stream_parser_activity_trace_on_demand_worktree_diff",
+      "label": "Section 2: Live Stream Parser, Activity Trace & On-Demand Worktree Diff",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "section 2: live stream parser, activity trace & on-demand worktree diff",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L48"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_section_3_live_multi_agent_ui_agent_x_ray_drawer_verification",
+      "label": "Section 3: Live Multi-Agent UI, Agent X-Ray Drawer & Verification",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "section 3: live multi-agent ui, agent x-ray drawer & verification",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L88"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_synchronization_mutexes",
+      "label": "Synchronization Mutexes",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "synchronization mutexes",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L37"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_unified_ndjson_stream_parser_parseagentstreamline_agent_line",
+      "label": "Unified NDJSON Stream Parser (`parseAgentStreamLine(agent, line)`)",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "unified ndjson stream parser (`parseagentstreamline(agent, line)`)",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L50"
+    },
+    {
+      "id": "docs_plans_2026_12_10_parallel_agents_xray_design_upgraded_agent_x_ray_drawer",
+      "label": "Upgraded Agent X-Ray Drawer",
+      "_origin": "ast",
+      "community": 17,
+      "community_name": "Parallel Agent Execution & Live Agent X-Ray Design",
+      "file_type": "document",
+      "node_kind": "heading",
+      "norm_label": "upgraded agent x-ray drawer",
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L97"
     },
     {
       "id": "public_app",
@@ -10385,6 +10589,182 @@
       "weight": 1.0
     },
     {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L1",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_problem_motivation",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L10",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_architecture_overview",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L17",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_section_1_parallel_execution_engine_synchronization",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L30",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_section_2_live_stream_parser_activity_trace_on_demand_worktree_diff",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L48",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_goal",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L6",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_parallel_agent_execution_live_agent_x_ray_design",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_section_3_live_multi_agent_ui_agent_x_ray_drawer_verification",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L88",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_1_parallel_execution_engine_synchronization",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_concurrency_model",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L32",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_1_parallel_execution_engine_synchronization",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_synchronization_mutexes",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L37",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_1_parallel_execution_engine_synchronization",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_cancellation_timeouts_schema",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L41",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_2_live_stream_parser_activity_trace_on_demand_worktree_diff",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_unified_ndjson_stream_parser_parseagentstreamline_agent_line",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L50",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_2_live_stream_parser_activity_trace_on_demand_worktree_diff",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_in_memory_live_registry_sse",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L76",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_2_live_stream_parser_activity_trace_on_demand_worktree_diff",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_non_destructive_live_diff_get_api_experiments_runs_id_live",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L82",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_3_live_multi_agent_ui_agent_x_ray_drawer_verification",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_error_handling_testing",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L106",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_3_live_multi_agent_ui_agent_x_ray_drawer_verification",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_live_multi_agent_strip",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L90",
+      "weight": 1.0
+    },
+    {
+      "source": "docs_plans_2026_12_10_parallel_agents_xray_design_section_3_live_multi_agent_ui_agent_x_ray_drawer_verification",
+      "target": "docs_plans_2026_12_10_parallel_agents_xray_design_upgraded_agent_x_ray_drawer",
+      "relation": "contains",
+      "_origin": "ast",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "docs/plans/2026-12-10-parallel-agents-xray-design.md",
+      "source_location": "L97",
+      "weight": 1.0
+    },
+    {
       "source": "docs_plans_2026_12_10_pr_replay_adversarial_arena_design",
       "target": "docs_plans_2026_12_10_pr_replay_adversarial_arena_design_pr_branch_replay_adversarial_arena_design",
       "relation": "contains",
@@ -13378,5 +13758,5 @@
     }
   ],
   "hyperedges": [],
-  "built_at_commit": "8b4c9563134098c92fbe82ad98294b42929224ff"
+  "built_at_commit": "30b37e04c03887f9b2e9aceae11b14adfc3b4f27"
 }
