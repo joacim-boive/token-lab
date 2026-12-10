@@ -22,13 +22,25 @@ import {
   deleteExperiment,
   getExperiment,
   getExperimentRun,
+  getRepoPrefs,
   initExperimentSchema,
   listExperiments,
+  lookupBranchHistory,
   normalizeExperimentSpec,
   rateExperimentRun,
   resolveBaseCommit,
-  resolveBinaries
+  resolveBinaries,
+  updateExperimentRecord
 } from './runner.mjs';
+import {
+  detectRepoScripts,
+  inspectTarget,
+  listLocalBranches,
+  listPullRequests,
+  listTrackedGitRepos,
+  resolveGitRoot,
+  resolveScmBinaries
+} from './scm.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const vscodeDefault = () =>
@@ -102,6 +114,7 @@ async function* walkVscode(dir) {
 export async function createApp({
   dataDir = process.env.TOKEN_LAB_DATA ?? path.join(os.homedir(), '.token-lab'),
   runnerBins = {},
+  scmBins = {},
   killGraceMs = 4000,
   sources = [
     {
@@ -159,8 +172,8 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
     db.exec('UPDATE sessions SET modified = -1;');
   }
   initExperimentSchema(db);
-  if (uv < 4) {
-    db.exec('PRAGMA user_version = 4;');
+  if (uv < 5) {
+    db.exec('PRAGMA user_version = 5;');
   }
 
   const saved = db.prepare('SELECT modified,size FROM sessions WHERE file=?');
@@ -186,6 +199,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
   }
 
   const bins = resolveBinaries(runnerBins);
+  const resolvedScmBins = resolveScmBinaries({ git: bins.git, ...scmBins });
   const expRunner = createExperimentRunner(db, {
     emit: (ev) => broadcast('experiment', ev),
     bins,
@@ -298,6 +312,8 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
     '/': 'index.html',
     '/app.js': 'app.js',
     '/analytics.js': 'analytics.js',
+    '/combo.js': 'combo.js',
+    '/experiments.js': 'experiments.js',
     '/style.css': 'style.css'
   };
   const assetNames = new Set(Object.values(assets));
@@ -405,20 +421,172 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         });
         return json(res, { ok: true, version });
       }
+      if (req.method === 'GET' && u.pathname === '/api/scm/repos') {
+        const repos = await listTrackedGitRepos(db, resolvedScmBins.git);
+        return json(res, { repos });
+      }
+      if (req.method === 'GET' && u.pathname === '/api/scm/scripts') {
+        const repoParam = u.searchParams.get('repo') || '';
+        if (!repoParam.trim()) return json(res, { error: 'repo query param required' }, 400);
+        try {
+          const repoDir = await resolveGitRoot(repoParam, resolvedScmBins.git).catch(() =>
+            path.resolve(repoParam)
+          );
+          const scriptsInfo = await detectRepoScripts(repoDir).catch(() => ({
+            packageManager: null,
+            workspaces: [],
+            scripts: []
+          }));
+          return json(res, {
+            repo: repoDir,
+            prefs: getRepoPrefs(db, repoDir),
+            packageManager: scriptsInfo.packageManager,
+            workspaces: scriptsInfo.workspaces,
+            scripts: scriptsInfo.scripts
+          });
+        } catch (err) {
+          return json(res, { error: err.message }, 400);
+        }
+      }
+      if (req.method === 'GET' && u.pathname === '/api/scm/branches') {
+        const repoParam = u.searchParams.get('repo') || '';
+        if (!repoParam.trim()) return json(res, { error: 'repo query param required' }, 400);
+        try {
+          const resBranches = await listLocalBranches(repoParam, { bins: resolvedScmBins });
+          const scriptsInfo = await detectRepoScripts(resBranches.repo).catch(() => ({
+            packageManager: null,
+            workspaces: [],
+            scripts: []
+          }));
+          return json(res, {
+            ...resBranches,
+            prefs: getRepoPrefs(db, resBranches.repo),
+            packageManager: scriptsInfo.packageManager,
+            workspaces: scriptsInfo.workspaces,
+            scripts: scriptsInfo.scripts
+          });
+        } catch (err) {
+          return json(res, { error: err.message }, 400);
+        }
+      }
+      if (req.method === 'GET' && u.pathname === '/api/scm/prs') {
+        const repoParam = u.searchParams.get('repo') || '';
+        const statusParam = u.searchParams.get('status') || 'all';
+        if (!repoParam.trim()) return json(res, { error: 'repo query param required' }, 400);
+        try {
+          const data = await listPullRequests(repoParam, {
+            bins: resolvedScmBins,
+            status: statusParam
+          });
+          return json(res, data);
+        } catch (err) {
+          return json(res, { error: err.message }, 400);
+        }
+      }
+      if (req.method === 'POST' && u.pathname === '/api/experiments/inspect') {
+        const b = await readJsonBody(req, 32000);
+        try {
+          const inspected = await inspectTarget(b.repo, {
+            kind: b.kind === 'pr' ? 'pr' : 'branch',
+            prId: b.prId,
+            branch: b.branch,
+            baseBranch: b.baseBranch,
+            bins: resolvedScmBins
+          });
+          return json(res, {
+            ...inspected,
+            prefs: getRepoPrefs(db, inspected.repo),
+            history: lookupBranchHistory(db, inspected.repo, inspected.sourceBranch)
+          });
+        } catch (err) {
+          return json(res, { error: err.message }, 400);
+        }
+      }
+      if (req.method === 'POST' && u.pathname === '/api/experiments/synthesize-spec') {
+        const b = await readJsonBody(req, 512000);
+        try {
+          const out = await expRunner.synthesizeSpec(
+            {
+              title: b.title,
+              description: b.description,
+              commitMessages: b.commitMessages,
+              diffPatch: b.diffPatch
+            },
+            { agent: b.agent || 'copilot', model: b.model || '' }
+          );
+          return json(res, out);
+        } catch (err) {
+          return json(res, { error: err.message }, 400);
+        }
+      }
       if (req.method === 'GET' && u.pathname === '/api/experiments/capabilities') {
-        return json(res, await expRunner.capabilities());
+        return json(
+          res,
+          await expRunner.capabilities({ refresh: u.searchParams.get('refresh') === '1' })
+        );
       }
       if (req.method === 'GET' && u.pathname === '/api/experiments') {
         return json(res, {
           experiments: listExperiments(db),
-          activeId: expRunner.activeId()
+          activeId: expRunner.activeId(),
+          liveRuns: expRunner.listLiveRuns()
         });
       }
+      if (req.method === 'DELETE' && u.pathname === '/api/experiments') {
+        const body = await readJsonBody(req);
+        const ids = [
+          ...new Set(
+            (Array.isArray(body?.ids) ? body.ids : [])
+              .map((id) => String(id || '').trim())
+              .filter(Boolean)
+          )
+        ];
+        if (!ids.length) return json(res, { error: 'ids array required' }, 400);
+        const deleted = [];
+        for (const expId of ids) {
+          await expRunner.cancel(expId);
+          if (deleteExperiment(db, expId)) deleted.push(expId);
+        }
+        if (deleted.length) {
+          broadcast('experiment', {
+            kind: 'experiment_deleted',
+            experimentIds: deleted
+          });
+        }
+        return json(res, { ok: true, deleted });
+      }
       if (req.method === 'POST' && u.pathname === '/api/experiments') {
-        const raw = await readJsonBody(req, 128000);
+        const raw = await readJsonBody(req, 512000);
         let spec;
         let baseSha;
         try {
+          if (raw.mode === 'replay' && raw.source && !raw.source.diffPatch) {
+            const inspected = await inspectTarget(raw.repo, {
+              kind: raw.source.kind === 'pr' ? 'pr' : 'branch',
+              prId: raw.source.prId,
+              branch: raw.source.sourceBranch || raw.source.branch,
+              baseBranch: raw.source.targetBranch || raw.baseRef,
+              bins: resolvedScmBins
+            });
+            raw.baseRef = raw.baseRef || inspected.baseSha;
+            raw.source = {
+              ...raw.source,
+              provider: inspected.provider,
+              prId: inspected.pr?.id || raw.source.prId || '',
+              prUrl: inspected.pr?.url || raw.source.prUrl || '',
+              prTitle: inspected.pr?.title || raw.source.prTitle || '',
+              sourceBranch: inspected.sourceBranch,
+              targetBranch: inspected.targetBranch,
+              targetSha: inspected.targetSha,
+              changedFiles: inspected.changedFiles,
+              testFiles: inspected.testFiles,
+              deletedTestFiles: inspected.deletedTestFiles,
+              diffFiles: inspected.diffFiles,
+              diffAdded: inspected.diffAdded,
+              diffDeleted: inspected.diffDeleted,
+              diffPatch: inspected.diffPatch
+            };
+          }
           spec = normalizeExperimentSpec(raw);
           baseSha = await resolveBaseCommit(spec.repo, spec.baseRef, bins.git);
         } catch (err) {
@@ -448,13 +616,25 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         });
         return json(res, { run: updated });
       }
+      const runLiveMatch = /^\/api\/experiments\/runs\/([^/]+)\/live$/.exec(u.pathname);
+      if (req.method === 'GET' && runLiveMatch) {
+        const runId = decodeURIComponent(runLiveMatch[1]);
+        const includeDiff = u.searchParams.get('diff') !== '0';
+        const live = await expRunner.getLiveRun(runId, { includeDiff });
+        if (live) return json(res, live);
+        const run = getExperimentRun(db, runId);
+        if (!run) return json(res, { error: 'Unknown run' }, 404);
+        return json(res, { live: false, run });
+      }
       const runGetMatch = /^\/api\/experiments\/runs\/([^/]+)$/.exec(u.pathname);
       if (req.method === 'GET' && runGetMatch) {
         const run = getExperimentRun(db, decodeURIComponent(runGetMatch[1]));
         if (!run) return json(res, { error: 'Unknown run' }, 404);
         return json(res, { run });
       }
-      const expActionMatch = /^\/api\/experiments\/([^/]+)\/(cancel|rerun|judge)$/.exec(u.pathname);
+      const expActionMatch = /^\/api\/experiments\/([^/]+)\/(cancel|rerun|judge|arena)$/.exec(
+        u.pathname
+      );
       if (req.method === 'POST' && expActionMatch) {
         const expId = decodeURIComponent(expActionMatch[1]);
         const action = expActionMatch[2];
@@ -472,6 +652,15 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           void expRunner.enqueue(expId);
           return json(res, { experiment: exp });
         }
+        if (action === 'arena') {
+          const b = await readJsonBody(req, 20000);
+          try {
+            const arenaResult = await expRunner.runArena(expId, b);
+            return json(res, { ok: true, arenaResult });
+          } catch (err) {
+            return json(res, { error: err.message }, 400);
+          }
+        }
         const b = await readJsonBody(req, 20000);
         try {
           const results = await expRunner.judgeExperiment(expId, b);
@@ -486,7 +675,93 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         if (req.method === 'GET') {
           const exp = getExperiment(db, expId);
           if (!exp) return json(res, { error: 'Unknown experiment' }, 404);
-          return json(res, { experiment: exp, activeId: expRunner.activeId() });
+          return json(res, {
+            experiment: exp,
+            activeId: expRunner.activeId(),
+            liveRuns: expRunner.listLiveRuns(expId)
+          });
+        }
+        if (req.method === 'PUT' || req.method === 'PATCH') {
+          const existing = getExperiment(db, expId);
+          if (!existing) return json(res, { error: 'Unknown experiment' }, 404);
+          if (
+            expRunner.activeId() === expId ||
+            existing.status === 'running' ||
+            existing.status === 'queued'
+          ) {
+            return json(
+              res,
+              { error: 'Cannot edit a running or queued experiment; stop it first' },
+              409
+            );
+          }
+          const raw = await readJsonBody(req, 512000);
+          const rerun = Boolean(raw.rerun);
+          raw.mode = raw.mode || existing.mode;
+          let spec;
+          let baseSha;
+          try {
+            if (raw.mode === 'replay' && raw.source && !raw.source.diffPatch) {
+              const sameTarget =
+                existing.mode === 'replay' &&
+                raw.repo &&
+                path.resolve(String(raw.repo)) === path.resolve(existing.repo) &&
+                String(raw.source.sourceBranch || '') ===
+                  String(existing.source?.sourceBranch || '') &&
+                String(raw.source.targetSha || '') === String(existing.source?.targetSha || '');
+              const hasExistingRef = Boolean(existing.runs?.some((r) => r.is_reference));
+              const needInspect =
+                !sameTarget || (rerun && raw.source.includeOriginal !== false && !hasExistingRef);
+              if (needInspect) {
+                const inspected = await inspectTarget(raw.repo, {
+                  kind: raw.source.kind === 'pr' ? 'pr' : 'branch',
+                  prId: raw.source.prId,
+                  branch: raw.source.sourceBranch || raw.source.branch,
+                  baseBranch: raw.source.targetBranch || raw.baseRef,
+                  bins: resolvedScmBins
+                });
+                raw.baseRef = raw.baseRef || inspected.baseSha;
+                raw.source = {
+                  ...raw.source,
+                  provider: inspected.provider,
+                  prId: inspected.pr?.id || raw.source.prId || '',
+                  prUrl: inspected.pr?.url || raw.source.prUrl || '',
+                  prTitle: inspected.pr?.title || raw.source.prTitle || '',
+                  sourceBranch: inspected.sourceBranch,
+                  targetBranch: inspected.targetBranch,
+                  targetSha: inspected.targetSha,
+                  changedFiles: inspected.changedFiles,
+                  testFiles: inspected.testFiles,
+                  deletedTestFiles: inspected.deletedTestFiles,
+                  diffFiles: inspected.diffFiles,
+                  diffAdded: inspected.diffAdded,
+                  diffDeleted: inspected.diffDeleted,
+                  diffPatch: inspected.diffPatch
+                };
+              } else {
+                raw.baseRef = raw.baseRef || existing.base_ref;
+                raw.source = {
+                  ...existing.source,
+                  ...raw.source
+                };
+              }
+            }
+            spec = normalizeExperimentSpec(raw);
+            if (!rerun && spec.repo === existing.repo && spec.baseRef === existing.base_ref) {
+              baseSha = existing.base_sha;
+            } else {
+              baseSha = await resolveBaseCommit(spec.repo, spec.baseRef, bins.git);
+            }
+          } catch (err) {
+            return json(res, { error: err.message }, 400);
+          }
+          const exp = updateExperimentRecord(db, expId, spec, baseSha, { rerun });
+          broadcast('experiment', {
+            kind: rerun ? 'experiment_queued' : 'experiment_updated',
+            experimentId: exp.id
+          });
+          if (rerun) void expRunner.enqueue(exp.id);
+          return json(res, { experiment: exp });
         }
         if (req.method === 'DELETE') {
           await expRunner.cancel(expId);

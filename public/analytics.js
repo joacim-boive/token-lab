@@ -61,6 +61,32 @@ export function projectName(p) {
   return parts.at(-1) || p;
 }
 
+export function sameProjectPath(a, b) {
+  if (!a || !b) return false;
+  return stripTrailingSlashes(String(a)) === stripTrailingSlashes(String(b));
+}
+
+export function filterExperimentsByProject(experiments, project) {
+  const list = experiments || [];
+  if (!project) return list;
+  return list.filter((e) => sameProjectPath(e?.repo, project));
+}
+
+export function collectProjectOptions(sessions = [], experiments = []) {
+  const byNorm = new Map();
+  for (const s of sessions || []) {
+    if (!s?.project) continue;
+    const key = stripTrailingSlashes(String(s.project)) || String(s.project);
+    if (!byNorm.has(key)) byNorm.set(key, s.project);
+  }
+  for (const e of experiments || []) {
+    if (!e?.repo) continue;
+    const key = stripTrailingSlashes(String(e.repo)) || String(e.repo);
+    if (!byNorm.has(key)) byNorm.set(key, e.repo);
+  }
+  return [...byNorm.values()].toSorted();
+}
+
 export function filterOptions(items, query, format = (x) => x) {
   const q = String(query || '')
     .trim()
@@ -235,9 +261,58 @@ function scaledTurns(session, subsetLen) {
   return Math.max(1, Math.round(rawTurns * (subsetLen / totalEv)));
 }
 
+export const DEFAULT_PERIOD = 'today';
+export const VALID_PERIODS = new Set(['live1h', 'today', '7', '30', '90', '0']);
+export const VALID_TABS = new Set(['overview', 'branches', 'experiments', 'sessions']);
+export const SELECTION_STORAGE_KEY = 'token-lab.selections.v1';
+
+const nonEmptyString = (v) => (typeof v === 'string' ? v : '');
+
+export function normalizeSelections(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const period = VALID_PERIODS.has(obj.period) ? obj.period : DEFAULT_PERIOD;
+  const tab = VALID_TABS.has(obj.tab) ? obj.tab : 'overview';
+  const customDay =
+    typeof obj.customDay === 'string' && parseLocalDateKey(obj.customDay) !== null
+      ? obj.customDay
+      : null;
+  return {
+    tab,
+    period,
+    provider: nonEmptyString(obj.provider),
+    project: nonEmptyString(obj.project),
+    branch: nonEmptyString(obj.branch),
+    model: nonEmptyString(obj.model),
+    customDay
+  };
+}
+
+export function readSelections(storage) {
+  try {
+    const raw = storage?.getItem?.(SELECTION_STORAGE_KEY);
+    if (!raw) return normalizeSelections(null);
+    return normalizeSelections(JSON.parse(raw));
+  } catch {
+    return normalizeSelections(null);
+  }
+}
+
+export function writeSelections(storage, selections) {
+  try {
+    storage?.setItem?.(SELECTION_STORAGE_KEY, JSON.stringify(normalizeSelections(selections)));
+  } catch {}
+}
+
 export function selectData(
   sessions,
-  { period = '30', provider = '', project = '', branch = '', model = '', customDay = null } = {},
+  {
+    period = DEFAULT_PERIOD,
+    provider = '',
+    project = '',
+    branch = '',
+    model = '',
+    customDay = null
+  } = {},
   now = Date.now()
 ) {
   const bounds = periodBounds(period, now, customDay);
@@ -1327,11 +1402,91 @@ function ratioDelta(val, base) {
   return (val / base - 1) * 100;
 }
 
+export function extractDiffFiles(patch) {
+  const files = [];
+  const seen = new Set();
+  for (const line of String(patch ?? '').split(/\r?\n/)) {
+    const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (m && !seen.has(m[2])) {
+      seen.add(m[2]);
+      files.push(m[2]);
+    }
+  }
+  return files;
+}
+
+export function computeFileOverlapPct(candidateFiles, referenceFiles) {
+  const a = new Set((candidateFiles || []).filter(Boolean));
+  const b = new Set((referenceFiles || []).filter(Boolean));
+  if (!a.size && !b.size) return 100;
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  for (const f of a) if (b.has(f)) inter++;
+  const union = a.size + b.size - inter;
+  return union > 0 ? Math.round((inter / union) * 1000) / 10 : 0;
+}
+
 export function runPassed(run, experiment = null) {
   if (!run || run.status !== 'done') return false;
   const hasVerify = Boolean(String(experiment?.verify_cmd ?? experiment?.verifyCmd ?? '').trim());
+  if (run.is_reference) {
+    if (run.verify_exit_code == null) return true;
+    return run.verify_exit_code === 0;
+  }
   if (hasVerify) return run.verify_exit_code === 0;
   return run.verify_exit_code == null || run.verify_exit_code === 0;
+}
+
+export function assessArenaEligibility(runs, experiment = null) {
+  const latestByVariant = new Map();
+  for (const r of runs || []) {
+    if (['done', 'failed', 'timeout'].includes(r.status)) {
+      latestByVariant.set(r.variant_id, r);
+    }
+  }
+  const contestants = [...latestByVariant.values()];
+  const passing = contestants.filter((r) => runPassed(r, experiment));
+  const failed = contestants.filter((r) => !runPassed(r, experiment));
+  const hasReference = contestants.some((r) => Boolean(r.is_reference));
+  const passingReference = passing.some((r) => Boolean(r.is_reference));
+  const passingCandidates = passing.filter((r) => !r.is_reference);
+  const failedCandidates = failed.filter((r) => !r.is_reference);
+  const canComparePassing = passing.length >= 2;
+  const allPassed = failed.length === 0 && passing.length >= 2;
+  const canComparePartial = failed.length > 0 && passing.length >= 2;
+
+  let skipReason = '';
+  if (!canComparePassing) {
+    if (hasReference && !passingReference) {
+      skipReason = 'Original PR failed verification; need at least 2 passing runs to compare.';
+    } else if (passingReference && passingCandidates.length === 0 && failedCandidates.length > 0) {
+      skipReason = 'All candidate runs failed; nothing to compare against Original PR.';
+    } else if (failed.length > 0) {
+      skipReason = `Only ${passing.length} passing run (${failed.length} failed); need at least 2 passing runs to compare.`;
+    } else {
+      skipReason = 'Need at least 2 passing runs to compare.';
+    }
+  } else if (canComparePartial) {
+    const failedNames = failed.map((r) => r.variant_label).join(', ');
+    const passDesc = passingReference
+      ? `${passingCandidates.length} passing run${passingCandidates.length === 1 ? '' : 's'} vs Original PR`
+      : `${passing.length} passing runs`;
+    skipReason = `${failed.length} run${failed.length === 1 ? '' : 's'} failed (${failedNames}). You can still compare ${passDesc}.`;
+  }
+
+  return {
+    contestants,
+    passing,
+    failed,
+    hasReference,
+    passingReference,
+    passingCandidates,
+    failedCandidates,
+    canComparePassing,
+    allPassed,
+    canComparePartial,
+    skipReason
+  };
 }
 
 export function computeExperimentSummary(experiment, runs = []) {
@@ -1379,7 +1534,11 @@ export function computeExperimentSummary(experiment, runs = []) {
   }
 
   const variants = [...byVariant.values()]
-    .toSorted((a, b) => (order.get(a.variantId) ?? 9999) - (order.get(b.variantId) ?? 9999))
+    .toSorted((a, b) => {
+      const oa = a.runs.some((r) => r.is_reference) ? -1 : (order.get(a.variantId) ?? 9999);
+      const ob = b.runs.some((r) => r.is_reference) ? -1 : (order.get(b.variantId) ?? 9999);
+      return oa - ob;
+    })
     .map((bucket) => {
       const sortedRuns = bucket.runs.toSorted(
         (a, b) => (a.repeat_index ?? 0) - (b.repeat_index ?? 0)
@@ -1456,16 +1615,22 @@ export function computeExperimentSummary(experiment, runs = []) {
       const humanScores = sortedRuns
         .map((r) => r.human_score)
         .filter((x) => Number.isFinite(x) && x > 0);
+      const diffOverlaps = completed
+        .map((r) => r.diff_overlap_pct)
+        .filter((x) => Number.isFinite(x) && x >= 0);
 
       const totalTokensSum = totals.reduce((a, b) => a + b, 0);
       const totalCostSum = costs.reduce((a, b) => a + b, 0);
       const inputSum = inputs.reduce((a, b) => a + b, 0);
       const cachedSum = cacheds.reduce((a, b) => a + b, 0);
+      const medCostUsd = median(costs);
+      const avgJudge = mean(judgeScores);
 
       return {
         variantId: bucket.variantId,
         label: bucket.label,
         isBaseline: bucket.isBaseline,
+        isReference: sortedRuns.some((r) => Boolean(r.is_reference)),
         config: bucket.config,
         totalRuns: sortedRuns.length,
         completedRuns: completed.length,
@@ -1489,15 +1654,20 @@ export function computeExperimentSummary(experiment, runs = []) {
         medianReasoning: median(reasonings),
         cacheRate: inputSum ? (cachedSum / inputSum) * 100 : 0,
         tokensPerSuccess: passed.length ? totalTokensSum / passed.length : null,
-        medianCostUsd: median(costs),
+        medianCostUsd: medCostUsd,
         costPerSuccess: passed.length && costs.length ? totalCostSum / passed.length : null,
+        qualityPerDollar:
+          avgJudge != null && medCostUsd != null && medCostUsd > 0
+            ? Math.round((avgJudge / medCostUsd) * 10) / 10
+            : null,
         rtkSavedTokens,
         rtkSavedPct,
         rtkCommands,
         medianDiffFiles: median(diffFiles),
         medianDiffAdded: median(diffAdded),
         medianDiffDeleted: median(diffDeleted),
-        judgeScore: mean(judgeScores),
+        medianDiffOverlapPct: median(diffOverlaps),
+        judgeScore: avgJudge,
         humanScore: mean(humanScores),
         runs: sortedRuns
       };
@@ -1600,4 +1770,137 @@ export function computeManualCohorts(sessions, { crossModel = false } = {}) {
       stats
     };
   });
+}
+
+export function modelsForAgent(agent, sessions = [], capabilities = null) {
+  const ag = String(agent || 'copilot').toLowerCase();
+  const fromCap = Array.isArray(capabilities?.[ag]?.models) ? capabilities[ag].models : [];
+  const fromProvider = [];
+  for (const s of sessions || []) {
+    if ((s.provider || 'codex') !== ag) continue;
+    for (const e of s.events || []) {
+      if (e.model) fromProvider.push(e.model);
+    }
+  }
+  if (fromCap.length) {
+    return [...new Set(fromCap)];
+  }
+  if (fromProvider.length) {
+    const sorted = [...new Set(fromProvider)].toSorted();
+    return ag === 'copilot' && !sorted.includes('auto') ? ['auto', ...sorted] : sorted;
+  }
+  const all = [
+    ...new Set(
+      (sessions || []).flatMap((s) => (s.events || []).map((e) => e.model)).filter(Boolean)
+    )
+  ];
+  if (ag === 'claude') {
+    return [
+      ...new Set(
+        all
+          .filter((m) => /^claude-(?:opus|sonnet|haiku)-/i.test(m) && !/thinking/i.test(m))
+          .map((m) => m.replace(/^(claude-(?:opus|sonnet|haiku)-\d+)\.(\d+)$/i, '$1-$2'))
+      )
+    ].toSorted();
+  }
+  if (ag === 'codex') {
+    return all.filter((m) => /^(?:gpt-|o[134])/i.test(m)).toSorted();
+  }
+  return [];
+}
+
+export function buildVerifyScriptOptions(scripts = [], { changedFiles = [] } = {}) {
+  const list = Array.isArray(scripts) ? scripts : [];
+  if (!list.length) return [];
+  const hasWorkspaces = list.some((s) => Boolean(s.workspacePath));
+  const files = (changedFiles || []).map((f) => String(f ?? '').replace(/\\/g, '/'));
+  const touchedWorkspaces = new Set();
+  if (hasWorkspaces && files.length) {
+    for (const s of list) {
+      const wp = String(s.workspacePath || '');
+      if (!wp) continue;
+      if (files.some((f) => f === wp || f.startsWith(`${wp}/`))) {
+        touchedWorkspaces.add(wp);
+      }
+    }
+  }
+
+  const ordered = touchedWorkspaces.size
+    ? [
+        ...list.filter((s) => touchedWorkspaces.has(s.workspacePath || '')),
+        ...list.filter((s) => !touchedWorkspaces.has(s.workspacePath || ''))
+      ]
+    : list;
+
+  return ordered.map((s) => {
+    const runCmd = String(s.runCmd || '');
+    const wp = String(s.workspacePath || '');
+    const pkgName = String(s.packageName || '');
+    const parts = [];
+    if (s.isPlaywright) parts.push('PW');
+    if (hasWorkspaces) {
+      if (!wp) {
+        parts.push('root');
+      } else {
+        const wsHint =
+          pkgName && !runCmd.includes(pkgName)
+            ? runCmd.includes(wp)
+              ? pkgName
+              : `${pkgName} (${wp})`
+            : !runCmd.includes(wp)
+              ? wp
+              : '';
+        if (touchedWorkspaces.has(wp)) {
+          parts.push(wsHint ? `PR · ${wsHint}` : `PR · ${wp}`);
+        } else if (wsHint) {
+          parts.push(wsHint);
+        }
+      }
+    }
+    if (s.command) parts.push(String(s.command));
+    return {
+      value: runCmd,
+      label: runCmd,
+      sub: parts.join(' · ')
+    };
+  });
+}
+
+export function selectExperimentRange(
+  orderedIds,
+  { currentIds = [], anchorId = null, targetId, shiftKey = false, toggleKey = false } = {}
+) {
+  const list = Array.isArray(orderedIds) ? orderedIds : [];
+  const current = new Set(currentIds || []);
+  const targetIdx = list.indexOf(targetId);
+  if (targetIdx === -1) return { selectedIds: current, anchorId };
+
+  if (shiftKey) {
+    const anchorIdx = anchorId ? list.indexOf(anchorId) : -1;
+    const next = new Set(toggleKey ? current : []);
+    if (anchorIdx === -1) {
+      next.add(targetId);
+      return { selectedIds: next, anchorId: targetId };
+    }
+    const lo = Math.min(anchorIdx, targetIdx);
+    const hi = Math.max(anchorIdx, targetIdx);
+    for (let i = lo; i <= hi; i++) next.add(list[i]);
+    return { selectedIds: next, anchorId };
+  }
+
+  if (toggleKey) {
+    const next = new Set(current);
+    if (next.size === 0 && anchorId && anchorId !== targetId && list.includes(anchorId)) {
+      next.add(anchorId);
+    }
+    if (next.has(targetId)) next.delete(targetId);
+    else next.add(targetId);
+    return { selectedIds: next, anchorId: targetId };
+  }
+
+  return { selectedIds: new Set(), anchorId: targetId };
+}
+
+export function rectsIntersect(a, b) {
+  return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
 }

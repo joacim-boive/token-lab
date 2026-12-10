@@ -4,9 +4,10 @@
   "2": "app.js",
   "3": "scripts",
   "4": "Experiments Runner & A/B Comparison Design",
-  "5": "server.mjs",
+  "5": "collector.mjs",
   "6": "esc",
   "7": "plugins",
+  "8": "PR/Branch Replay & Adversarial Arena Design",
   "9": "render",
   "10": "overviewView",
   "11": ".oxfmtrc.json",
@@ -14,5 +15,6 @@
   "13": "Token Lab — v0.1",
   "14": "copilot-instructions.md",
   "15": "renderDrawer",
-  "16": "doctor.config.json"
+  "16": "doctor.config.json",
+  "17": "Parallel Agent Execution & Live Agent X-Ray Design"
 }

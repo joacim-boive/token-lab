@@ -40,7 +40,7 @@
         <div class="filter-field">
           <span class="filter-label" id="period-label">Period</span>
           <div class="combo" data-combo="period">
-            <input type="hidden" id="period" value="30" />
+            <input type="hidden" id="period" value="today" />
             <button
               type="button"
               class="combo-trigger"
@@ -50,7 +50,7 @@
               aria-controls="period-popover"
               aria-labelledby="period-label period-trigger"
             >
-              Last 30 days
+              Today (live)
             </button>
             <div class="combo-popover" id="period-popover" hidden>
               <div
@@ -218,31 +218,58 @@
       <form id="tagform">
         <h2>Label session</h2>
         <p id="sessionlabel"></p>
-        <label
-          >Strategy
-          <input name="strategy" list="strategies" placeholder="e.g. Graphify + Brief" />
-          <datalist id="strategies">
-            <option>Baseline</option>
-            <option>Brief</option>
-            <option>Caveman</option>
-            <option>Ultracave</option>
-            <option>Graphify</option>
-            <option>Graphify + Brief</option>
-            <option>Graphify + Caveman</option>
-          </datalist>
-        </label>
+        <div class="filter-field">
+          <span class="filter-label" id="tag-strategy-label">Strategy</span>
+          <div class="combo" id="tag-strategy-combo">
+            <input type="hidden" name="strategy" value="" />
+            <button
+              type="button"
+              class="combo-trigger is-placeholder"
+              id="tag-strategy-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="tag-strategy-popover"
+              aria-labelledby="tag-strategy-label tag-strategy-trigger"
+            >
+              e.g. Graphify + Brief
+            </button>
+            <div class="combo-popover" id="tag-strategy-popover" hidden>
+              <input
+                type="search"
+                class="combo-search"
+                placeholder="Filter or type strategy…"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Filter or type strategy"
+              />
+              <div class="combo-list" role="listbox" aria-labelledby="tag-strategy-label"></div>
+            </div>
+          </div>
+        </div>
         <label
           >Benchmark task ID
           <input name="task" placeholder="e.g. tank-physics-v1" />
         </label>
-        <label
-          >Acceptance result
-          <select name="outcome">
-            <option value="unknown">Not assessed</option>
-            <option value="pass">Passed</option>
-            <option value="fail">Failed</option>
-          </select>
-        </label>
+        <div class="filter-field">
+          <span class="filter-label" id="tag-outcome-label">Acceptance result</span>
+          <div class="combo" id="tag-outcome-combo">
+            <input type="hidden" name="outcome" value="unknown" />
+            <button
+              type="button"
+              class="combo-trigger"
+              id="tag-outcome-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-controls="tag-outcome-popover"
+              aria-labelledby="tag-outcome-label tag-outcome-trigger"
+            >
+              Not assessed
+            </button>
+            <div class="combo-popover" id="tag-outcome-popover" hidden>
+              <div class="combo-list" role="listbox" aria-labelledby="tag-outcome-label"></div>
+            </div>
+          </div>
+        </div>
         <label class="check">
           <input type="checkbox" name="capture" /> Capture current project rule fingerprint (not
           historical)
@@ -262,10 +289,10 @@
       <form id="expform">
         <div class="exp-modal-head">
           <div>
-            <h2>New A/B Experiment</h2>
+            <h2 id="exp-modal-title">New A/B Experiment</h2>
             <p class="muted">
-              Runs each variant sequentially in a clean detached <code>git worktree</code> pinned to
-              the same commit.
+              Runs variants in parallel in clean detached <code>git worktree</code>s pinned to the
+              same commit (verification runs serialized).
             </p>
           </div>
           <div id="exp-caps-pills" class="exp-caps"></div>
@@ -276,14 +303,37 @@
             >Experiment name
             <input name="name" required placeholder="e.g. Fix parser edge case" />
           </label>
-          <label
-            >Git repository path
-            <input name="repo" list="known-repos" required placeholder="/path/to/local/git/repo" />
-            <datalist id="known-repos"></datalist>
-          </label>
+          <div class="filter-field">
+            <span class="filter-label" id="exp-repo-label">Git repository path</span>
+            <div class="combo" id="exp-repo-combo">
+              <input type="hidden" name="repo" value="" />
+              <button
+                type="button"
+                class="combo-trigger is-placeholder"
+                id="exp-repo-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="exp-repo-popover"
+                aria-labelledby="exp-repo-label exp-repo-trigger"
+              >
+                /path/to/local/git/repo
+              </button>
+              <div class="combo-popover" id="exp-repo-popover" hidden>
+                <input
+                  type="search"
+                  class="combo-search"
+                  placeholder="Filter repos or paste path…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Filter repos or paste path"
+                />
+                <div class="combo-list" role="listbox" aria-labelledby="exp-repo-label"></div>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div class="exp-grid-3">
+        <div class="exp-grid-4">
           <label
             >Starting commit / ref
             <input name="baseRef" value="HEAD" placeholder="HEAD or commit SHA" />
@@ -293,8 +343,12 @@
             <input name="repeats" type="number" min="1" max="10" value="1" />
           </label>
           <label
-            >Timeout (seconds / run)
-            <input name="timeoutSec" type="number" min="15" max="3600" value="600" />
+            >Parallel agents
+            <input name="concurrency" type="number" min="1" max="8" value="3" />
+          </label>
+          <label
+            >Timeout (minutes / run)
+            <input name="timeoutMin" type="number" min="1" max="60" value="60" />
           </label>
         </div>
 
@@ -311,12 +365,38 @@
         <div class="exp-grid-2">
           <label
             >Setup command (optional, excluded from timer)
-            <input name="setupCmd" placeholder="e.g. pnpm install --frozen-lockfile" />
+            <input name="setupCmd" placeholder="e.g. pnpm i --prefer-offline" />
           </label>
-          <label
-            >Verification command (pass/fail check)
-            <input name="verifyCmd" placeholder="e.g. pnpm test && pnpm run lint" />
-          </label>
+          <div class="filter-field">
+            <span class="filter-label" id="exp-verify-label"
+              >Verification command (pass/fail check)</span
+            >
+            <div class="combo" id="exp-verify-combo">
+              <input type="hidden" name="verifyCmd" value="" />
+              <button
+                type="button"
+                class="combo-trigger is-placeholder"
+                id="exp-verify-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="exp-verify-popover"
+                aria-labelledby="exp-verify-label exp-verify-trigger"
+              >
+                Select package.json script or type custom…
+              </button>
+              <div class="combo-popover" id="exp-verify-popover" hidden>
+                <input
+                  type="search"
+                  class="combo-search"
+                  placeholder="Filter scripts / workspace or type custom…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Filter scripts or type custom verification command"
+                />
+                <div class="combo-list" role="listbox" aria-labelledby="exp-verify-label"></div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="exp-section-head">
@@ -334,12 +414,18 @@
             <button type="button" class="mini-btn" data-exp-preset="style">
               Instructions: None vs Caveman
             </button>
+            <button type="button" class="mini-btn" data-exp-preset="harnesses">
+              Harnesses (CLI)
+            </button>
           </div>
         </div>
-        <datalist id="known-models"></datalist>
         <div id="exp-variants" class="exp-variants"></div>
-        <div style="margin-top: 8px">
+        <div class="exp-variants-foot">
           <button type="button" id="exp-add-variant" class="mini-btn">+ Add variant</button>
+          <label class="check exp-advanced-check">
+            <input type="checkbox" id="exp-advanced-harness" name="advancedHarness" />
+            Advanced: test different CLI harnesses (default: <code>copilot</code>)
+          </label>
         </div>
 
         <div class="exp-judge-box">
@@ -347,19 +433,63 @@
             <input type="checkbox" name="judgeEnabled" /> Enable blind LLM quality judge (1–5
             rubric, read-only, separate token tracking)
           </label>
-          <div class="exp-grid-2" id="exp-judge-fields">
-            <label
-              >Judge agent CLI
-              <select name="judgeAgent">
-                <option value="copilot">copilot</option>
-                <option value="claude">claude</option>
-                <option value="codex">codex</option>
-              </select>
-            </label>
-            <label
-              >Judge model (optional)
-              <input name="judgeModel" list="known-models" placeholder="e.g. claude-sonnet-4-6" />
-            </label>
+          <div class="exp-grid-2 single-col" id="exp-judge-fields">
+            <div class="filter-field" id="exp-judge-agent-field" hidden>
+              <span class="filter-label" id="exp-judge-agent-label">Judge agent CLI</span>
+              <div class="combo" id="exp-judge-agent-combo">
+                <input type="hidden" name="judgeAgent" value="copilot" />
+                <button
+                  type="button"
+                  class="combo-trigger"
+                  id="exp-judge-agent-trigger"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-controls="exp-judge-agent-popover"
+                  aria-labelledby="exp-judge-agent-label exp-judge-agent-trigger"
+                >
+                  copilot
+                </button>
+                <div class="combo-popover" id="exp-judge-agent-popover" hidden>
+                  <div
+                    class="combo-list"
+                    role="listbox"
+                    aria-labelledby="exp-judge-agent-label"
+                  ></div>
+                </div>
+              </div>
+            </div>
+            <div class="filter-field">
+              <span class="filter-label" id="exp-judge-model-label">Judge model (optional)</span>
+              <div class="combo" id="exp-judge-model-combo">
+                <input type="hidden" name="judgeModel" value="" />
+                <button
+                  type="button"
+                  class="combo-trigger is-placeholder"
+                  id="exp-judge-model-trigger"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-controls="exp-judge-model-popover"
+                  aria-labelledby="exp-judge-model-label exp-judge-model-trigger"
+                >
+                  e.g. claude-sonnet-4-6
+                </button>
+                <div class="combo-popover" id="exp-judge-model-popover" hidden>
+                  <input
+                    type="search"
+                    class="combo-search"
+                    placeholder="Filter or type model…"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Filter or type judge model"
+                  />
+                  <div
+                    class="combo-list"
+                    role="listbox"
+                    aria-labelledby="exp-judge-model-label"
+                  ></div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -370,9 +500,365 @@
 
         <div class="actions">
           <button type="button" id="exp-cancel">Cancel</button>
-          <button class="primary" type="submit" id="exp-submit">Start Experiment</button>
+          <button type="submit" id="exp-save" value="save" hidden>Save Changes</button>
+          <button class="primary" type="submit" id="exp-submit" value="run">
+            Start Experiment
+          </button>
         </div>
         <div id="exp-form-error" role="alert"></div>
+      </form>
+    </dialog>
+
+    <dialog id="replay-modal" class="exp-modal replay-modal">
+      <form id="replayform">
+        <div class="exp-modal-head">
+          <div>
+            <h2 id="replay-modal-title">Replay PR / Branch &amp; Adversarial Battle</h2>
+            <p class="muted">
+              Pick an existing Pull Request or branch, let 1+ LLMs recreate it from the base commit,
+              gate on your test command, and have two blind reviewers battle before the Final Judge.
+            </p>
+          </div>
+        </div>
+
+        <div class="replay-step">
+          <div class="replay-step-head">1. Repository</div>
+          <div class="replay-repo-bar">
+            <div class="combo" id="replay-repo-combo">
+              <input type="hidden" id="replay-repo-select" value="" />
+              <button
+                type="button"
+                class="combo-trigger is-placeholder"
+                id="replay-repo-select-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="replay-repo-select-popover"
+                aria-label="Tracked repository"
+              >
+                — Pick tracked repo —
+              </button>
+              <div class="combo-popover" id="replay-repo-select-popover" hidden>
+                <input
+                  type="search"
+                  class="combo-search"
+                  placeholder="Filter repositories…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Filter repositories"
+                />
+                <div class="combo-list" role="listbox" aria-label="Tracked repository"></div>
+              </div>
+            </div>
+            <input name="repo" required placeholder="/path/to/local/git/repo" />
+            <button type="button" class="mini-btn" id="replay-load-repo">Load</button>
+          </div>
+        </div>
+
+        <div class="replay-step">
+          <div class="replay-step-head">
+            <span>2. Pick Pull Request or Branch</span>
+            <div class="replay-tabs">
+              <button type="button" class="mini-btn active" data-replay-tab="prs">
+                Pull Requests
+              </button>
+              <button type="button" class="mini-btn" data-replay-tab="branches">
+                Local Branches
+              </button>
+            </div>
+          </div>
+          <input
+            type="search"
+            id="replay-target-search"
+            placeholder="Filter PR # / title / branch / author…"
+            style="width: 100%; margin-bottom: 8px"
+          />
+          <p id="replay-scm-hint" class="muted" hidden style="margin: 0 0 8px"></p>
+          <div id="replay-targets" class="replay-targets"></div>
+          <div id="replay-inspected" style="margin-top: 10px"></div>
+        </div>
+
+        <div class="replay-step">
+          <div class="replay-step-head">
+            <span>3. Task Spec &amp; Test Verification</span>
+            <button type="button" class="mini-btn" id="replay-synth-spec">
+              Synthesize Blind Spec
+            </button>
+          </div>
+          <div class="exp-grid-3">
+            <label
+              >Experiment name
+              <input name="name" required placeholder="Auto-filled from PR or branch" />
+            </label>
+            <label
+              >Parallel agents
+              <input name="concurrency" type="number" min="1" max="8" value="3" />
+            </label>
+            <label
+              >Timeout (minutes / run)
+              <input name="timeoutMin" type="number" min="1" max="60" value="60" />
+            </label>
+          </div>
+          <label
+            >Task prompt (editable — sent to recreating models)
+            <textarea
+              name="prompt"
+              rows="4"
+              required
+              placeholder="Auto-filled when you pick a PR or branch…"
+            ></textarea>
+          </label>
+          <div class="exp-grid-2">
+            <div class="filter-field">
+              <span class="filter-label" id="replay-verify-label"
+                >Verification command (remembered per repo)</span
+              >
+              <div class="combo" id="replay-verify-combo">
+                <input type="hidden" name="verifyCmd" value="" />
+                <button
+                  type="button"
+                  class="combo-trigger is-placeholder"
+                  id="replay-verify-trigger"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-controls="replay-verify-popover"
+                  aria-labelledby="replay-verify-label replay-verify-trigger"
+                >
+                  Select package.json script or type custom…
+                </button>
+                <div class="combo-popover" id="replay-verify-popover" hidden>
+                  <input
+                    type="search"
+                    class="combo-search"
+                    placeholder="Filter scripts / workspace or type custom…"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Filter scripts or type custom verification command"
+                  />
+                  <div
+                    class="combo-list"
+                    role="listbox"
+                    aria-labelledby="replay-verify-label"
+                  ></div>
+                </div>
+              </div>
+            </div>
+            <label
+              >Setup command (optional, excluded from timer)
+              <input name="setupCmd" placeholder="e.g. pnpm i --prefer-offline" />
+            </label>
+          </div>
+          <div class="filter-field" style="margin-top: 8px">
+            <span class="filter-label" id="replay-pr-tests-label">PR test files</span>
+            <div class="combo" id="replay-pr-tests-combo">
+              <input type="hidden" name="prTests" value="tdd" />
+              <button
+                type="button"
+                class="combo-trigger"
+                id="replay-pr-tests-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="replay-pr-tests-popover"
+                aria-labelledby="replay-pr-tests-label replay-pr-tests-trigger"
+              >
+                Pre-load failing PR tests (TDD) — restored before verify
+              </button>
+              <div class="combo-popover" id="replay-pr-tests-popover" hidden>
+                <div
+                  class="combo-list"
+                  role="listbox"
+                  aria-labelledby="replay-pr-tests-label"
+                ></div>
+              </div>
+            </div>
+          </div>
+          <div class="replay-checks">
+            <label class="check">
+              <input type="checkbox" name="includeOriginal" checked /> Include Original PR/branch in
+              blind battle
+            </label>
+            <label class="check">
+              <input type="checkbox" name="verifyOriginal" /> Also run verification command on
+              Original PR
+            </label>
+          </div>
+        </div>
+
+        <div class="replay-step">
+          <div class="replay-step-head">
+            <span>4. Models to Recreate Solution</span>
+            <div class="replay-head-actions">
+              <label class="check exp-advanced-check">
+                <input type="checkbox" id="replay-advanced-harness" name="advancedHarness" />
+                Advanced: choose CLI harness (default: <code>copilot</code>)
+              </label>
+              <button type="button" class="mini-btn" id="replay-add-model">+ Add model</button>
+            </div>
+          </div>
+          <div id="replay-models" class="replay-models"></div>
+        </div>
+
+        <div class="replay-step">
+          <div class="replay-step-head">
+            <span>5. Adversarial Review &amp; Final Judge</span>
+            <div class="combo" id="replay-arena-mode-combo">
+              <input type="hidden" name="arenaMode" value="battle" />
+              <button
+                type="button"
+                class="combo-trigger"
+                id="replay-arena-mode-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="replay-arena-mode-popover"
+                aria-label="Arena mode"
+              >
+                Full Battle (Critique + Rebuttal + Judge)
+              </button>
+              <div class="combo-popover" id="replay-arena-mode-popover" hidden>
+                <div class="combo-list" role="listbox" aria-label="Arena mode"></div>
+              </div>
+            </div>
+          </div>
+          <div class="exp-grid-3">
+            <div class="replay-party">
+              <div class="muted" style="font-size: 11px; margin-bottom: 4px">Reviewer 1</div>
+              <div class="combo" id="replay-r1-agent-combo" hidden>
+                <input type="hidden" name="r1Agent" value="copilot" />
+                <button
+                  type="button"
+                  class="combo-trigger"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-label="Reviewer 1 agent"
+                >
+                  copilot
+                </button>
+                <div class="combo-popover" hidden>
+                  <div class="combo-list" role="listbox" aria-label="Reviewer 1 agent"></div>
+                </div>
+              </div>
+              <div class="combo" id="replay-r1-model-combo">
+                <input type="hidden" name="r1Model" value="" />
+                <button
+                  type="button"
+                  class="combo-trigger is-placeholder"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-label="Reviewer 1 model"
+                >
+                  Model (optional)
+                </button>
+                <div class="combo-popover" hidden>
+                  <input
+                    type="search"
+                    class="combo-search"
+                    placeholder="Filter or type model…"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Filter Reviewer 1 model"
+                  />
+                  <div class="combo-list" role="listbox" aria-label="Reviewer 1 model"></div>
+                </div>
+              </div>
+            </div>
+            <div class="replay-party">
+              <div class="muted" style="font-size: 11px; margin-bottom: 4px">Reviewer 2</div>
+              <div class="combo" id="replay-r2-agent-combo" hidden>
+                <input type="hidden" name="r2Agent" value="copilot" />
+                <button
+                  type="button"
+                  class="combo-trigger"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-label="Reviewer 2 agent"
+                >
+                  copilot
+                </button>
+                <div class="combo-popover" hidden>
+                  <div class="combo-list" role="listbox" aria-label="Reviewer 2 agent"></div>
+                </div>
+              </div>
+              <div class="combo" id="replay-r2-model-combo">
+                <input type="hidden" name="r2Model" value="" />
+                <button
+                  type="button"
+                  class="combo-trigger is-placeholder"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-label="Reviewer 2 model"
+                >
+                  Model (optional)
+                </button>
+                <div class="combo-popover" hidden>
+                  <input
+                    type="search"
+                    class="combo-search"
+                    placeholder="Filter or type model…"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Filter Reviewer 2 model"
+                  />
+                  <div class="combo-list" role="listbox" aria-label="Reviewer 2 model"></div>
+                </div>
+              </div>
+            </div>
+            <div class="replay-party">
+              <div class="muted" style="font-size: 11px; margin-bottom: 4px">Final Judge</div>
+              <div class="combo" id="replay-judge-agent-combo" hidden>
+                <input type="hidden" name="judgeAgent" value="copilot" />
+                <button
+                  type="button"
+                  class="combo-trigger"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-label="Final Judge agent"
+                >
+                  copilot
+                </button>
+                <div class="combo-popover" hidden>
+                  <div class="combo-list" role="listbox" aria-label="Final Judge agent"></div>
+                </div>
+              </div>
+              <div class="combo" id="replay-judge-model-combo">
+                <input type="hidden" name="judgeModel" value="" />
+                <button
+                  type="button"
+                  class="combo-trigger is-placeholder"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-label="Final Judge model"
+                >
+                  Model (optional)
+                </button>
+                <div class="combo-popover" hidden>
+                  <input
+                    type="search"
+                    class="combo-search"
+                    placeholder="Filter or type model…"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Filter Final Judge model"
+                  />
+                  <div class="combo-list" role="listbox" aria-label="Final Judge model"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="replay-checks">
+            <label class="check">
+              <input type="checkbox" name="arenaRunOnPartialPass" /> Still run Arena on passing runs
+              (vs Original PR) if another run fails
+            </label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" id="replay-cancel">Cancel</button>
+          <button type="submit" id="replay-save" value="save" hidden>Save Changes</button>
+          <button class="primary" type="submit" id="replay-submit" value="run">
+            Launch Replay &amp; Battle
+          </button>
+        </div>
+        <div id="replay-form-error" role="alert"></div>
       </form>
     </dialog>
   </body>

@@ -5,8 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {
+  assessArenaEligibility,
+  buildVerifyScriptOptions,
+  rectsIntersect,
   selectData,
+  selectExperimentRange,
   projectName,
+  sameProjectPath,
+  filterExperimentsByProject,
+  collectProjectOptions,
   filterOptions,
   computeKpis,
   computeBreakdowns,
@@ -19,11 +26,18 @@ import {
   computeInsights,
   computeExperimentSummary,
   computeManualCohorts,
+  modelsForAgent,
   buildTimeSeries,
-  localDateKey
+  localDateKey,
+  DEFAULT_PERIOD,
+  SELECTION_STORAGE_KEY,
+  readSelections,
+  writeSelections
 } from '../public/analytics.js';
 import { createApp } from '../server.mjs';
 import { parseCopilot, walk } from '../collector.mjs';
+import { buildComboEntries, renderComboHtml, resolveComboDisplay } from '../public/combo.js';
+import { isNearBottom, resolveActivityScroll } from '../public/experiments.js';
 
 const DAY = 86400000;
 
@@ -526,6 +540,29 @@ test('filterOptions matches case-insensitive multi-term queries against raw and 
   ]);
 });
 
+test('project path matching, experiment filtering, and combined project options', () => {
+  assert.equal(sameProjectPath('/Repos/token-lab', '/Repos/token-lab/'), true);
+  assert.equal(sameProjectPath('/Repos/token-lab', '/Repos/other'), false);
+  assert.equal(sameProjectPath('', '/Repos/token-lab'), false);
+
+  const exps = [
+    { id: 'e1', repo: '/Repos/token-lab' },
+    { id: 'e2', repo: '/Repos/token-lab/' },
+    { id: 'e3', repo: '/Repos/other' }
+  ];
+  assert.equal(filterExperimentsByProject(exps, '').length, 3);
+  assert.deepEqual(
+    filterExperimentsByProject(exps, '/Repos/token-lab').map((e) => e.id),
+    ['e1', 'e2']
+  );
+
+  const opts = collectProjectOptions(
+    [{ project: '/Repos/token-lab' }, { project: '/Repos/api' }],
+    [{ repo: '/Repos/token-lab/' }, { repo: '/Repos/exp-only' }]
+  );
+  assert.deepEqual(opts, ['/Repos/api', '/Repos/exp-only', '/Repos/token-lab']);
+});
+
 test('server serves /analytics.js and streams SSE ready + update on log change', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'token-lab-srv-'));
   const dataDir = path.join(dir, 'data');
@@ -979,4 +1016,429 @@ test('cache hit rate excludes non-reporting providers (copilot-chat, cursor) and
   const cold = selectData(sessions, { period: '7', project: '/repos/zero' }, now);
   const coldKpis = computeKpis(cold, sessions, now);
   assert.equal(coldKpis.curr.cacheRate, 0);
+});
+
+test('combo entries filter by label/sub, support custom values, and resolve display state', () => {
+  const models = ['claude-sonnet-4-6', 'gpt-5.4', 'gemini-3-flash'];
+
+  // Empty query includes clear option and keeps custom currentValue visible.
+  const initial = buildComboEntries(models, {
+    searchable: true,
+    allowCustom: true,
+    emptyLabel: 'Default (auto)',
+    currentValue: 'my-custom-model'
+  });
+  assert.equal(initial[0].value, '');
+  assert.equal(initial[0].label, 'Default (auto)');
+  assert.equal(initial[1].value, 'my-custom-model');
+  assert.equal(initial[1].sub, 'custom');
+
+  // Partial query filters known options first and offers custom value at the end.
+  const partial = buildComboEntries(models, {
+    query: 'sonnet',
+    searchable: true,
+    allowCustom: true,
+    emptyLabel: 'Default (auto)'
+  });
+  assert.deepEqual(
+    partial.map((e) => e.value),
+    ['claude-sonnet-4-6', 'sonnet']
+  );
+  assert.equal(partial[1].isCustomAction, true);
+
+  // Exact match does not duplicate as a custom action.
+  const exact = buildComboEntries(models, {
+    query: 'gpt-5.4',
+    searchable: true,
+    allowCustom: true
+  });
+  assert.deepEqual(
+    exact.map((e) => e.value),
+    ['gpt-5.4']
+  );
+
+  // Sub-label filtering (repo path) works via filterOptions.
+  const repos = [{ value: '/work/token-lab', label: 'token-lab (github)', sub: '/work/token-lab' }];
+  assert.equal(buildComboEntries(repos, { query: 'work github', searchable: true }).length, 1);
+
+  // Display resolves placeholder vs selected vs allLabel.
+  const emptyDisp = resolveComboDisplay(models, '', { placeholder: 'Model (optional)' });
+  assert.equal(emptyDisp.text, 'Model (optional)');
+  assert.equal(emptyDisp.isPlaceholder, true);
+
+  const allDisp = resolveComboDisplay(models, '', { allLabel: 'All models' });
+  assert.equal(allDisp.text, 'All models');
+  assert.equal(allDisp.isPlaceholder, false);
+
+  const customDisp = resolveComboDisplay(models, 'custom-x', { placeholder: 'Model (optional)' });
+  assert.equal(customDisp.text, 'custom-x');
+  assert.equal(customDisp.isPlaceholder, false);
+
+  // renderComboHtml emits searchable popover only when searchable=true and escapes values.
+  const html = renderComboHtml({
+    value: 'gpt-5.4',
+    options: models,
+    searchable: true,
+    inputAttrs: { 'data-arena-compare': 'left' }
+  });
+  assert.ok(html.includes('class="combo-search"'));
+  assert.ok(html.includes('data-arena-compare="left"'));
+  assert.ok(!html.includes('<select'));
+});
+
+test('selection persistence defaults to today and restores valid saved selections', () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v))
+  };
+
+  // Empty storage defaults to today on overview with no filters.
+  assert.deepEqual(readSelections(storage), {
+    tab: 'overview',
+    period: DEFAULT_PERIOD,
+    provider: '',
+    project: '',
+    branch: '',
+    model: '',
+    customDay: null
+  });
+  assert.equal(DEFAULT_PERIOD, 'today');
+
+  // Round-trip valid selections across reloads.
+  writeSelections(storage, {
+    tab: 'sessions',
+    period: '7',
+    provider: 'copilot',
+    project: '/repos/token-lab',
+    branch: 'feat/persist',
+    model: 'claude-sonnet-4-6',
+    customDay: '2026-12-09'
+  });
+  assert.deepEqual(readSelections(storage), {
+    tab: 'sessions',
+    period: '7',
+    provider: 'copilot',
+    project: '/repos/token-lab',
+    branch: 'feat/persist',
+    model: 'claude-sonnet-4-6',
+    customDay: '2026-12-09'
+  });
+
+  // Invalid or corrupted persisted values fall back cleanly.
+  store.set(
+    SELECTION_STORAGE_KEY,
+    JSON.stringify({
+      tab: 'unknown-tab',
+      period: '999',
+      provider: 42,
+      project: '/repos/a',
+      customDay: 'not-a-date'
+    })
+  );
+  assert.deepEqual(readSelections(storage), {
+    tab: 'overview',
+    period: 'today',
+    provider: '',
+    project: '/repos/a',
+    branch: '',
+    model: '',
+    customDay: null
+  });
+
+  store.set(SELECTION_STORAGE_KEY, '{broken json');
+  assert.equal(readSelections(storage).period, 'today');
+
+  // Throwing storage degrades safely without throwing.
+  const brokenStorage = {
+    getItem() {
+      throw new Error('blocked');
+    },
+    setItem() {
+      throw new Error('quota');
+    }
+  };
+  assert.doesNotThrow(() => writeSelections(brokenStorage, { period: '30' }));
+  assert.equal(readSelections(brokenStorage).period, 'today');
+
+  // selectData defaults to today when period is omitted.
+  const now = new Date(2026, 11, 10, 14, 0, 0).getTime();
+  const sessions = [
+    {
+      id: 'today-s',
+      provider: 'copilot',
+      project: '/repos/a',
+      started: now - 60000,
+      turns: 1,
+      events: [{ time: now - 60000, model: 'gpt-5', input: 100, cached: 0, output: 20 }]
+    },
+    {
+      id: 'old-s',
+      provider: 'copilot',
+      project: '/repos/a',
+      started: now - 3 * DAY,
+      turns: 1,
+      events: [{ time: now - 3 * DAY, model: 'gpt-5', input: 100, cached: 0, output: 20 }]
+    }
+  ];
+  const defSel = selectData(sessions, {}, now);
+  assert.deepEqual(
+    defSel.sessions.map((s) => s.id),
+    ['today-s']
+  );
+});
+
+test('modelsForAgent filters models per CLI agent and excludes cursor/copilot-chat-only names from copilot', () => {
+  const sessions = [
+    {
+      provider: 'cursor',
+      events: [{ model: 'auto-smart' }, { model: 'composer-2' }, { model: 'claude-opus-5-5' }]
+    },
+    {
+      provider: 'copilot-chat',
+      events: [{ model: 'claude-opus-5-5' }, { model: 'gpt-5.5-2026-04-23' }]
+    },
+    {
+      provider: 'copilot',
+      events: [{ model: 'claude-opus-5.5' }, { model: 'gpt-6.2-sol' }]
+    },
+    { provider: 'codex', events: [{ model: 'gpt-5.3-codex' }] }
+  ];
+  const caps = {
+    copilot: { available: true, models: ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5'] }
+  };
+
+  const copilotModels = modelsForAgent('copilot', sessions, caps);
+  // Live capability list is authoritative — stale/retired session models are excluded
+  assert.deepEqual(copilotModels, ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5']);
+  assert.ok(!copilotModels.includes('gpt-6.2-sol'));
+  assert.ok(!copilotModels.includes('auto-smart'));
+  assert.ok(!copilotModels.includes('composer-2'));
+  assert.ok(!copilotModels.includes('claude-opus-5-5'));
+
+  // Without capability catalog, still falls back to copilot sessions only (+ auto)
+  const copilotNoCaps = modelsForAgent('copilot', sessions, null);
+  assert.deepEqual(copilotNoCaps, ['auto', 'claude-opus-5.5', 'gpt-6.2-sol']);
+
+  // Codex uses live capability models when present, falling back to codex sessions otherwise
+  assert.deepEqual(modelsForAgent('codex', sessions, caps), ['gpt-5.3-codex']);
+  assert.deepEqual(
+    modelsForAgent('codex', sessions, {
+      ...caps,
+      codex: { available: true, models: ['gpt-6.2-sol'] }
+    }),
+    ['gpt-6.2-sol']
+  );
+  assert.deepEqual(modelsForAgent('claude', sessions, caps), ['claude-opus-5-5']);
+});
+
+test('assessArenaEligibility distinguishes all-pass, partial-pass vs PR, and nothing-to-compare', () => {
+  const exp = { verify_cmd: 'npm test' };
+  const refPass = {
+    id: 'ref',
+    variant_id: 'reference',
+    variant_label: 'Original PR #1',
+    is_reference: true,
+    status: 'done',
+    verify_exit_code: null
+  };
+  const m1Pass = {
+    id: 'r1',
+    variant_id: 'm-1',
+    variant_label: 'copilot · auto',
+    is_reference: false,
+    status: 'done',
+    verify_exit_code: 0
+  };
+  const m1Fail = { ...m1Pass, verify_exit_code: 1 };
+  const m2Fail = {
+    id: 'r2',
+    variant_id: 'm-2',
+    variant_label: 'copilot · claude-sonnet-5.5',
+    is_reference: false,
+    status: 'failed',
+    verify_exit_code: 1
+  };
+
+  // All candidate runs fail -> only Original passes, nothing to compare
+  const allCandFail = assessArenaEligibility([refPass, m1Fail, m2Fail], exp);
+  assert.equal(allCandFail.canComparePassing, false);
+  assert.equal(allCandFail.canComparePartial, false);
+  assert.equal(allCandFail.passing.length, 1);
+  assert.equal(allCandFail.failed.length, 2);
+  assert.match(allCandFail.skipReason, /All candidate runs failed/);
+
+  // 1 candidate passes, 1 fails, Original passes -> partial pass eligible vs PR
+  const partial = assessArenaEligibility([refPass, m1Pass, m2Fail], exp);
+  assert.equal(partial.canComparePassing, true);
+  assert.equal(partial.allPassed, false);
+  assert.equal(partial.canComparePartial, true);
+  assert.deepEqual(
+    partial.passing.map((r) => r.id),
+    ['ref', 'r1']
+  );
+  assert.match(partial.skipReason, /1 run failed/);
+  assert.match(partial.skipReason, /Original PR/);
+
+  // All pass -> full eligibility
+  const allOk = assessArenaEligibility([refPass, m1Pass], exp);
+  assert.equal(allOk.allPassed, true);
+  assert.equal(allOk.canComparePartial, false);
+  assert.equal(allOk.skipReason, '');
+});
+
+test('live activity stream tails latest entry and preserves manual scroll position', () => {
+  assert.equal(isNearBottom(null), false);
+  assert.equal(isNearBottom({ scrollHeight: 460, scrollTop: 0, clientHeight: 460 }), true);
+  assert.equal(isNearBottom({ scrollHeight: 1500, scrollTop: 1000, clientHeight: 460 }), true);
+  assert.equal(isNearBottom({ scrollHeight: 1500, scrollTop: 200, clientHeight: 460 }), false);
+
+  // Fresh open / run switch / filter change on live run -> tail bottom
+  assert.deepEqual(resolveActivityScroll({ prevList: null, sameList: false, isLive: true }), {
+    stickToBottom: true,
+    scrollTop: null
+  });
+  // Fresh open on completed run -> start at top
+  assert.deepEqual(resolveActivityScroll({ prevList: null, sameList: false, isLive: false }), {
+    stickToBottom: false,
+    scrollTop: null
+  });
+  // Background re-render while tailing live run -> keep pinned to bottom
+  assert.deepEqual(
+    resolveActivityScroll({
+      prevList: { scrollHeight: 2000, scrollTop: 1540, clientHeight: 460 },
+      sameList: true,
+      isLive: true
+    }),
+    { stickToBottom: true, scrollTop: null }
+  );
+  // Background re-render after user scrolled up -> preserve scroll offset instead of jumping to top
+  assert.deepEqual(
+    resolveActivityScroll({
+      prevList: { scrollHeight: 2000, scrollTop: 320, clientHeight: 460 },
+      sameList: true,
+      isLive: true
+    }),
+    { stickToBottom: false, scrollTop: 320 }
+  );
+  // Switching run/filter on live run ignores previous list's scrollTop and tails bottom
+  assert.deepEqual(
+    resolveActivityScroll({
+      prevList: { scrollHeight: 2000, scrollTop: 320, clientHeight: 460 },
+      sameList: false,
+      isLive: true
+    }),
+    { stickToBottom: true, scrollTop: null }
+  );
+});
+
+test('buildVerifyScriptOptions formats monorepo scripts, prioritizes PR-touched workspaces, and filters via combo', () => {
+  const scripts = [
+    {
+      name: 'pw:ci',
+      command: 'playwright test',
+      runCmd: 'pnpm pw:ci',
+      workspace: '',
+      workspacePath: '',
+      packageName: 'portal-mono',
+      isPlaywright: true,
+      isTest: true
+    },
+    {
+      name: 'test',
+      command: 'vitest run',
+      runCmd: 'pnpm --filter @portal/api run test',
+      workspace: '@portal/api',
+      workspacePath: 'apps/api',
+      packageName: '@portal/api',
+      isPlaywright: false,
+      isTest: true
+    },
+    {
+      name: 'unit-tests',
+      command: 'vitest run',
+      runCmd: 'pnpm --filter @portal/web run unit-tests',
+      workspace: '@portal/web',
+      workspacePath: 'apps/web',
+      packageName: '@portal/web',
+      isPlaywright: false,
+      isTest: true
+    }
+  ];
+
+  // PR touching apps/web floats @portal/web scripts to top with PR badge
+  const opts = buildVerifyScriptOptions(scripts, {
+    changedFiles: ['apps/web/src/components/Squircle.tsx']
+  });
+  assert.equal(opts[0].value, 'pnpm --filter @portal/web run unit-tests');
+  assert.equal(opts[0].sub, 'PR · apps/web · vitest run');
+  assert.equal(opts[1].value, 'pnpm pw:ci');
+  assert.equal(opts[1].sub, 'PW · root · playwright test');
+
+  // Filtering via combo matches workspace path, package name, script name, or underlying tool
+  const filtered = buildComboEntries(opts, {
+    query: 'web vitest',
+    searchable: true,
+    allowCustom: true
+  });
+  assert.equal(filtered[0].value, 'pnpm --filter @portal/web run unit-tests');
+  assert.equal(filtered[1].isCustomAction, true);
+});
+
+test('selectExperimentRange handles Shift range, Cmd/Ctrl toggle, and rectsIntersect marquee hit-testing', () => {
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+
+  // Shift+click forward from anchor selects inclusive range and preserves anchor
+  const r1 = selectExperimentRange(ids, {
+    currentIds: [],
+    anchorId: 'b',
+    targetId: 'd',
+    shiftKey: true
+  });
+  assert.deepEqual([...r1.selectedIds], ['b', 'c', 'd']);
+  assert.equal(r1.anchorId, 'b');
+
+  // Subsequent Shift+click backward adjusts range around same anchor
+  const r2 = selectExperimentRange(ids, {
+    currentIds: r1.selectedIds,
+    anchorId: r1.anchorId,
+    targetId: 'a',
+    shiftKey: true
+  });
+  assert.deepEqual([...r2.selectedIds], ['a', 'b']);
+  assert.equal(r2.anchorId, 'b');
+
+  // Cmd/Ctrl+click from single-view seeds anchor and toggles target
+  const r3 = selectExperimentRange(ids, {
+    currentIds: [],
+    anchorId: 'a',
+    targetId: 'd',
+    toggleKey: true
+  });
+  assert.deepEqual([...r3.selectedIds], ['a', 'd']);
+  assert.equal(r3.anchorId, 'd');
+
+  // Cmd/Ctrl+click again removes target
+  const r4 = selectExperimentRange(ids, {
+    currentIds: r3.selectedIds,
+    anchorId: r3.anchorId,
+    targetId: 'd',
+    toggleKey: true
+  });
+  assert.deepEqual([...r4.selectedIds], ['a']);
+
+  // Plain click clears multi-select and moves anchor
+  const r5 = selectExperimentRange(ids, {
+    currentIds: r1.selectedIds,
+    anchorId: r1.anchorId,
+    targetId: 'e'
+  });
+  assert.equal(r5.selectedIds.size, 0);
+  assert.equal(r5.anchorId, 'e');
+
+  // Marquee intersection
+  const box = { left: 10, top: 10, right: 100, bottom: 100 };
+  assert.equal(rectsIntersect(box, { left: 50, top: 50, right: 120, bottom: 120 }), true);
+  assert.equal(rectsIntersect(box, { left: 100, top: 100, right: 140, bottom: 140 }), true);
+  assert.equal(rectsIntersect(box, { left: 101, top: 10, right: 140, bottom: 100 }), false);
 });

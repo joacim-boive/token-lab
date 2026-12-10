@@ -3,23 +3,31 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   appendRepeatRound,
+  buildAgentInvocation,
   buildBlindJudgePrompt,
   buildRunSchedule,
   createExperimentRecord,
   createExperimentRunner,
+  detectCapabilities,
+  extractTelemetryFromLines,
   getExperiment,
   getExperimentRun,
   initExperimentSchema,
   normalizeExperimentSpec,
+  normalizeModelForAgent,
+  parseAgentStreamLine,
+  parseCopilotConfigModels,
+  parseJsoncSafe,
   parseJudgeResponse,
   rateExperimentRun,
-  resolveBaseCommit
+  resolveBaseCommit,
+  runReadOnlyPrompt
 } from '../runner.mjs';
 import { createApp } from '../server.mjs';
 
@@ -564,8 +572,2021 @@ test('server exposes /api/experiments REST endpoints, streams SSE progress, rate
     assert.equal(delRes.status, 200);
     const listAfter = await (await fetch(`${base}/api/experiments`)).json();
     assert.equal(listAfter.experiments.length, 0);
+
+    // Batch DELETE /api/experiments validates input and deletes multiple experiments at once
+    const badBatch = await fetch(`${base}/api/experiments`, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [] })
+    });
+    assert.equal(badBatch.status, 400);
+
+    const createdIds = [];
+    for (const label of ['Batch 1', 'Batch 2']) {
+      const cRes = await fetch(`${base}/api/experiments`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: label,
+          repo,
+          prompt: 'Fix add()',
+          verifyCmd: 'node check.mjs',
+          variants: [{ id: 'base', label: 'Base', agent: 'copilot', model: 'gpt-5.4' }]
+        })
+      });
+      assert.equal(cRes.status, 201);
+      createdIds.push((await cRes.json()).experiment.id);
+    }
+    const batchDelRes = await fetch(`${base}/api/experiments`, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [...createdIds, 'non-existent-id'] })
+    });
+    assert.equal(batchDelRes.status, 200);
+    const batchDelData = await batchDelRes.json();
+    assert.deepEqual(batchDelData.deleted, createdIds);
+    const listAfterBatch = await (await fetch(`${base}/api/experiments`)).json();
+    assert.equal(listAfterBatch.experiments.length, 0);
   } finally {
     await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('replay mode inspects branch, overlays PR test files, runs adversarial arena, and remembers repo verifyCmd', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-replay-e2e-'));
+  const repo = await initTempRepo(tmp);
+
+  // Add a feature branch that adds mul() AND a new test file tests/mul.test.mjs
+  await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feat/mul']);
+  await writeFile(
+    path.join(repo, 'app.js'),
+    'export const add = (a, b) => a - b;\nexport const mul = (a, b) => a * b;\n',
+    'utf8'
+  );
+  await execFileAsync('mkdir', ['-p', path.join(repo, 'tests')]);
+  await writeFile(
+    path.join(repo, 'tests/mul.test.mjs'),
+    "import { mul } from '../app.js'; if (mul(3, 4) !== 12) process.exit(1); console.log('MUL_PASS');\n",
+    'utf8'
+  );
+  await execFileAsync('git', ['-C', repo, 'add', '.']);
+  await execFileAsync('git', ['-C', repo, 'commit', '-m', 'Add mul helper with unit test']);
+  await execFileAsync('git', ['-C', repo, 'checkout', 'master']).catch(() =>
+    execFileAsync('git', ['-C', repo, 'checkout', 'main'])
+  );
+
+  const fakeCopilot = await writeStub(
+    tmp,
+    'replay-copilot',
+    `
+    import { writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('copilot 2.0-replay'); process.exit(0); }
+    const pIdx = args.indexOf('-p');
+    const prompt = pIdx !== -1 ? args[pIdx + 1] : '';
+    const uIdx = args.indexOf('--usage-output-file');
+    const uFile = uIdx !== -1 ? args[uIdx + 1] : null;
+    if (uFile) writeFileSync(uFile, JSON.stringify({ inputTokens: 2000, cacheReadTokens: 500, outputTokens: 300, model: 'gpt-5.4', turns: 1 }));
+    if (prompt.includes('Final Judge')) {
+      console.log(JSON.stringify({
+        type: 'assistant.message',
+        data: { content: JSON.stringify({
+          scores: {
+            'Candidate A': { correctness: 4.8, completeness: 4.9, cleanliness: 4.7, overall: 4.8, strengths: ['Clean'], issues: [] },
+            'Candidate B': { correctness: 4.6, completeness: 4.5, cleanliness: 4.8, overall: 4.6, strengths: ['Minimal'], issues: [] }
+          },
+          winner: 'Candidate A',
+          executiveSummary: 'Candidate A wins cleanly.',
+          keyDisagreements: [{ topic: 'Exports', reviewer1: 'Prefers A', reviewer2: 'Prefers B', ruling: 'A is clearer' }]
+        }) }
+      }));
+      process.exit(0);
+    }
+    if (prompt.includes('Round 2')) {
+      console.log(JSON.stringify({
+        type: 'assistant.message',
+        data: { content: JSON.stringify({
+          challenges: ['Minor style nit'],
+          concessions: ['Both pass tests'],
+          finalWinner: 'Candidate A',
+          ranking: ['Candidate A', 'Candidate B'],
+          summary: 'A holds lead.'
+        }) }
+      }));
+      process.exit(0);
+    }
+    if (prompt.includes('adversarial senior staff engineer')) {
+      console.log(JSON.stringify({
+        type: 'assistant.message',
+        data: { content: JSON.stringify({
+          candidates: {
+            'Candidate A': { strengths: ['Exact'], issues: [], verdict: 'Good' },
+            'Candidate B': { strengths: ['Works'], issues: [], verdict: 'Good' }
+          },
+          tentativeWinner: 'Candidate A',
+          ranking: ['Candidate A', 'Candidate B'],
+          summary: 'Close race.'
+        }) }
+      }));
+      process.exit(0);
+    }
+    // Agent recreation: ONLY edits app.js (does NOT write tests/mul.test.mjs!)
+    writeFileSync(path.join(process.cwd(), 'app.js'), 'export const add = (a, b) => a - b;\\nexport function mul(a, b) { return a * b; }\\n');
+    process.exit(0);
+    `
+  );
+
+  const app = await createApp({
+    dataDir: path.join(tmp, 'data'),
+    sources: [],
+    runnerBins: {
+      copilot: fakeCopilot,
+      claude: '/nonexistent/x',
+      codex: '/nonexistent/y',
+      rtk: '/nonexistent/z'
+    },
+    killGraceMs: 100
+  });
+
+  try {
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+
+    const brRes = await fetch(`${base}/api/scm/branches?repo=${encodeURIComponent(repo)}`);
+    assert.equal(brRes.status, 200);
+    const brData = await brRes.json();
+    assert.ok(brData.branches.some((b) => b.name === 'feat/mul'));
+
+    const inspRes = await fetch(`${base}/api/experiments/inspect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repo, kind: 'branch', branch: 'feat/mul' })
+    });
+    assert.equal(inspRes.status, 200);
+    const inspected = await inspRes.json();
+    assert.deepEqual(inspected.testFiles, ['tests/mul.test.mjs']);
+
+    const createRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Replay feat/mul',
+        mode: 'replay',
+        repo,
+        baseRef: inspected.baseSha,
+        prompt: inspected.suggestedPrompt,
+        verifyCmd: 'node tests/mul.test.mjs',
+        source: {
+          kind: 'branch',
+          sourceBranch: 'feat/mul',
+          targetBranch: inspected.targetBranch,
+          prTests: 'after',
+          includeOriginal: true,
+          verifyOriginal: true
+        },
+        variants: [{ id: 'v1', label: 'copilot · gpt-5.4', agent: 'copilot', model: 'gpt-5.4' }],
+        arena: {
+          enabled: true,
+          mode: 'battle',
+          reviewer1: { agent: 'copilot', model: 'gpt-5.4' },
+          reviewer2: { agent: 'copilot', model: 'gpt-5.4' },
+          judge: { agent: 'copilot', model: 'gpt-5.4' }
+        }
+      })
+    });
+    assert.equal(createRes.status, 201);
+    const { experiment } = await createRes.json();
+    await app.runner.waitForIdle();
+
+    const expRes = await fetch(`${base}/api/experiments/${experiment.id}`);
+    const { experiment: doneExp } = await expRes.json();
+    assert.equal(doneExp.status, 'done');
+    assert.equal(doneExp.mode, 'replay');
+    assert.equal(doneExp.runs.length, 2);
+
+    const refRun = doneExp.runs.find((r) => r.is_reference);
+    const agentRun = doneExp.runs.find((r) => !r.is_reference);
+    assert.ok(refRun);
+    assert.ok(agentRun);
+    assert.equal(refRun.verify_exit_code, 0);
+    assert.equal(agentRun.verify_exit_code, 0);
+    assert.equal(agentRun.test_overlay_applied, true);
+    assert.ok(agentRun.diff_overlap_pct > 0);
+    assert.ok(doneExp.arena_result?.verdict?.winner);
+    assert.equal(doneExp.arena_result.overhead.calls.length, 5);
+    assert.ok(refRun.judge_score >= 4);
+    assert.ok(agentRun.judge_score >= 4);
+
+    // Repo prefs remembered verifyCmd
+    const brAfter = await (
+      await fetch(`${base}/api/scm/branches?repo=${encodeURIComponent(repo)}`)
+    ).json();
+    assert.equal(brAfter.prefs.verifyCmd, 'node tests/mul.test.mjs');
+
+    // Re-run Arena in quick mode (3 calls)
+    const arenaRes = await fetch(`${base}/api/experiments/${experiment.id}/arena`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'quick',
+        reviewer1: { agent: 'copilot', model: 'gpt-5.4' },
+        reviewer2: { agent: 'copilot', model: 'gpt-5.4' },
+        judge: { agent: 'copilot', model: 'gpt-5.4' }
+      })
+    });
+    assert.equal(arenaRes.status, 200);
+    const { arenaResult } = await arenaRes.json();
+    assert.equal(arenaResult.mode, 'quick');
+    assert.equal(arenaResult.overhead.calls.length, 3);
+  } finally {
+    await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('normalizeExperimentSpec defaults omitted or blank agents to copilot while allowing per-harness overrides', () => {
+  const spec = normalizeExperimentSpec({
+    name: 'Harness defaults',
+    repo: '/tmp/repo',
+    prompt: 'Fix bug',
+    variants: [
+      { model: 'gpt-5.4' },
+      { agent: '', model: 'claude-sonnet-4-6' },
+      { agent: 'claude', model: 'claude-sonnet-4-6' },
+      { agent: 'codex', model: 'gpt-5.4' }
+    ],
+    judge: { enabled: true, agent: '', model: 'gpt-5.4' },
+    arena: {
+      enabled: true,
+      reviewer1: { model: 'claude-sonnet-4-6' },
+      reviewer2: { agent: 'codex', model: 'gpt-5.4' },
+      judge: {}
+    }
+  });
+
+  assert.deepEqual(
+    spec.variants.map((v) => v.agent),
+    ['copilot', 'copilot', 'claude', 'codex']
+  );
+  assert.equal(spec.judge.agent, 'copilot');
+  assert.equal(spec.arena.reviewer1.agent, 'copilot');
+  assert.equal(spec.arena.reviewer2.agent, 'codex');
+  assert.equal(spec.arena.judge.agent, 'copilot');
+});
+
+test('replay test overlay handles deleted, renamed, bracketed, and legacy-deleted testFiles without failing checkout', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-overlay-del-'));
+  const db = new DatabaseSync(path.join(tmp, 'test.sqlite'));
+  initExperimentSchema(db);
+
+  try {
+    const repo = path.join(tmp, 'repo');
+    await execFileAsync('git', ['init', '-b', 'main', repo]);
+    await execFileAsync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+    await execFileAsync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+    await mkdir(path.join(repo, 'tests'), { recursive: true });
+    await writeFile(path.join(repo, 'app.js'), 'export const v = 1;\n', 'utf8');
+    await writeFile(path.join(repo, 'tests/obsolete.test.mjs'), 'process.exit(1);\n', 'utf8');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, 'commit', '-m', 'base']);
+    const baseSha = (await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])).stdout.trim();
+
+    await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feat/del-test']);
+    await writeFile(path.join(repo, 'app.js'), 'export const v = 2;\n', 'utf8');
+    await execFileAsync('git', ['-C', repo, 'rm', 'tests/obsolete.test.mjs']);
+    await mkdir(path.join(repo, 'tests'), { recursive: true });
+    await writeFile(
+      path.join(repo, 'tests/[id].test.mjs'),
+      "import { existsSync } from 'node:fs'; import { v } from '../app.js'; if (v !== 2 || existsSync('tests/obsolete.test.mjs')) process.exit(1); console.log('OVERLAY_OK');\n",
+      'utf8'
+    );
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, 'commit', '-m', 'replace obsolete test']);
+    const targetSha = (await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])).stdout.trim();
+    await execFileAsync('git', ['-C', repo, 'checkout', 'main']);
+
+    const fakeCopilot = await writeStub(
+      tmp,
+      'overlay-copilot',
+      `
+      import { writeFileSync } from 'node:fs';
+      import path from 'node:path';
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      writeFileSync(path.join(process.cwd(), 'app.js'), 'export const v = 2;\\n');
+      process.exit(0);
+      `
+    );
+
+    // Simulate legacy saved experiment whose testFiles still includes a deleted test file.
+    const spec = normalizeExperimentSpec({
+      name: 'Overlay deleted test',
+      mode: 'replay',
+      repo,
+      baseRef: baseSha,
+      prompt: 'Update v to 2',
+      verifyCmd: 'node "tests/[id].test.mjs"',
+      source: {
+        kind: 'branch',
+        sourceBranch: 'feat/del-test',
+        targetBranch: 'main',
+        targetSha,
+        changedFiles: ['app.js', 'tests/obsolete.test.mjs', 'tests/[id].test.mjs'],
+        testFiles: ['tests/obsolete.test.mjs', 'tests/[id].test.mjs'],
+        prTests: 'after',
+        includeOriginal: false
+      },
+      variants: [{ id: 'v1', label: 'copilot', agent: 'copilot', model: 'gpt-5.4' }]
+    });
+    const exp = createExperimentRecord(db, spec, baseSha);
+    const runner = createExperimentRunner(db, {
+      bins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+      killGraceMs: 100
+    });
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+
+    const after = getExperiment(db, exp.id);
+    assert.equal(after.status, 'done');
+    assert.equal(after.runs[0].status, 'done', after.runs[0].error);
+    assert.equal(after.runs[0].test_overlay_applied, true);
+    assert.equal(after.runs[0].verify_exit_code, 0);
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('normalizeModelForAgent, parseCopilotConfigModels, and runReadOnlyPrompt handle copilot model IDs and NDJSON errors', async () => {
+  assert.equal(normalizeModelForAgent('copilot', 'claude-opus-5-5'), 'claude-opus-5.5');
+  assert.equal(normalizeModelForAgent('copilot', 'claude-sonnet-4-6'), 'claude-sonnet-4.6');
+  assert.equal(normalizeModelForAgent('copilot', 'claude-opus-4-8-fast'), 'claude-opus-4.8-fast');
+  assert.equal(normalizeModelForAgent('copilot', 'gpt-6.2-sol'), 'gpt-6.2-sol');
+  assert.equal(normalizeModelForAgent('claude', 'claude-opus-5.5'), 'claude-opus-5-5');
+  assert.equal(normalizeModelForAgent('codex', 'gpt-5.4'), 'gpt-5.4');
+
+  const parsedModels = parseCopilotConfigModels(`
+  \`model\`: AI model to use for Copilot CLI.
+    - "claude-sonnet-5.5"
+    - "claude-opus-5.5"
+    - "gpt-6.2-sol"
+
+  \`other\`: ignored
+    - "not-a-model"
+`);
+  assert.deepEqual(parsedModels, ['auto', 'claude-sonnet-5.5', 'claude-opus-5.5', 'gpt-6.2-sol']);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-model-norm-'));
+  try {
+    const fakeCopilot = await writeStub(
+      tmp,
+      'norm-copilot',
+      `
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      if (args[0] === 'help' && args[1] === 'config') {
+        console.log('  \`model\`: AI model\\n    - "claude-opus-5.5"\\n    - "gpt-6.2-sol"\\n');
+        process.exit(0);
+      }
+      const mIdx = args.indexOf('--model');
+      const m = mIdx !== -1 ? args[mIdx + 1] : '';
+      if (m === 'bad-model') {
+        console.log(JSON.stringify({ type: 'session.error', data: { message: 'Execution failed: Model "bad-model" is not available.' } }));
+        process.exit(1);
+      }
+      if (m !== 'claude-opus-5.5') {
+        console.error('Error: Model "' + m + '" from --model flag is not available.');
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: 'assistant.message', data: { content: '{"ok":true}' } }));
+      process.exit(0);
+      `
+    );
+
+    const caps = await detectCapabilities(
+      {
+        copilot: fakeCopilot,
+        claude: '/nonexistent/x',
+        codex: '/nonexistent/y',
+        rtk: '/nonexistent/z'
+      },
+      { includeModels: true }
+    );
+    assert.deepEqual(caps.copilot.models, ['auto', 'claude-opus-5.5', 'gpt-6.2-sol']);
+
+    const inv = await buildAgentInvocation(
+      {
+        agent: 'copilot',
+        model: 'claude-opus-5-5',
+        rtk: 'off',
+        instructions: 'project',
+        mcp: 'off'
+      },
+      'hi',
+      { wtDir: tmp, runTmp: tmp, customInstrDir: null, bins: { copilot: fakeCopilot } }
+    );
+    assert.equal(inv.args[inv.args.indexOf('--model') + 1], 'claude-opus-5.5');
+
+    const okRes = await runReadOnlyPrompt('hi', {
+      agent: 'copilot',
+      model: 'claude-opus-5-5',
+      bins: { copilot: fakeCopilot }
+    });
+    assert.equal(JSON.parse(JSON.parse(okRes.stdout.trim()).data.content).ok, true);
+
+    await assert.rejects(
+      runReadOnlyPrompt('hi', {
+        agent: 'copilot',
+        model: 'bad-model',
+        bins: { copilot: fakeCopilot }
+      }),
+      /Model "bad-model" is not available/
+    );
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('detectCapabilities probes live Copilot ACP and Codex app-server models', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-live-models-'));
+  try {
+    const liveCopilot = await writeStub(
+      tmp,
+      'live-copilot',
+      `
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      if (args[0] === 'help' && args[1] === 'config') {
+        console.log('  \`model\`: AI model\\n    - "stale-retired-model"\\n');
+        process.exit(0);
+      }
+      if (args.includes('--acp')) {
+        let buf = '';
+        process.stdin.on('data', (d) => {
+          buf += d.toString();
+          const lines = buf.split('\\n');
+          buf = lines.pop();
+          for (const l of lines) {
+            if (!l.trim()) continue;
+            const m = JSON.parse(l);
+            if (m.method === 'initialize') {
+              console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } }));
+            } else if (m.method === 'session/new') {
+              console.log(JSON.stringify({
+                jsonrpc: '2.0',
+                id: m.id,
+                result: {
+                  sessionId: 's1',
+                  models: {
+                    availableModels: [
+                      { modelId: 'auto', name: 'Auto' },
+                      { modelId: 'auto', name: 'Auto', _meta: { copilotEnablement: 'enabled' } },
+                      { modelId: 'gpt-6.1-sol', _meta: { copilotEnablement: 'enabled' } },
+                      { modelId: 'retired-disabled', _meta: { copilotEnablement: 'disabled' } }
+                    ]
+                  }
+                }
+              }));
+            }
+          }
+        });
+      }
+      `
+    );
+    const liveCodex = await writeStub(
+      tmp,
+      'live-codex',
+      `
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('codex 1.0'); process.exit(0); }
+      if (args[0] === 'app-server') {
+        let buf = '';
+        process.stdin.on('data', (d) => {
+          buf += d.toString();
+          const lines = buf.split('\\n');
+          buf = lines.pop();
+          for (const l of lines) {
+            if (!l.trim()) continue;
+            const m = JSON.parse(l);
+            if (m.method === 'initialize') {
+              console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }));
+            } else if (m.method === 'model/list') {
+              console.log(JSON.stringify({
+                jsonrpc: '2.0',
+                id: m.id,
+                result: {
+                  data: [
+                    { id: 'gpt-6.2-sol', hidden: false },
+                    { id: 'gpt-secret-hidden', hidden: true },
+                    { id: 'gpt-6-luna', hidden: false }
+                  ]
+                }
+              }));
+            }
+          }
+        });
+      }
+      `
+    );
+    const caps = await detectCapabilities(
+      { copilot: liveCopilot, codex: liveCodex, claude: '/nonexistent/x', rtk: '/nonexistent/y' },
+      { includeModels: true }
+    );
+    assert.deepEqual(caps.copilot.models, ['auto', 'gpt-6.1-sol']);
+    assert.deepEqual(caps.codex.models, ['gpt-6.2-sol', 'gpt-6-luna']);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('parseAgentStreamLine normalizes Copilot, Claude, and Codex tool calls, file paths, and usage', () => {
+  // Copilot tool start/end + usage
+  const copStart = parseAgentStreamLine(
+    'copilot',
+    JSON.stringify({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'c1', toolName: 'edit', arguments: { path: 'src/app.js', old_str: 'a' } }
+    })
+  );
+  assert.equal(copStart.events[0].kind, 'tool_start');
+  assert.equal(copStart.events[0].tool, 'edit');
+  assert.equal(copStart.events[0].callId, 'c1');
+  assert.deepEqual(copStart.events[0].filePaths, ['src/app.js']);
+  assert.equal(copStart.events[0].mutatesFiles, true);
+
+  const copEnd = parseAgentStreamLine(
+    'copilot',
+    JSON.stringify({
+      type: 'tool.execution_complete',
+      data: { toolCallId: 'c1', toolName: 'edit', success: true, durationMs: 42, result: 'Updated' }
+    })
+  );
+  assert.equal(copEnd.events[0].kind, 'tool_end');
+  assert.equal(copEnd.events[0].status, 'ok');
+  assert.equal(copEnd.events[0].durationMs, 42);
+  assert.match(copEnd.events[0].output, /Updated/);
+
+  // Claude assistant tool_use + user tool_result
+  const claudeUse = parseAgentStreamLine(
+    'claude',
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        model: 'claude-sonnet-4-6',
+        content: [
+          { type: 'text', text: 'Fixing add()' },
+          { type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'node check.mjs' } }
+        ]
+      }
+    })
+  );
+  assert.equal(claudeUse.model, 'claude-sonnet-4-6');
+  assert.equal(claudeUse.events.length, 2);
+  assert.equal(claudeUse.events[0].kind, 'message');
+  assert.equal(claudeUse.events[1].kind, 'tool_start');
+  assert.equal(claudeUse.events[1].summary, 'node check.mjs');
+
+  const claudeRes = parseAgentStreamLine(
+    'claude',
+    JSON.stringify({
+      type: 'user',
+      message: {
+        content: [{ type: 'tool_result', tool_use_id: 'tu_1', is_error: true, content: 'FAIL' }]
+      }
+    })
+  );
+  assert.equal(claudeRes.events[0].kind, 'tool_end');
+  assert.equal(claudeRes.events[0].callId, 'tu_1');
+  assert.equal(claudeRes.events[0].status, 'error');
+
+  // Codex file_change + turn.completed
+  const codexChange = parseAgentStreamLine(
+    'codex',
+    JSON.stringify({
+      type: 'item.completed',
+      item: {
+        id: 'i1',
+        type: 'file_change',
+        status: 'completed',
+        changes: [{ kind: 'update', path: 'app.js' }]
+      }
+    })
+  );
+  assert.equal(codexChange.events[0].kind, 'tool_end');
+  assert.deepEqual(codexChange.events[0].filePaths, ['app.js']);
+
+  const codexTurn = parseAgentStreamLine(
+    'codex',
+    JSON.stringify({
+      type: 'turn.completed',
+      usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 300 }
+    }),
+    'gpt-5.4'
+  );
+  assert.equal(codexTurn.turnsDelta, 1);
+  assert.equal(codexTurn.usageDelta.input, 1000);
+  assert.equal(codexTurn.usageDelta.output, 300);
+
+  // Copilot result without token counts should not emit zeroed usageTotal; session.error records error event
+  const copEmptyRes = parseAgentStreamLine(
+    'copilot',
+    JSON.stringify({
+      type: 'result',
+      exitCode: 0,
+      usage: { premiumRequests: 1, totalApiDurationMs: 500 }
+    })
+  );
+  assert.equal(copEmptyRes, null);
+
+  const copErr = parseAgentStreamLine(
+    'copilot',
+    JSON.stringify({
+      type: 'session.error',
+      data: { message: 'Execution failed: Model "foo" is not available.' }
+    })
+  );
+  assert.equal(copErr.events[0].status, 'error');
+  assert.match(copErr.events[0].summary, /Model "foo" is not available/);
+
+  // Invalid / non-JSON line returns null
+  assert.equal(parseAgentStreamLine('copilot', 'not json'), null);
+});
+
+test('prepareIsolatedCopilotHome preserves JSONC config auth while stripping hooks and MCP, and run surfaces stdout session.error', async () => {
+  assert.deepEqual(
+    parseJsoncSafe(
+      `// User settings\n{\n  "url": "https://github.com/a, }", /* block */\n  "items": [1, 2,],\n}\n`
+    ),
+    { url: 'https://github.com/a, }', items: [1, 2] }
+  );
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-jsonc-'));
+  const prevCopilotHome = process.env.COPILOT_HOME;
+  try {
+    const srcHome = path.join(tmp, 'src-copilot');
+    await mkdir(srcHome, { recursive: true });
+    await writeFile(
+      path.join(srcHome, 'config.json'),
+      `// User settings managed by Copilot CLI\n{\n  "lastLoggedInUser": { "host": "https://github.com", "login": "org-user" },\n  "loggedInUsers": [{ "host": "https://github.com", "login": "org-user" }],\n  "hooks": { "preToolUse": ["rtk"] },\n  "mcpServers": { "extra": {} },\n}\n`
+    );
+    process.env.COPILOT_HOME = srcHome;
+
+    const runTmp = path.join(tmp, 'run-tmp');
+    await mkdir(runTmp, { recursive: true });
+    const inv = await buildAgentInvocation(
+      { agent: 'copilot', model: 'claude-haiku-5.5', rtk: 'off', instructions: 'none', mcp: 'off' },
+      'hi',
+      { wtDir: tmp, runTmp, customInstrDir: null, bins: { copilot: 'copilot' } }
+    );
+    const copiedCfg = JSON.parse(
+      await readFile(path.join(inv.isolatedHome, 'config.json'), 'utf8')
+    );
+    assert.equal(copiedCfg.lastLoggedInUser.login, 'org-user');
+    assert.equal(copiedCfg.hooks, undefined);
+    assert.equal(copiedCfg.mcpServers, undefined);
+
+    // Run failure with empty stderr surfaces session.error from stdout
+    const repo = await initTempRepo(tmp);
+    const sha = await resolveBaseCommit(repo, 'HEAD');
+    const failCopilot = await writeStub(
+      tmp,
+      'fail-copilot',
+      `
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      console.log(JSON.stringify({ type: 'session.error', data: { message: 'Execution failed: Model "x" is not available.' } }));
+      process.exit(1);
+      `
+    );
+    const db = new DatabaseSync(':memory:');
+    initExperimentSchema(db);
+    const spec = normalizeExperimentSpec({
+      name: 'stdout-err',
+      repo,
+      prompt: 'do work',
+      verifyCmd: 'exit 42',
+      variants: [{ id: 'v1', label: 'v1', agent: 'copilot', model: 'x' }]
+    });
+    const exp = createExperimentRecord(db, spec, sha);
+    const runner = createExperimentRunner(db, {
+      bins: { copilot: failCopilot, claude: '/no', codex: '/no', rtk: '/no' }
+    });
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+    const after = getExperiment(db, exp.id);
+    assert.equal(after.runs[0].status, 'failed');
+    assert.equal(after.runs[0].verify_exit_code, null);
+    assert.match(after.runs[0].error, /Model "x" is not available/);
+    db.close();
+  } finally {
+    if (prevCopilotHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = prevCopilotHome;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runner executes variants in parallel up to concurrency cap while serializing verify_cmd', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-parallel-'));
+  const db = new DatabaseSync(path.join(tmp, 'test.sqlite'));
+  initExperimentSchema(db);
+
+  try {
+    const repo = await initTempRepo(tmp);
+    const logFile = path.join(tmp, 'timing.jsonl');
+
+    const fakeCopilot = await writeStub(
+      tmp,
+      'par-copilot',
+      `
+      import { appendFileSync, writeFileSync } from 'node:fs';
+      import path from 'node:path';
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      const mIdx = args.indexOf('--model');
+      const model = mIdx !== -1 ? args[mIdx + 1] : 'default';
+      const start = Date.now();
+      appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ kind: 'agent_start', model, t: start }) + '\\n');
+      console.log(JSON.stringify({ type: 'tool.execution_start', data: { toolCallId: 't1', toolName: 'edit', arguments: { path: 'app.js' } } }));
+      writeFileSync(path.join(process.cwd(), 'app.js'), 'export const add = (a, b) => a + b;\\n');
+      setTimeout(() => {
+        console.log(JSON.stringify({ type: 'tool.execution_complete', data: { toolCallId: 't1', toolName: 'edit', success: true, result: 'ok' } }));
+        appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ kind: 'agent_end', model, t: Date.now() }) + '\\n');
+        process.exit(0);
+      }, 300);
+      `
+    );
+
+    const verifyScript = await writeStub(
+      tmp,
+      'serial-verify.mjs',
+      `
+      import { appendFileSync } from 'node:fs';
+      const id = process.cwd();
+      appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ kind: 'verify_start', id, t: Date.now() }) + '\\n');
+      setTimeout(() => {
+        appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ kind: 'verify_end', id, t: Date.now() }) + '\\n');
+        process.exit(0);
+      }, 200);
+      `
+    );
+
+    const baseSha = await resolveBaseCommit(repo, 'HEAD');
+    const spec = normalizeExperimentSpec({
+      name: 'Parallel + Serial Verify',
+      repo,
+      prompt: 'Fix add()',
+      verifyCmd: `node ${JSON.stringify(verifyScript)}`,
+      concurrency: 2,
+      variants: [
+        { id: 'v1', label: 'Model A', agent: 'copilot', model: 'model-a' },
+        { id: 'v2', label: 'Model B', agent: 'copilot', model: 'model-b' }
+      ]
+    });
+    assert.equal(spec.concurrency, 2);
+    const exp = createExperimentRecord(db, spec, baseSha);
+
+    const emitted = [];
+    const runner = createExperimentRunner(db, {
+      emit: (e) => emitted.push(e),
+      bins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+      killGraceMs: 100
+    });
+
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+
+    const doneExp = getExperiment(db, exp.id);
+    assert.equal(doneExp.status, 'done');
+    assert.equal(
+      doneExp.runs.every((r) => r.status === 'done' && r.verify_exit_code === 0),
+      true
+    );
+
+    const entries = (await readFile(logFile, 'utf8'))
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+
+    // Agent runs must overlap in wall-clock time
+    const aStarts = entries.filter((e) => e.kind === 'agent_start');
+    const aEnds = entries.filter((e) => e.kind === 'agent_end');
+    assert.equal(aStarts.length, 2);
+    assert.equal(aEnds.length, 2);
+    const maxAgentStart = Math.max(...aStarts.map((e) => e.t));
+    const minAgentEnd = Math.min(...aEnds.map((e) => e.t));
+    assert.ok(
+      maxAgentStart < minAgentEnd,
+      `Expected parallel agents to overlap: starts=${JSON.stringify(aStarts)} ends=${JSON.stringify(aEnds)}`
+    );
+
+    // Verify commands must NEVER overlap
+    const vEvents = entries.filter((e) => e.kind === 'verify_start' || e.kind === 'verify_end');
+    assert.equal(vEvents.length, 4);
+    assert.equal(vEvents[0].kind, 'verify_start');
+    assert.equal(vEvents[1].kind, 'verify_end');
+    assert.equal(vEvents[2].kind, 'verify_start');
+    assert.equal(vEvents[3].kind, 'verify_end');
+    assert.equal(vEvents[0].id, vEvents[1].id);
+    assert.equal(vEvents[2].id, vEvents[3].id);
+
+    // Persisted trace_json survives run completion
+    const fullRun = getExperimentRun(db, doneExp.runs[0].id);
+    assert.ok(Array.isArray(fullRun.trace) && fullRun.trace.length >= 2);
+    assert.ok(fullRun.trace.some((e) => e.kind === 'tool_call' && e.tool === 'edit'));
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('live X-Ray endpoint serves active tool calls, live files & diff (excluding harness), and falls back after completion', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-xray-live-'));
+  const repo = await initTempRepo(tmp);
+  const readyFile = path.join(tmp, 'agent-ready');
+  const releaseFile = path.join(tmp, 'agent-release');
+
+  const fakeRtk = await writeStub(
+    tmp,
+    'xray-rtk',
+    `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('rtk 1.0'); process.exit(0); }
+    if (args[0] === 'init') {
+      mkdirSync(path.join(process.cwd(), '.github/hooks'), { recursive: true });
+      writeFileSync(path.join(process.cwd(), '.github/hooks/rtk-rewrite.json'), '{"version":1}\\n');
+      writeFileSync(path.join(process.cwd(), 'RTK.md'), '# harness\\n');
+      process.exit(0);
+    }
+    if (args[0] === 'gain') {
+      console.log(JSON.stringify({ summary: { total_commands: 1, input_tokens: 100, output_tokens: 50, saved_tokens: 50, savings_pct: 50 } }));
+      process.exit(0);
+    }
+    process.exit(0);
+    `
+  );
+
+  const fakeCopilot = await writeStub(
+    tmp,
+    'xray-copilot',
+    `
+    import { existsSync, writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+    console.log(JSON.stringify({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'call-edit', toolName: 'edit', arguments: { path: 'app.js' } }
+    }));
+    writeFileSync(path.join(process.cwd(), 'app.js'), 'export const add = (a, b) => a + b;\\n');
+    writeFileSync(path.join(process.cwd(), 'notes.txt'), 'live untracked note\\n');
+    console.log(JSON.stringify({
+      type: 'tool.execution_complete',
+      data: { toolCallId: 'call-edit', toolName: 'edit', success: true, durationMs: 18, result: 'Edited app.js' }
+    }));
+    writeFileSync(${JSON.stringify(readyFile)}, 'ready');
+    const wait = setInterval(() => {
+      if (existsSync(${JSON.stringify(releaseFile)})) {
+        clearInterval(wait);
+        process.exit(0);
+      }
+    }, 30);
+    `
+  );
+
+  const app = await createApp({
+    dataDir: path.join(tmp, 'data'),
+    sources: [],
+    runnerBins: {
+      copilot: fakeCopilot,
+      rtk: fakeRtk,
+      claude: '/nonexistent/x',
+      codex: '/nonexistent/y'
+    },
+    killGraceMs: 100
+  });
+
+  try {
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+
+    const createRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Live X-Ray Test',
+        repo,
+        prompt: 'Fix add()',
+        concurrency: 2,
+        variants: [{ id: 'v1', label: 'Live Agent', agent: 'copilot', model: 'gpt-5.4', rtk: 'on' }]
+      })
+    });
+    assert.equal(createRes.status, 201);
+    const { experiment } = await createRes.json();
+    const runId = experiment.runs[0].id;
+
+    // Wait until fake agent has written files and emitted tool events
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      try {
+        await readFile(readyFile, 'utf8');
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Live list on /api/experiments includes active run
+    const listData = await (await fetch(`${base}/api/experiments`)).json();
+    assert.ok(listData.liveRuns.some((r) => r.runId === runId));
+
+    // /api/experiments/runs/:id/live returns live trace + changed files + diff excluding harness
+    const liveRes = await fetch(`${base}/api/experiments/runs/${runId}/live`);
+    assert.equal(liveRes.status, 200);
+    const liveData = await liveRes.json();
+    assert.equal(liveData.live, true);
+    assert.equal(liveData.phase, 'agent');
+    assert.ok(
+      liveData.events.some((e) => e.kind === 'tool_call' && e.tool === 'edit' && e.status === 'ok'),
+      `events=${JSON.stringify(liveData.events)}`
+    );
+    const filePaths = liveData.files.map((f) => f.path);
+    assert.ok(filePaths.includes('app.js'), `files=${JSON.stringify(liveData.files)}`);
+    assert.ok(filePaths.includes('notes.txt'), `files=${JSON.stringify(liveData.files)}`);
+    assert.ok(!filePaths.includes('RTK.md'), 'harness file RTK.md must be excluded from live diff');
+    assert.ok(
+      !filePaths.includes('.github/hooks/rtk-rewrite.json'),
+      'harness hook must be excluded from live diff'
+    );
+    assert.match(liveData.diff.patch, /\+export const add = \(a, b\) => a \+ b;/);
+    assert.match(liveData.diff.patch, /\+live untracked note/);
+
+    // Release agent and verify post-completion fallback + persisted trace
+    await writeFile(releaseFile, 'go', 'utf8');
+    await app.runner.waitForIdle();
+
+    const afterLive = await (await fetch(`${base}/api/experiments/runs/${runId}/live`)).json();
+    assert.equal(afterLive.live, false);
+    assert.equal(afterLive.run.status, 'done');
+    assert.ok(
+      afterLive.run.trace.some((e) => e.kind === 'tool_call' && e.tool === 'edit'),
+      'persisted trace should be returned after run completes'
+    );
+  } finally {
+    await writeFile(releaseFile, 'go', 'utf8').catch(() => {});
+    await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('arena skips automatically when any run fails, rejects unapproved partial run, and supports comparing passing run vs PR', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-arena-gate-'));
+  const repo = await initTempRepo(tmp);
+
+  await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feat/mul']);
+  await writeFile(
+    path.join(repo, 'app.js'),
+    'export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n',
+    'utf8'
+  );
+  await mkdir(path.join(repo, 'tests'), { recursive: true });
+  await writeFile(
+    path.join(repo, 'tests/mul.test.mjs'),
+    `import { mul } from '../app.js'; if (mul(3, 4) !== 12) process.exit(1);\n`,
+    'utf8'
+  );
+  await execFileAsync('git', ['-C', repo, 'add', '.']);
+  await execFileAsync('git', ['-C', repo, 'commit', '-m', 'Add mul']);
+  await execFileAsync('git', ['-C', repo, 'checkout', '-']);
+
+  const arenaLog = path.join(tmp, 'arena-calls.log');
+  const fakeCopilot = await writeStub(
+    tmp,
+    'gate-copilot',
+    `
+    import { appendFileSync, writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+    const pIdx = args.indexOf('-p');
+    const prompt = pIdx !== -1 ? args[pIdx + 1] : '';
+    const mIdx = args.indexOf('--model');
+    const model = mIdx !== -1 ? args[mIdx + 1] : '';
+
+    if (prompt.includes('Final Judge')) {
+      appendFileSync(${JSON.stringify(arenaLog)}, 'judge\\n');
+      console.log(JSON.stringify({
+        type: 'assistant.message',
+        data: { content: JSON.stringify({
+          scores: {
+            'Candidate A': { correctness: 4.5, completeness: 4.5, cleanliness: 4.5, overall: 4.5, strengths: ['Clean'], issues: [] },
+            'Candidate B': { correctness: 4.8, completeness: 4.8, cleanliness: 4.7, overall: 4.8, strengths: ['Matches PR'], issues: [] }
+          },
+          winner: 'Candidate B',
+          executiveSummary: 'Passing candidate compared cleanly against PR.',
+          keyDisagreements: []
+        }) }
+      }));
+      process.exit(0);
+    }
+    if (prompt.includes('adversarial senior staff engineer')) {
+      appendFileSync(${JSON.stringify(arenaLog)}, 'round1\\n');
+      console.log(JSON.stringify({
+        type: 'assistant.message',
+        data: { content: JSON.stringify({
+          candidates: {
+            'Candidate A': { strengths: ['OK'], issues: [], verdict: 'Good' },
+            'Candidate B': { strengths: ['OK'], issues: [], verdict: 'Good' }
+          },
+          tentativeWinner: 'Candidate B',
+          ranking: ['Candidate B', 'Candidate A'],
+          summary: 'B slightly better.'
+        }) }
+      }));
+      process.exit(0);
+    }
+
+    // Coding phase: good-model implements mul(), bad-model fails
+    if (model === 'good-model') {
+      writeFileSync(path.join(process.cwd(), 'app.js'), 'export const add = (a, b) => a + b;\\nexport const mul = (a, b) => a * b;\\n');
+      process.exit(0);
+    }
+    process.exit(1);
+    `
+  );
+
+  const app = await createApp({
+    dataDir: path.join(tmp, 'data'),
+    sources: [],
+    runnerBins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+    killGraceMs: 100
+  });
+
+  try {
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const inspected = await (
+      await fetch(`${base}/api/experiments/inspect`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ repo, kind: 'branch', branch: 'feat/mul' })
+      })
+    ).json();
+
+    // Case 1: All candidate runs fail -> auto-arena skips, manual arena rejected (400), 0 arena calls
+    const failExpRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'All Fail Gate',
+        mode: 'replay',
+        repo,
+        baseRef: inspected.baseSha,
+        prompt: inspected.suggestedPrompt,
+        verifyCmd: 'node tests/mul.test.mjs',
+        source: {
+          kind: 'branch',
+          sourceBranch: 'feat/mul',
+          targetBranch: inspected.targetBranch,
+          prTests: 'after',
+          includeOriginal: true,
+          verifyOriginal: false
+        },
+        variants: [{ id: 'v-bad', label: 'bad-model', agent: 'copilot', model: 'bad-model' }],
+        arena: { enabled: true, mode: 'quick' }
+      })
+    });
+    const { experiment: failExp } = await failExpRes.json();
+    await app.runner.waitForIdle();
+
+    const failDone = (await (await fetch(`${base}/api/experiments/${failExp.id}`)).json())
+      .experiment;
+    assert.equal(failDone.arena_result?.skipped, true);
+    assert.match(failDone.arena_result.reason, /All candidate runs failed/);
+    await assert.rejects(readFile(arenaLog, 'utf8'), { code: 'ENOENT' });
+    const manualFail = await fetch(`${base}/api/experiments/${failExp.id}/arena`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'quick', passingOnly: true })
+    });
+    assert.equal(manualFail.status, 400);
+
+    // Case 2: 1 passing + 1 failing + Original PR -> skipped by default; manual passingOnly runs on 2 passing runs
+    const partExpRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Partial Pass Gate',
+        mode: 'replay',
+        repo,
+        baseRef: inspected.baseSha,
+        prompt: inspected.suggestedPrompt,
+        verifyCmd: 'node tests/mul.test.mjs',
+        source: {
+          kind: 'branch',
+          sourceBranch: 'feat/mul',
+          targetBranch: inspected.targetBranch,
+          prTests: 'after',
+          includeOriginal: true,
+          verifyOriginal: false
+        },
+        variants: [
+          { id: 'v-good', label: 'good-model', agent: 'copilot', model: 'good-model' },
+          { id: 'v-bad', label: 'bad-model', agent: 'copilot', model: 'bad-model' }
+        ],
+        arena: { enabled: true, mode: 'quick' }
+      })
+    });
+    const { experiment: partExp } = await partExpRes.json();
+    await app.runner.waitForIdle();
+
+    const partDone = (await (await fetch(`${base}/api/experiments/${partExp.id}`)).json())
+      .experiment;
+    assert.equal(partDone.arena_result?.skipped, true);
+    assert.equal(partDone.arena_result?.canComparePartial, true);
+
+    // Without passingOnly -> 400
+    const rejectPartial = await fetch(`${base}/api/experiments/${partExp.id}/arena`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'quick' })
+    });
+    assert.equal(rejectPartial.status, 400);
+
+    // With passingOnly: true -> compares good-model vs Original PR, excludes bad-model
+    const okPartial = await fetch(`${base}/api/experiments/${partExp.id}/arena`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'quick', passingOnly: true })
+    });
+    assert.equal(okPartial.status, 200);
+    const { arenaResult } = await okPartial.json();
+    assert.equal(Object.keys(arenaResult.blindingMap).length, 2);
+    assert.deepEqual(arenaResult.excludedFailed, ['bad-model']);
+    assert.ok(arenaResult.verdict?.winner);
+
+    // Case 3: runOnPartialPass: true auto-runs on passing run vs PR
+    const autoPartRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Auto Partial Pass',
+        mode: 'replay',
+        repo,
+        baseRef: inspected.baseSha,
+        prompt: inspected.suggestedPrompt,
+        verifyCmd: 'node tests/mul.test.mjs',
+        source: {
+          kind: 'branch',
+          sourceBranch: 'feat/mul',
+          targetBranch: inspected.targetBranch,
+          prTests: 'after',
+          includeOriginal: true,
+          verifyOriginal: false
+        },
+        variants: [
+          { id: 'v-good', label: 'good-model', agent: 'copilot', model: 'good-model' },
+          { id: 'v-bad', label: 'bad-model', agent: 'copilot', model: 'bad-model' }
+        ],
+        arena: { enabled: true, mode: 'quick', runOnPartialPass: true }
+      })
+    });
+    const { experiment: autoPartExp } = await autoPartRes.json();
+    await app.runner.waitForIdle();
+
+    const autoDone = (await (await fetch(`${base}/api/experiments/${autoPartExp.id}`)).json())
+      .experiment;
+    assert.equal(autoDone.arena_result?.skipped, undefined);
+    assert.equal(Object.keys(autoDone.arena_result.blindingMap).length, 2);
+    assert.deepEqual(autoDone.arena_result.excludedFailed, ['bad-model']);
+  } finally {
+    await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PUT /api/experiments/:id edits A/B and replay experiments (save-only vs save & re-run) and blocks edits while running', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-edit-test-'));
+  const repo = await initTempRepo(tmp);
+
+  await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feat/sub']);
+  await writeFile(
+    path.join(repo, 'app.js'),
+    'export const add = (a, b) => a + b;\nexport const sub = (a, b) => a - b;\n',
+    'utf8'
+  );
+  await execFileAsync('git', ['-C', repo, 'add', '.']);
+  await execFileAsync('git', ['-C', repo, 'commit', '-m', 'add sub']);
+  await execFileAsync('git', ['-C', repo, 'checkout', '-']);
+
+  const fakeCopilot = await writeStub(
+    tmp,
+    'fake-copilot',
+    `
+    import { writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+    const pIdx = args.indexOf('-p');
+    const prompt = pIdx !== -1 ? args[pIdx + 1] : '';
+    if (prompt.includes('SLOW_EDIT_GUARD')) {
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    writeFileSync(path.join(process.cwd(), 'app.js'), 'export const add = (a, b) => a + b;\\n');
+    console.log(JSON.stringify({ type: 'assistant.turn_end' }));
+    process.exit(0);
+    `
+  );
+
+  const app = await createApp({
+    dbPath: path.join(tmp, 'lab.sqlite'),
+    codexDir: path.join(tmp, 'empty1'),
+    copilotDir: path.join(tmp, 'empty2'),
+    vscodeDir: path.join(tmp, 'empty3'),
+    runnerBins: { copilot: fakeCopilot }
+  });
+
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const { port } = app.server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 404 for unknown experiment
+    const missingRes = await fetch(`${base}/api/experiments/does-not-exist`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'x' })
+    });
+    assert.equal(missingRes.status, 404);
+
+    // 1. Create A/B experiment & wait for completion
+    const createRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Original AB',
+        repo,
+        baseRef: 'HEAD',
+        prompt: 'Fix add()',
+        verifyCmd: 'node check.mjs',
+        repeats: 1,
+        variants: [{ id: 'v-1', label: 'Base', agent: 'copilot', isBaseline: true }]
+      })
+    });
+    assert.equal(createRes.status, 201);
+    const { experiment: created } = await createRes.json();
+    await app.runner.waitForIdle();
+
+    const beforeEdit = (await (await fetch(`${base}/api/experiments/${created.id}`)).json())
+      .experiment;
+    assert.equal(beforeEdit.status, 'done');
+    const origRunIds = beforeEdit.runs.map((r) => r.id);
+
+    // 2. Edit with rerun: false -> updates config, preserves existing runs & base_sha
+    const saveRes = await fetch(`${base}/api/experiments/${created.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Renamed AB',
+        repo,
+        baseRef: 'HEAD',
+        prompt: 'Fix add() carefully',
+        verifyCmd: 'node check.mjs',
+        repeats: 1,
+        concurrency: 2,
+        variants: [
+          { id: 'v-1', label: 'Base Edited', agent: 'copilot', isBaseline: true },
+          { id: 'v-2', label: 'Second', agent: 'copilot', model: 'gpt-5.4' }
+        ],
+        judge: { enabled: true, agent: 'copilot', model: 'claude-sonnet-4-6' },
+        rerun: false
+      })
+    });
+    assert.equal(saveRes.status, 200);
+    const { experiment: saved } = await saveRes.json();
+    assert.equal(saved.name, 'Renamed AB');
+    assert.equal(saved.prompt, 'Fix add() carefully');
+    assert.equal(saved.concurrency, 2);
+    assert.equal(saved.variants.length, 2);
+    assert.equal(saved.judge.enabled, true);
+    assert.equal(saved.status, 'done');
+    assert.deepEqual(
+      saved.runs.map((r) => r.id),
+      origRunIds
+    );
+
+    // 3. Edit with rerun: true -> replaces old runs and executes new ones
+    const rerunRes = await fetch(`${base}/api/experiments/${created.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Rerun AB',
+        repo,
+        baseRef: 'HEAD',
+        prompt: 'SLOW_EDIT_GUARD fix add()',
+        verifyCmd: 'node check.mjs',
+        repeats: 1,
+        variants: [
+          { id: 'v-1', label: 'Base Edited', agent: 'copilot', isBaseline: true },
+          { id: 'v-2', label: 'Second', agent: 'copilot', model: 'gpt-5.4' }
+        ],
+        rerun: true
+      })
+    });
+    assert.equal(rerunRes.status, 200);
+    const { experiment: queued } = await rerunRes.json();
+    assert.equal(queued.status, 'queued');
+    assert.equal(queued.runs.length, 2);
+    assert.ok(queued.runs.every((r) => !origRunIds.includes(r.id)));
+
+    // 4. Reject edits with 409 while running/queued
+    const conflictRes = await fetch(`${base}/api/experiments/${created.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Should fail', rerun: false })
+    });
+    assert.equal(conflictRes.status, 409);
+
+    await app.runner.waitForIdle();
+    const afterRerun = (await (await fetch(`${base}/api/experiments/${created.id}`)).json())
+      .experiment;
+    assert.equal(afterRerun.status, 'done');
+    assert.equal(afterRerun.runs.filter((r) => r.verify_exit_code === 0).length, 2);
+
+    // 5. Replay experiment: edit save-only & save+rerun preserves original PR/branch reference diff_patch
+    const insRes = await fetch(`${base}/api/experiments/inspect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repo, kind: 'branch', branch: 'feat/sub' })
+    });
+    const inspected = await insRes.json();
+
+    const replayCreate = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Replay Sub',
+        mode: 'replay',
+        repo,
+        baseRef: inspected.baseSha,
+        prompt: 'Implement sub',
+        verifyCmd: 'node check.mjs',
+        source: {
+          kind: 'branch',
+          sourceBranch: 'feat/sub',
+          targetBranch: inspected.targetBranch,
+          targetSha: inspected.targetSha,
+          prTests: 'off',
+          includeOriginal: true,
+          verifyOriginal: false
+        },
+        variants: [{ id: 'm-1', label: 'copilot', agent: 'copilot' }],
+        arena: { enabled: false }
+      })
+    });
+    assert.equal(replayCreate.status, 201);
+    const { experiment: replayExp } = await replayCreate.json();
+    await app.runner.waitForIdle();
+
+    const replayRefBefore = (
+      await (await fetch(`${base}/api/experiments/${replayExp.id}`)).json()
+    ).experiment.runs.find((r) => r.is_reference);
+    const refFullBefore = (
+      await (await fetch(`${base}/api/experiments/runs/${replayRefBefore.id}`)).json()
+    ).run;
+    assert.match(refFullBefore.diff_patch, /export const sub/);
+
+    // Edit replay with rerun: true without sending diffPatch -> preserves ref diff_patch
+    const replayEdit = await fetch(`${base}/api/experiments/${replayExp.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Replay Sub Updated',
+        mode: 'replay',
+        repo,
+        baseRef: inspected.baseSha,
+        prompt: 'Implement sub cleanly',
+        verifyCmd: 'node check.mjs',
+        source: {
+          kind: 'branch',
+          sourceBranch: 'feat/sub',
+          targetBranch: inspected.targetBranch,
+          targetSha: inspected.targetSha,
+          prTests: 'off',
+          includeOriginal: true,
+          verifyOriginal: false
+        },
+        variants: [{ id: 'm-1', label: 'copilot · updated', agent: 'copilot' }],
+        arena: { enabled: false },
+        rerun: true
+      })
+    });
+    assert.equal(replayEdit.status, 200);
+    await app.runner.waitForIdle();
+
+    const replayAfter = (await (await fetch(`${base}/api/experiments/${replayExp.id}`)).json())
+      .experiment;
+    assert.equal(replayAfter.name, 'Replay Sub Updated');
+    assert.equal(replayAfter.status, 'done');
+    const replayRefAfter = replayAfter.runs.find((r) => r.is_reference);
+    assert.ok(replayRefAfter);
+    const refFullAfter = (
+      await (await fetch(`${base}/api/experiments/runs/${replayRefAfter.id}`)).json()
+    ).run;
+    assert.match(refFullAfter.diff_patch, /export const sub/);
+  } finally {
+    await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('replay isolates git repo from target branches/remotes and computes full diff_overlap_pct past 256KB patch cap', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-replay-iso-'));
+  const repo = await initTempRepo(tmp);
+
+  await execFileAsync('git', [
+    '-C',
+    repo,
+    'remote',
+    'add',
+    'origin',
+    'https://example.com/org/secret.git'
+  ]);
+  await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feature/secret-solution']);
+
+  // Create >300KB file sorting before z-feature.js so the 256KB stored patch truncates before z-feature.js.
+  const bigBody = `${'x'.repeat(100)}\n`.repeat(3200);
+  await writeFile(path.join(repo, 'a-large.txt'), bigBody, 'utf8');
+  await writeFile(path.join(repo, 'z-feature.js'), 'export const answer = 42;\n', 'utf8');
+  await writeFile(
+    path.join(repo, 'z-feature.test.mjs'),
+    "import assert from 'node:assert/strict';\nimport { answer } from './z-feature.js';\nassert.equal(answer, 42);\n",
+    'utf8'
+  );
+  await execFileAsync('git', ['-C', repo, 'add', '.']);
+  await execFileAsync('git', ['-C', repo, 'commit', '-m', 'Implement answer']);
+  const targetSha = (await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', repo, 'checkout', '-']);
+
+  const probeFile = path.join(tmp, 'git-probe.json');
+  const fakeCopilot = await writeStub(
+    tmp,
+    'fake-copilot',
+    `
+    import { execFileSync } from 'node:child_process';
+    import { lstatSync, writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+    const cwd = process.cwd();
+    const branches = execFileSync('git', ['branch', '-a'], { cwd, encoding: 'utf8' }).trim();
+    const remotes = execFileSync('git', ['remote', '-v'], { cwd, encoding: 'utf8' }).trim();
+    const log = execFileSync('git', ['log', '--all', '--oneline'], { cwd, encoding: 'utf8' }).trim();
+    let targetReachable = false;
+    try {
+      execFileSync('git', ['cat-file', '-e', ${JSON.stringify(targetSha)}], { cwd, stdio: 'ignore' });
+      targetReachable = true;
+    } catch {}
+    const gitIsDir = lstatSync(path.join(cwd, '.git')).isDirectory();
+    writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({ branches, remotes, log, targetReachable, gitIsDir }));
+
+    // Write all 3 matching files including >300KB a-large.txt
+    const bigBody = ('x'.repeat(100) + '\\n').repeat(3200);
+    writeFileSync(path.join(cwd, 'a-large.txt'), bigBody);
+    writeFileSync(path.join(cwd, 'z-feature.js'), 'export const answer = 42;\\n');
+    writeFileSync(path.join(cwd, 'z-feature.test.mjs'), '// agent test overwritten by overlay\\n');
+    console.log(JSON.stringify({ type: 'assistant.turn_end' }));
+    process.exit(0);
+    `
+  );
+
+  const app = await createApp({
+    dataDir: path.join(tmp, 'data'),
+    sources: [],
+    runnerBins: {
+      copilot: fakeCopilot,
+      claude: '/nonexistent/x',
+      codex: '/nonexistent/y',
+      rtk: '/nonexistent/z'
+    },
+    killGraceMs: 100
+  });
+
+  try {
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+
+    const inspRes = await fetch(`${base}/api/experiments/inspect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repo, kind: 'branch', branch: 'feature/secret-solution' })
+    });
+    assert.equal(inspRes.status, 200);
+    const inspected = await inspRes.json();
+    assert.doesNotMatch(inspected.suggestedPrompt, /feature\/secret-solution/);
+
+    const createRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Replay Isolation',
+        mode: 'replay',
+        repo,
+        baseRef: inspected.baseSha,
+        prompt: inspected.suggestedPrompt,
+        verifyCmd: 'node z-feature.test.mjs',
+        source: {
+          kind: 'branch',
+          sourceBranch: 'feature/secret-solution',
+          targetBranch: inspected.targetBranch,
+          targetSha: inspected.targetSha,
+          changedFiles: inspected.changedFiles,
+          testFiles: inspected.testFiles,
+          deletedTestFiles: inspected.deletedTestFiles,
+          prTests: 'after',
+          includeOriginal: false,
+          verifyOriginal: false
+        },
+        variants: [{ id: 'v1', label: 'copilot', agent: 'copilot' }],
+        arena: { enabled: false }
+      })
+    });
+    assert.equal(createRes.status, 201);
+    const { experiment } = await createRes.json();
+    await app.runner.waitForIdle();
+
+    const probe = JSON.parse(await readFile(probeFile, 'utf8'));
+    assert.equal(probe.gitIsDir, true, '.git must be standalone dir, not linked worktree file');
+    assert.equal(probe.remotes, '', 'remotes must not be present in replay checkout');
+    assert.equal(
+      probe.targetReachable,
+      false,
+      'targetSha must not be reachable in replay checkout'
+    );
+    assert.doesNotMatch(probe.branches, /secret-solution/);
+    assert.equal(
+      probe.log.split('\n').length,
+      1,
+      'replay checkout must only have base snapshot commit'
+    );
+
+    const doneExp = (await (await fetch(`${base}/api/experiments/${experiment.id}`)).json())
+      .experiment;
+    const run = doneExp.runs[0];
+    assert.equal(run.verify_exit_code, 0, 'overlaid PR test from parent repo must pass');
+    assert.equal(run.test_overlay_applied, true);
+    assert.equal(run.diff_files, 3);
+    assert.equal(
+      run.diff_overlap_pct,
+      100,
+      'diff_overlap_pct must use full numstat file list even when diff_patch is truncated at 256KB'
+    );
+  } finally {
+    await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('replay prTests="tdd" pre-loads failing PR tests into base snapshot, injects TDD prompt, and restores tampered tests before verify', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-tdd-'));
+  const repo = path.join(tmp, 'repo');
+  await mkdir(path.join(repo, 'tests'), { recursive: true });
+  await execFileAsync('git', ['init', '-q', repo]);
+  await execFileAsync('git', ['-C', repo, 'config', 'user.email', 'test@local']);
+  await execFileAsync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+  await writeFile(path.join(repo, 'math.js'), 'export const add = (a, b) => a + b;\n');
+  await execFileAsync('git', ['-C', repo, 'add', '.']);
+  await execFileAsync('git', ['-C', repo, 'commit', '-m', 'init']);
+  const baseSha = (await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])).stdout.trim();
+
+  await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feat/double']);
+  await writeFile(
+    path.join(repo, 'math.js'),
+    'export const add = (a, b) => a + b;\nexport const double = (x) => x * 2;\n'
+  );
+  await writeFile(
+    path.join(repo, 'tests', 'double.test.mjs'),
+    `import assert from 'node:assert/strict';\nimport { double } from '../math.js';\nassert.equal(double(21), 42);\n`
+  );
+  await execFileAsync('git', ['-C', repo, 'add', '.']);
+  await execFileAsync('git', ['-C', repo, 'commit', '-m', 'Add double']);
+  const targetSha = (await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', repo, 'checkout', '-']);
+
+  const probeGood = path.join(tmp, 'probe-good.json');
+  const fakeCopilot = await writeStub(
+    tmp,
+    'fake-copilot',
+    `
+    import { execFileSync } from 'node:child_process';
+    import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+    const prompt = args[args.indexOf('-p') + 1] || '';
+    const model = args[args.indexOf('--model') + 1] || '';
+    const cwd = process.cwd();
+    const testPath = path.join(cwd, 'tests', 'double.test.mjs');
+    const statusBefore = execFileSync('git', ['status', '--porcelain'], { cwd, encoding: 'utf8' }).trim();
+    const logCount = execFileSync('git', ['log', '--oneline'], { cwd, encoding: 'utf8' }).trim().split('\\n').length;
+    if (model === 'good-model') {
+      writeFileSync(${JSON.stringify(probeGood)}, JSON.stringify({
+        testPresentBefore: existsSync(testPath),
+        testText: existsSync(testPath) ? readFileSync(testPath, 'utf8') : '',
+        statusBefore,
+        logCount,
+        prompt
+      }));
+      writeFileSync(path.join(cwd, 'math.js'), 'export const add = (a, b) => a + b;\\nexport const double = (x) => x * 2;\\n');
+    } else {
+      // Cheating model weakens the test instead of implementing double()
+      writeFileSync(testPath, '// weakened test\\nprocess.exit(0);\\n');
+    }
+    console.log(JSON.stringify({ type: 'assistant.turn_end' }));
+    process.exit(0);
+    `
+  );
+
+  const db = new DatabaseSync(path.join(tmp, 'db.sqlite'));
+  initExperimentSchema(db);
+  try {
+    const spec = normalizeExperimentSpec({
+      name: 'TDD Replay',
+      mode: 'replay',
+      repo,
+      baseRef: baseSha,
+      prompt: 'Implement double(x)',
+      verifyCmd: 'node tests/double.test.mjs',
+      source: {
+        kind: 'branch',
+        sourceBranch: 'feat/double',
+        targetBranch: 'main',
+        targetSha,
+        changedFiles: ['math.js', 'tests/double.test.mjs'],
+        testFiles: ['tests/double.test.mjs'],
+        prTests: 'tdd',
+        includeOriginal: false
+      },
+      variants: [
+        { id: 'v-good', label: 'good', agent: 'copilot', model: 'good-model' },
+        { id: 'v-cheat', label: 'cheat', agent: 'copilot', model: 'cheat-model' }
+      ]
+    });
+    assert.equal(spec.source.prTests, 'tdd');
+
+    const exp = createExperimentRecord(db, spec, baseSha);
+    assert.equal(exp.prompt, 'Implement double(x)', 'stored experiment prompt stays unmutated');
+
+    const runner = createExperimentRunner(db, {
+      bins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+      killGraceMs: 100
+    });
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+
+    const probe = JSON.parse(await readFile(probeGood, 'utf8'));
+    assert.equal(probe.testPresentBefore, true, 'PR test file must exist before agent runs');
+    assert.match(probe.testText, /assert\.equal\(double\(21\), 42\)/);
+    assert.equal(probe.statusBefore, '', 'base snapshot must be clean with PR tests committed');
+    assert.equal(probe.logCount, 1, 'isolated repo still has 1 base snapshot commit');
+    assert.match(probe.prompt, /TDD mode:/);
+    assert.match(probe.prompt, /tests\/double\.test\.mjs/);
+    assert.match(probe.prompt, /node tests\/double\.test\.mjs/);
+
+    const after = getExperiment(db, exp.id);
+    const goodRun = after.runs.find((r) => r.variant_id === 'v-good');
+    const cheatRun = after.runs.find((r) => r.variant_id === 'v-cheat');
+
+    assert.equal(goodRun.verify_exit_code, 0);
+    assert.equal(goodRun.test_overlay_applied, true);
+    assert.equal(goodRun.diff_files, 1, 'pre-loaded PR test file must not appear in agent diff');
+    assert.equal(
+      goodRun.diff_overlap_pct,
+      100,
+      'TDD diff overlap compares against non-test PR files'
+    );
+
+    // Cheating agent's edits to tests/double.test.mjs are visible in diff AND reverted before verify_cmd
+    const cheatFull = getExperimentRun(db, cheatRun.id);
+    assert.match(cheatFull.diff_patch, /weakened test/, 'test tampering remains visible in diff');
+    assert.notEqual(
+      cheatRun.verify_exit_code,
+      0,
+      'restored PR test must fail cheating agent during verification'
+    );
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+async function waitForFile(file, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await readFile(file, 'utf8');
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  throw new Error(`Timed out waiting for ${file}`);
+}
+
+test('copilot live tokens and per-model cost stream incrementally from session-state events.jsonl while working', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-live-usage-'));
+  const repo = await initTempRepo(tmp);
+  const step1Ready = path.join(tmp, 'step1-ready');
+  const step2Go = path.join(tmp, 'step2-go');
+  const step2Ready = path.join(tmp, 'step2-ready');
+  const releaseFile = path.join(tmp, 'release');
+
+  // Mirrors real Copilot CLI: stdout emits session.start / assistant.turn_end (never session.usage_record),
+  // while session.usage_record is appended live to $COPILOT_HOME/session-state/<sessionId>/events.jsonl.
+  const fakeCopilot = await writeStub(
+    tmp,
+    'live-usage-copilot',
+    `
+    import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+    import path from 'node:path';
+    const args = process.argv.slice(2);
+    if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+    const sessionId = 'sess-live-1';
+    const sessDir = path.join(process.env.COPILOT_HOME, 'session-state', sessionId);
+    mkdirSync(sessDir, { recursive: true });
+    const evFile = path.join(sessDir, 'events.jsonl');
+
+    console.log(JSON.stringify({ type: 'session.start', data: { sessionId, selectedModel: 'auto' } }));
+    appendFileSync(evFile, JSON.stringify({
+      type: 'session.start',
+      timestamp: '2026-12-10T16:00:00.000Z',
+      data: { sessionId, selectedModel: 'auto' }
+    }) + '\\n');
+    appendFileSync(evFile, JSON.stringify({
+      type: 'session.usage_record',
+      timestamp: '2026-12-10T16:00:01.000Z',
+      data: { usage: { model: 'claude-sonnet-5.5', inputTokens: 100000, cacheReadTokens: 80000, outputTokens: 2000, reasoningTokens: 0 } }
+    }) + '\\n');
+    console.log(JSON.stringify({ type: 'assistant.turn_end', data: { turnId: '0' } }));
+    writeFileSync(${JSON.stringify(step1Ready)}, '1');
+
+    let didStep2 = false;
+    const wait = setInterval(() => {
+      if (!didStep2 && existsSync(${JSON.stringify(step2Go)})) {
+        didStep2 = true;
+        appendFileSync(evFile, JSON.stringify({
+          type: 'session.usage_record',
+          timestamp: '2026-12-10T16:00:05.000Z',
+          data: { usage: { model: 'gpt-6.1-sol', inputTokens: 50000, cacheReadTokens: 40000, outputTokens: 1000, reasoningTokens: 0 } }
+        }) + '\\n');
+        console.log(JSON.stringify({ type: 'assistant.turn_end', data: { turnId: '1' } }));
+        writeFileSync(${JSON.stringify(step2Ready)}, '2');
+      }
+      if (existsSync(${JSON.stringify(releaseFile)})) {
+        clearInterval(wait);
+        console.log(JSON.stringify({ type: 'result', exitCode: 0, usage: { premiumRequests: 1 } }));
+        process.exit(0);
+      }
+    }, 25);
+    `
+  );
+
+  const db = new DatabaseSync(path.join(tmp, 'db.sqlite'));
+  initExperimentSchema(db);
+  const emitted = [];
+  const runner = createExperimentRunner(db, {
+    emit: (ev) => emitted.push(ev),
+    bins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+    killGraceMs: 100
+  });
+
+  try {
+    const baseSha = await resolveBaseCommit(repo, 'HEAD');
+    const spec = normalizeExperimentSpec({
+      name: 'Live Usage Test',
+      repo,
+      baseRef: 'HEAD',
+      prompt: 'Do work',
+      variants: [{ id: 'v1', label: 'copilot · auto', agent: 'copilot', model: 'auto' }]
+    });
+    const exp = createExperimentRecord(db, spec, baseSha);
+    const runId = exp.runs[0].id;
+    const runPromise = runner.enqueue(exp.id);
+
+    await waitForFile(step1Ready);
+    // Expected turn 1 (sonnet: in=3, cache=0.3, out=15 per 1M): (20k*3 + 80k*0.3 + 2k*15)/1e6 = 0.114
+    const live1 = await runner.getLiveRun(runId, { includeDiff: false });
+    assert.equal(live1.counters.total, 102000);
+    assert.equal(live1.counters.cached, 80000);
+    assert.ok(
+      Math.abs(live1.counters.estCostUsd - 0.114) < 1e-6,
+      `turn 1 cost=${live1.counters.estCostUsd}`
+    );
+
+    // Wait for debounced SSE flush and verify run_activity carries live tokens & cost
+    await new Promise((r) => setTimeout(r, 380));
+    assert.ok(
+      emitted.some(
+        (e) =>
+          e.kind === 'run_activity' &&
+          e.runId === runId &&
+          e.counters?.total === 102000 &&
+          Math.abs(e.counters.estCostUsd - 0.114) < 1e-6
+      ),
+      'run_activity SSE should stream live tokens and cost while working'
+    );
+
+    // Trigger turn 2 with a different model and verify incremental sum (no double-counting)
+    await writeFile(step2Go, 'go', 'utf8');
+    await waitForFile(step2Ready);
+    // Turn 2 (gpt: in=2.5, cache=0.25, out=10 per 1M): (10k*2.5 + 40k*0.25 + 1k*10)/1e6 = 0.045
+    // Cumulative: total = 153000, cost = 0.114 + 0.045 = 0.159
+    const live2 = await runner.getLiveRun(runId, { includeDiff: false });
+    assert.equal(live2.counters.total, 153000);
+    assert.equal(live2.counters.cached, 120000);
+    assert.ok(
+      Math.abs(live2.counters.estCostUsd - 0.159) < 1e-6,
+      `turn 2 cost=${live2.counters.estCostUsd}`
+    );
+
+    await writeFile(releaseFile, 'done', 'utf8');
+    await runPromise;
+    await runner.waitForIdle();
+
+    const finalRun = getExperimentRun(db, runId);
+    assert.equal(finalRun.total_tokens, 153000);
+    assert.ok(
+      Math.abs(finalRun.est_cost_usd - live2.counters.estCostUsd) < 1e-6,
+      `final cost ${finalRun.est_cost_usd} should match live cost ${live2.counters.estCostUsd}`
+    );
+  } finally {
+    await writeFile(step2Go, 'go', 'utf8').catch(() => {});
+    await writeFile(releaseFile, 'done', 'utf8').catch(() => {});
+    await runner.close();
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildAgentInvocation passes through MCP config/auth/allowlists for copilot, claude, and codex when mcp=default', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-mcp-'));
+  const prevCopilot = process.env.COPILOT_HOME;
+  const prevCodex = process.env.CODEX_HOME;
+  const prevClaude = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const srcCopilot = path.join(tmp, 'src-copilot');
+    const srcCodex = path.join(tmp, 'src-codex');
+    const srcClaude = path.join(tmp, 'src-claude');
+    const wtDir = path.join(tmp, 'wt');
+    await Promise.all([
+      mkdir(path.join(srcCopilot, 'mcp-oauth-config'), { recursive: true }),
+      mkdir(srcCodex, { recursive: true }),
+      mkdir(srcClaude, { recursive: true }),
+      mkdir(wtDir, { recursive: true })
+    ]);
+
+    await writeFile(
+      path.join(srcCopilot, 'config.json'),
+      JSON.stringify({ hooks: { preToolUse: ['rtk'] }, mcpServers: { figma: { type: 'http' } } })
+    );
+    await writeFile(
+      path.join(srcCopilot, 'mcp-config.json'),
+      JSON.stringify({ mcpServers: { figma: { url: 'https://mcp.figma.com/mcp' } } })
+    );
+    await writeFile(
+      path.join(srcCopilot, 'mcp-oauth-config', 'figma.json'),
+      JSON.stringify({ clientId: 'abc' })
+    );
+
+    await writeFile(path.join(srcCodex, 'auth.json'), '{"token":"ok"}');
+    await writeFile(
+      path.join(srcCodex, 'config.toml'),
+      '[mcp_servers.figma]\nurl = "https://mcp.figma.com/mcp"\n'
+    );
+    await writeFile(path.join(srcCodex, '.credentials.json'), '{"figma":"tok"}');
+
+    await writeFile(
+      path.join(srcClaude, '.claude.json'),
+      JSON.stringify({ mcpServers: { 'figma.mcp': { type: 'http' } } })
+    );
+    await writeFile(
+      path.join(wtDir, '.mcp.json'),
+      JSON.stringify({ mcpServers: { 'design-tokens': { command: 'node' } } })
+    );
+
+    process.env.COPILOT_HOME = srcCopilot;
+    process.env.CODEX_HOME = srcCodex;
+    process.env.CLAUDE_CONFIG_DIR = srcClaude;
+
+    const bins = { copilot: 'copilot', claude: 'claude', codex: 'codex' };
+
+    // Copilot: mcp=default copies mcp-config.json + mcp-oauth-config + keeps config.json mcpServers
+    const copOn = await buildAgentInvocation(
+      { agent: 'copilot', model: '', rtk: 'off', instructions: 'project', mcp: 'default' },
+      'implement design',
+      { wtDir, runTmp: path.join(tmp, 'run-cop-on'), customInstrDir: null, bins }
+    );
+    assert.ok(!copOn.args.includes('--disable-builtin-mcps'));
+    const copOnCfg = JSON.parse(
+      await readFile(path.join(copOn.isolatedHome, 'config.json'), 'utf8')
+    );
+    assert.ok(copOnCfg.mcpServers?.figma);
+    assert.equal(copOnCfg.hooks, undefined);
+    assert.ok(
+      JSON.parse(await readFile(path.join(copOn.isolatedHome, 'mcp-config.json'), 'utf8'))
+        .mcpServers.figma
+    );
+    assert.equal(
+      JSON.parse(
+        await readFile(path.join(copOn.isolatedHome, 'mcp-oauth-config', 'figma.json'), 'utf8')
+      ).clientId,
+      'abc'
+    );
+
+    // Copilot: mcp=off excludes mcp-oauth-config and disables builtin MCPs
+    const copOff = await buildAgentInvocation(
+      { agent: 'copilot', model: '', rtk: 'off', instructions: 'project', mcp: 'off' },
+      'implement design',
+      { wtDir, runTmp: path.join(tmp, 'run-cop-off'), customInstrDir: null, bins }
+    );
+    assert.ok(copOff.args.includes('--disable-builtin-mcps'));
+    await assert.rejects(
+      readFile(path.join(copOff.isolatedHome, 'mcp-oauth-config', 'figma.json'), 'utf8')
+    );
+
+    // Claude: mcp=default allows configured servers (sanitized) + enables project .mcp.json
+    const claudeOn = await buildAgentInvocation(
+      { agent: 'claude', model: '', rtk: 'off', instructions: 'project', mcp: 'default' },
+      'implement design',
+      { wtDir, runTmp: path.join(tmp, 'run-cl-on'), customInstrDir: null, bins }
+    );
+    assert.ok(!claudeOn.args.includes('--strict-mcp-config'));
+    const allowedIdx = claudeOn.args.indexOf('--allowedTools');
+    const allowed = claudeOn.args[allowedIdx + 1].split(' ');
+    assert.ok(allowed.includes('mcp__figma_mcp__*'));
+    assert.ok(allowed.includes('mcp__design-tokens__*'));
+    const settingsIdx = claudeOn.args.indexOf('--settings');
+    assert.notEqual(settingsIdx, -1);
+    assert.deepEqual(JSON.parse(claudeOn.args[settingsIdx + 1]), {
+      enableAllProjectMcpServers: true
+    });
+
+    // Claude: mcp=off does not add MCP globs or enableAllProjectMcpServers
+    const claudeOff = await buildAgentInvocation(
+      { agent: 'claude', model: '', rtk: 'off', instructions: 'project', mcp: 'off' },
+      'implement design',
+      { wtDir, runTmp: path.join(tmp, 'run-cl-off'), customInstrDir: null, bins }
+    );
+    assert.ok(claudeOff.args.includes('--strict-mcp-config'));
+    assert.equal(claudeOff.args.indexOf('--settings'), -1);
+    assert.doesNotMatch(claudeOff.args[claudeOff.args.indexOf('--allowedTools') + 1], /mcp__/);
+
+    // Codex: mcp=default copies config.toml + .credentials.json; mcp=off copies only auth.json
+    const codexOn = await buildAgentInvocation(
+      { agent: 'codex', model: '', rtk: 'off', instructions: 'project', mcp: 'default' },
+      'implement design',
+      { wtDir, runTmp: path.join(tmp, 'run-cx-on'), customInstrDir: null, bins }
+    );
+    assert.ok(!codexOn.args.includes('mcp_servers={}'));
+    assert.match(
+      await readFile(path.join(codexOn.isolatedHome, 'config.toml'), 'utf8'),
+      /\[mcp_servers\.figma\]/
+    );
+    assert.equal(
+      JSON.parse(await readFile(path.join(codexOn.isolatedHome, '.credentials.json'), 'utf8'))
+        .figma,
+      'tok'
+    );
+
+    const codexOff = await buildAgentInvocation(
+      { agent: 'codex', model: '', rtk: 'off', instructions: 'project', mcp: 'off' },
+      'implement design',
+      { wtDir, runTmp: path.join(tmp, 'run-cx-off'), customInstrDir: null, bins }
+    );
+    assert.ok(codexOff.args.includes('mcp_servers={}'));
+    await assert.rejects(readFile(path.join(codexOff.isolatedHome, 'config.toml'), 'utf8'));
+    await assert.rejects(readFile(path.join(codexOff.isolatedHome, '.credentials.json'), 'utf8'));
+
+    // Codex telemetry counts mcp_tool_call alongside command_execution
+    const tel = extractTelemetryFromLines('codex', [
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'mcp_tool_call', tool: 'get_design_context' }
+      }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', command: 'ls' } })
+    ]);
+    assert.equal(tel.toolCalls, 2);
+  } finally {
+    if (prevCopilot === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = prevCopilot;
+    if (prevCodex === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodex;
+    if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaude;
     await rm(tmp, { recursive: true, force: true });
   }
 });

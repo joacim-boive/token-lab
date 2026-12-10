@@ -1,6 +1,9 @@
 import {
+  assessArenaEligibility,
   attributePromptCosts,
   buildTimeSeries,
+  buildVerifyScriptOptions,
+  collectProjectOptions,
   computeBranchCosts,
   computeBranchTotalForSession,
   computeBreakdowns,
@@ -12,15 +15,34 @@ import {
   computeRecentFeed,
   computeSessionXray,
   downsample,
-  filterOptions,
+  filterExperimentsByProject,
   localDateKey,
   median,
   modelOf,
+  modelsForAgent,
   projectName,
+  readSelections,
+  rectsIntersect,
   runPassed,
+  sameProjectPath,
   selectData,
-  stripTrailingSlashes
+  selectExperimentRange,
+  stripTrailingSlashes,
+  VALID_TABS,
+  writeSelections
 } from './analytics.js';
+import { createCombo, initCombo, setComboOptions, setComboValue, syncCombo } from './combo.js';
+
+import {
+  buildStandaloneReportHtml,
+  createReplayWizardController,
+  formatArenaConfigSummary,
+  isNearBottom,
+  renderArenaSection,
+  renderReplaySourceBar,
+  resolveActivityScroll,
+  resolveArenaConfig
+} from './experiments.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -95,6 +117,7 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 
 let state = { sessions: [], scan: {}, version: 0 };
 let expState = { experiments: [], activeId: null, capabilities: null };
+let experimentsLoaded = false;
 const ui = {
   tab: 'overview',
   breakdownTab: 'models',
@@ -104,6 +127,7 @@ const ui = {
   drawerSessionId: null,
   drawerRunId: null,
   runDrawerTab: 'diff',
+  runActivityFilter: 'all',
   xrayMode: 'turn',
   sessionSearch: '',
   sessionSort: { key: 'started', dir: -1 },
@@ -111,9 +135,21 @@ const ui = {
   hideDefaultBranches: false,
   branchSort: { key: 'cost', dir: -1 },
   selectedExpId: null,
-  expLiveProgress: null,
+  selectedExpIds: new Set(),
+  expAnchorId: null,
+  bulkDeletingExps: false,
+  expLiveRuns: new Map(),
+  expArenaProgress: null,
   manualCrossModel: false,
-  judgingExpId: null
+  judgingExpId: null,
+  runningArenaExpId: null,
+  arenaBlindMode: false,
+  arenaSubTab: 'debate',
+  arenaDrafts: {},
+  arenaConfigOpenExpId: null,
+  arenaError: null,
+  compareLeftRunId: null,
+  compareRightRunId: null
 };
 
 let editing = null;
@@ -121,7 +157,12 @@ let hudStore = new Map();
 let hudSeq = 0;
 let previewCache = new Map();
 let runDetailCache = new Map();
+let liveRunSnapshots = new Map();
+let liveDiffRefreshTimer = null;
+let liveElapsedTicker = null;
 let draftVariants = [];
+let expAdvancedHarness = false;
+let editingExpId = null;
 let seenEvents = new Set();
 let freshEvents = new Set();
 let initializedEvents = false;
@@ -155,157 +196,173 @@ const PERIOD_OPTIONS = [
   ['90', 'Last 90 days'],
   ['0', 'All time']
 ];
-const PERIOD_LABELS = Object.fromEntries(PERIOD_OPTIONS);
 
-const COMBO_CFG = {
-  period: {
-    allLabel: null,
-    format: (x) => PERIOD_LABELS[x] || x,
-    sub: () => ''
-  },
-  provider: {
-    allLabel: 'All providers',
-    format: (x) => x,
-    sub: () => ''
-  },
-  project: {
-    allLabel: 'All projects',
-    searchId: 'project-search',
-    format: (x) => projectName(x),
-    sub: (x) => (x && x !== projectName(x) ? x : '')
-  },
-  branch: {
-    allLabel: 'All branches',
-    searchId: 'branch-search-filter',
-    format: (x) => x,
-    sub: () => ''
-  },
-  model: {
-    allLabel: 'All models',
-    searchId: 'model-search',
-    format: (x) => x,
-    sub: () => ''
-  }
-};
-const comboState = {
-  period: {
-    items: PERIOD_OPTIONS.map(([v]) => v),
-    open: false,
-    query: '',
-    hi: 0
-  },
-  provider: { items: [], open: false, query: '', hi: 0 },
-  project: { items: [], open: false, query: '', hi: 0 },
-  branch: { items: [], open: false, query: '', hi: 0 },
-  model: { items: [], open: false, query: '', hi: 0 }
+const STRATEGY_PRESETS = [
+  'Baseline',
+  'Brief',
+  'Caveman',
+  'Ultracave',
+  'Graphify',
+  'Graphify + Brief',
+  'Graphify + Caveman'
+];
+
+const OUTCOME_OPTIONS = [
+  ['unknown', 'Not assessed'],
+  ['pass', 'Passed'],
+  ['fail', 'Failed']
+];
+
+const AGENT_OPTIONS = ['copilot', 'claude', 'codex'];
+
+const FILTER_IDS = ['period', 'provider', 'project', 'branch', 'model'];
+const TAB_FILTERS = {
+  experiments: new Set(['project'])
 };
 
-function syncComboTrigger(id) {
-  const cfg = COMBO_CFG[id];
-  const trig = $(`${id}-trigger`);
-  if (!cfg || !trig) return;
-  const val = $(id).value;
-  trig.textContent = val ? cfg.format(val) : cfg.allLabel || '';
-  trig.title = val ? (cfg.sub(val) ? val : cfg.format(val)) : cfg.allLabel || '';
-  trig.classList.toggle('has-value', Boolean(cfg.allLabel && val));
+function visibleFilterIds(tab = ui.tab) {
+  return TAB_FILTERS[tab] || null;
 }
 
-function comboEntries(id) {
-  const cfg = COMBO_CFG[id];
-  const st = comboState[id];
-  const matched = cfg.searchId ? filterOptions(st.items, st.query, cfg.format) : st.items;
-  const entries = [];
-  if (cfg.allLabel && !st.query.trim()) entries.push({ value: '', label: cfg.allLabel, sub: '' });
-  for (const x of matched) {
-    entries.push({ value: x, label: cfg.format(x), sub: cfg.sub(x) });
-  }
-  return entries;
-}
-
-function renderComboList(id) {
-  const listEl = $(`${id}-list`);
-  if (!listEl) return;
-  const st = comboState[id];
-  const cur = $(id).value;
-  const entries = comboEntries(id);
-  if (!entries.length) {
-    st.hi = 0;
-    listEl.innerHTML = '<div class="combo-empty">No matches</div>';
-    return;
-  }
-  st.hi = Math.max(0, Math.min(st.hi, entries.length - 1));
-  listEl.innerHTML = entries
-    .map((entry, idx) => {
-      const cls = [
-        'combo-opt',
-        entry.value === cur ? 'selected' : '',
-        idx === st.hi ? 'highlighted' : ''
-      ]
-        .filter(Boolean)
-        .join(' ');
-      return `<button type="button" role="option" aria-selected="${entry.value === cur}" class="${cls}" data-combo-id="${id}" data-combo-val="${esc(entry.value)}" title="${esc(entry.value || entry.label)}">
-        <span class="combo-opt-label">${esc(entry.label)}</span>
-        ${entry.sub ? `<span class="combo-opt-sub">${esc(entry.sub)}</span>` : ''}
-      </button>`;
-    })
-    .join('');
-}
-
-function closeCombo(id, restoreFocus = false) {
-  const st = comboState[id];
-  if (!st || !st.open) return;
-  st.open = false;
-  st.query = '';
-  const pop = $(`${id}-popover`);
-  const trig = $(`${id}-trigger`);
-  if (pop) pop.hidden = true;
-  if (trig) {
-    trig.setAttribute('aria-expanded', 'false');
-    if (restoreFocus) trig.focus();
+function syncFilterVisibility() {
+  const allowed = visibleFilterIds();
+  for (const id of FILTER_IDS) {
+    const field = $(id)?.closest('.filter-field');
+    if (field) field.hidden = Boolean(allowed && !allowed.has(id));
   }
 }
 
-function closeAllCombos(except = null) {
-  for (const id of Object.keys(comboState)) {
-    if (id !== except) closeCombo(id);
+function getStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
   }
 }
 
-function openCombo(id) {
-  closeAllCombos(id);
-  const st = comboState[id];
-  const cfg = COMBO_CFG[id];
-  st.open = true;
-  st.query = '';
-  const cur = $(id).value;
-  const idx = comboEntries(id).findIndex((e) => e.value === cur);
-  st.hi = idx >= 0 ? idx : 0;
-  const search = cfg.searchId ? $(cfg.searchId) : null;
-  if (search) search.value = '';
-  renderComboList(id);
-  const pop = $(`${id}-popover`);
-  const trig = $(`${id}-trigger`);
-  if (pop) pop.hidden = false;
-  if (trig) trig.setAttribute('aria-expanded', 'true');
-  search?.focus();
+function persistSelections() {
+  writeSelections(getStorage(), {
+    tab: ui.tab,
+    ...currentFilters()
+  });
 }
 
-function selectComboValue(id, val) {
-  $(id).value = val;
+function setTab(tab, { persist = true } = {}) {
+  ui.tab = VALID_TABS.has(tab) ? tab : 'overview';
+  document
+    .querySelectorAll('[data-tab]')
+    .forEach((x) => x.classList.toggle('active', x.dataset.tab === ui.tab));
+  syncFilterVisibility();
+  if (persist) persistSelections();
+}
+
+const savedSelections = readSelections(getStorage());
+setTab(savedSelections.tab, { persist: false });
+ui.customDay = savedSelections.customDay;
+
+const onFilterChange = (id) => () => {
   if (id === 'period') ui.customDay = null;
-  syncComboTrigger(id);
-  closeCombo(id, true);
+  persistSelections();
   connectStream();
   render();
+};
+
+initCombo('period', {
+  options: PERIOD_OPTIONS,
+  value: savedSelections.period,
+  onChange: onFilterChange('period')
+});
+initCombo('provider', {
+  allLabel: 'All providers',
+  value: savedSelections.provider,
+  highlightWhenSet: true,
+  onChange: onFilterChange('provider')
+});
+initCombo('project', {
+  allLabel: 'All projects',
+  value: savedSelections.project,
+  options: savedSelections.project
+    ? [
+        {
+          value: savedSelections.project,
+          label: projectName(savedSelections.project),
+          sub:
+            savedSelections.project !== projectName(savedSelections.project)
+              ? savedSelections.project
+              : ''
+        }
+      ]
+    : [],
+  searchable: true,
+  highlightWhenSet: true,
+  onChange: onFilterChange('project')
+});
+initCombo('branch', {
+  allLabel: 'All branches',
+  value: savedSelections.branch,
+  searchable: true,
+  highlightWhenSet: true,
+  onChange: onFilterChange('branch')
+});
+initCombo('model', {
+  allLabel: 'All models',
+  value: savedSelections.model,
+  searchable: true,
+  highlightWhenSet: true,
+  onChange: onFilterChange('model')
+});
+
+initCombo('tag-strategy-combo', {
+  options: STRATEGY_PRESETS,
+  searchable: true,
+  allowCustom: true,
+  emptyLabel: 'None',
+  placeholder: 'e.g. Graphify + Brief'
+});
+initCombo('tag-outcome-combo', {
+  options: OUTCOME_OPTIONS,
+  value: 'unknown'
+});
+initCombo('exp-repo-combo', {
+  options: [],
+  searchable: true,
+  allowCustom: true,
+  placeholder: '/path/to/local/git/repo'
+});
+initCombo('exp-verify-combo', {
+  options: [],
+  searchable: true,
+  allowCustom: true,
+  emptyLabel: 'None (skip verification)',
+  placeholder: 'Select package.json script or type custom…',
+  highlightWhenSet: true
+});
+initCombo('exp-judge-agent-combo', {
+  options: AGENT_OPTIONS,
+  value: 'copilot'
+});
+initCombo('exp-judge-model-combo', {
+  options: [],
+  searchable: true,
+  allowCustom: true,
+  emptyLabel: 'Default (auto)',
+  placeholder: 'e.g. claude-sonnet-4-6'
+});
+
+function knownModelList(agent = defaultAgent()) {
+  return modelsForAgent(agent, state.sessions, expState.capabilities);
 }
 
-function opts(id, items) {
-  if (!comboState[id]) return;
-  const el = $(id);
-  comboState[id].items = items;
-  if (el.value && !items.includes(el.value)) el.value = '';
-  syncComboTrigger(id);
-  if (comboState[id].open) renderComboList(id);
+function opts(id, items, clearInvalid = true) {
+  const mapped =
+    id === 'project'
+      ? items.map((x) => ({
+          value: x,
+          label: projectName(x),
+          sub: x && x !== projectName(x) ? x : ''
+        }))
+      : items;
+  setComboOptions(id, mapped, { clearInvalid });
 }
 
 function updateStatusText(scan) {
@@ -350,12 +407,16 @@ function currentFilters() {
 
 function renderChips() {
   const f = currentFilters();
+  const allowed = visibleFilterIds();
+  const show = (id) => !allowed || allowed.has(id);
   const chips = [];
-  if (f.customDay) chips.push({ key: 'customDay', label: `Day: ${f.customDay}` });
-  if (f.provider) chips.push({ key: 'provider', label: `Provider: ${f.provider}` });
-  if (f.project) chips.push({ key: 'project', label: `Project: ${projectName(f.project)}` });
-  if (f.branch) chips.push({ key: 'branch', label: `Branch: ${f.branch}` });
-  if (f.model) chips.push({ key: 'model', label: `Model: ${f.model}` });
+  if (show('period') && f.customDay) chips.push({ key: 'customDay', label: `Day: ${f.customDay}` });
+  if (show('provider') && f.provider)
+    chips.push({ key: 'provider', label: `Provider: ${f.provider}` });
+  if (show('project') && f.project)
+    chips.push({ key: 'project', label: `Project: ${projectName(f.project)}` });
+  if (show('branch') && f.branch) chips.push({ key: 'branch', label: `Branch: ${f.branch}` });
+  if (show('model') && f.model) chips.push({ key: 'model', label: `Model: ${f.model}` });
 
   const host = $('active-chips');
   if (!chips.length) {
@@ -1152,7 +1213,11 @@ function renderCapsPills(caps) {
     .map((k) => {
       const c = caps[k];
       const ok = Boolean(c?.available);
-      return `<span class="cap-pill ${ok ? 'ok' : 'miss'}" title="${esc(ok ? c.version : 'Not found on PATH')}">${ok ? '✓' : '×'} ${k}</span>`;
+      const missHint =
+        k === 'claude' || k === 'codex'
+          ? 'Optional CLI harness — not found on PATH'
+          : 'Not found on PATH';
+      return `<span class="cap-pill ${ok ? 'ok' : 'miss'}" title="${esc(ok ? c.version : missHint)}">${ok ? '✓' : '×'} ${k}</span>`;
     })
     .join('');
 }
@@ -1240,27 +1305,103 @@ function renderExperimentScatter(summary) {
   </div>`;
 }
 
+function phaseLabel(phase) {
+  if (phase === 'verify_queued') return 'waiting verify';
+  if (phase === 'setup') return 'setup';
+  if (phase === 'agent') return 'working';
+  if (phase === 'verify') return 'verifying';
+  if (phase === 'judge') return 'judging';
+  return phase || 'queued';
+}
+
+function renderLiveAgentStrip(exp, sum) {
+  const isRunning = exp.status === 'running' || exp.status === 'queued';
+  const arenaLive =
+    ui.expArenaProgress && ui.expArenaProgress.experimentId === exp.id ? ui.expArenaProgress : null;
+  if (!isRunning && !arenaLive) {
+    return exp.status === 'error' && exp.error
+      ? `<p class="warning" style="color:var(--coral);margin-bottom:12px">${esc(exp.error)}</p>`
+      : '';
+  }
+
+  const runs = (exp.runs || []).filter((r) => !r.is_reference || r.status === 'running');
+  const activeCount = runs.filter((r) => r.status === 'running' || ui.expLiveRuns.has(r.id)).length;
+  const conc = exp.concurrency || 3;
+
+  const cards = runs
+    .map((r) => {
+      const live = ui.expLiveRuns.get(r.id) || null;
+      const running = r.status === 'running' || Boolean(live);
+      const phase = live?.phase || r.status;
+      const elapsedMs = live?.startedAt
+        ? Math.max(0, Date.now() - live.startedAt)
+        : r.duration_ms != null
+          ? r.duration_ms
+          : r.started_at && running
+            ? Math.max(0, Date.now() - r.started_at)
+            : null;
+      const calls = live?.counters?.toolCalls ?? r.tool_calls ?? 0;
+      const turns = live?.counters?.turns ?? r.turns ?? 0;
+      const tokens = live?.counters?.total ?? r.total_tokens ?? 0;
+      const cost = live?.counters?.estCostUsd ?? r.est_cost_usd ?? 0;
+      const diffFiles = live?.diffStats?.files ?? r.diff_files ?? 0;
+      const diffAdded = live?.diffStats?.added ?? r.diff_added ?? 0;
+      const diffDeleted = live?.diffStats?.deleted ?? r.diff_deleted ?? 0;
+      const summary =
+        live?.latestSummary ||
+        (r.status === 'queued'
+          ? 'Queued for parallel slot…'
+          : r.status === 'done'
+            ? `Completed${r.verify_exit_code === 0 ? ' · verify PASS' : r.verify_exit_code != null ? ` · verify FAIL (${r.verify_exit_code})` : ''}`
+            : r.error || r.status);
+      const isSelected = ui.drawerRunId === r.id;
+
+      return `<button type="button" class="live-agent-card ${running ? 'is-running' : `is-${esc(r.status)}`} ${isSelected ? 'is-inspecting' : ''}" data-live-card="${esc(r.id)}" data-inspect-run="${esc(r.id)}">
+        <div class="live-agent-head">
+          <div class="live-agent-name">
+            ${running ? '<i class="pulse-dot"></i>' : ''}
+            <strong>${esc(r.variant_label)}</strong>
+            ${exp.repeats > 1 ? `<small class="muted">#${r.repeat_index + 1}</small>` : ''}
+          </div>
+          <span class="pill-badge ${running ? (phase === 'verify_queued' ? 'warn' : 'running') : r.status === 'done' ? 'copilot' : r.status === 'failed' || r.status === 'timeout' ? 'fail' : ''}" data-live-phase="${esc(r.id)}">${esc(phaseLabel(phase))}</span>
+        </div>
+        <div class="live-agent-stats mono" data-live-stats="${esc(r.id)}">
+          <span data-live-elapsed="${esc(r.id)}" data-started-at="${live?.startedAt || (running && r.started_at) || ''}">${elapsedMs != null ? esc(fmtDur(elapsedMs)) : '—'}</span>
+          <span>${calls} calls${turns ? ` · ${turns}t` : ''}</span>
+          ${tokens > 0 ? `<span>${esc(compact(tokens))} tok${cost > 0 ? ` · ${esc(usd(cost))}` : ''}</span>` : ''}
+          <span>${diffFiles ? `${diffFiles}f +${diffAdded}/-${diffDeleted}` : '0 files'}</span>
+        </div>
+        <div class="live-agent-tail" data-live-summary="${esc(r.id)}">${esc(summary)}</div>
+        <div class="live-agent-foot">
+          <span class="muted mono">${esc(r.config?.agent || 'agent')}${r.config?.model ? ` · ${esc(r.config.model)}` : ''} · ${esc(r.id)}</span>
+          <span class="xray-cta">X-Ray →</span>
+        </div>
+      </button>`;
+    })
+    .join('');
+
+  return `<div class="live-strip-wrap" id="exp-live-banner">
+    <div class="live-strip-head">
+      <div>
+        <span class="live-pill active" style="margin-right:8px"><i class="dot"></i>${esc(!isRunning && arenaLive ? 'ARENA' : exp.status.toUpperCase())}</span>
+        <strong>${activeCount}</strong> active · parallel cap <strong>${conc}</strong> ·
+        <span class="muted">${sum.completedRuns}/${sum.totalRuns} runs finished</span>
+      </div>
+      ${
+        arenaLive
+          ? `<div class="exp-live-tail" id="exp-live-tail">${esc(arenaLive.phase || 'arena')}: ${esc(arenaLive.tail || '')}</div>`
+          : '<div class="muted" style="font-size:11.5px">Click any agent card to open live X-Ray (calls, changed files &amp; diff)</div>'
+      }
+    </div>
+    ${cards ? `<div class="live-agent-grid">${cards}</div>` : ''}
+  </div>`;
+}
+
 function renderSelectedExperiment(exp) {
   const sum = computeExperimentSummary(exp, exp.runs || []);
   const isRunning = exp.status === 'running' || exp.status === 'queued';
-  const live =
-    ui.expLiveProgress && ui.expLiveProgress.experimentId === exp.id ? ui.expLiveProgress : null;
-  const activeRun = (exp.runs || []).find((r) => r.status === 'running');
-
-  const liveBanner = isRunning
-    ? `<div class="exp-live-banner" id="exp-live-banner">
-        <div>
-          <span class="live-pill active" style="margin-right:8px"><i class="dot"></i>${esc(exp.status.toUpperCase())}</span>
-          <span id="exp-live-label">${esc(live?.variantLabel || activeRun?.variant_label || 'Starting…')}</span>
-          · <span id="exp-live-phase">${esc(live?.phase || 'queued')}</span>
-          ${live?.elapsedMs ? ` · <span id="exp-live-elapsed">${esc(fmtDur(live.elapsedMs))}</span>` : ''}
-          · <span class="muted">${sum.completedRuns}/${sum.totalRuns} runs</span>
-        </div>
-        <div class="exp-live-tail" id="exp-live-tail">${esc(live?.tail || 'Preparing isolated git worktree…')}</div>
-      </div>`
-    : exp.status === 'error' && exp.error
-      ? `<p class="warning" style="color:var(--coral);margin-bottom:12px">${esc(exp.error)}</p>`
-      : '';
+  const arenaElig = assessArenaEligibility(exp.runs || [], exp);
+  const liveBanner = renderLiveAgentStrip(exp, sum);
 
   const matrixRows = sum.variants
     .map((v) => {
@@ -1288,12 +1429,17 @@ function renderSelectedExperiment(exp) {
       const qualParts = [];
       if (v.medianDiffFiles !== null) {
         qualParts.push(
-          `<span class="mono">+${Math.round(v.medianDiffAdded || 0)}/-${Math.round(v.medianDiffDeleted || 0)} · ${Math.round(v.medianDiffFiles)}f</span>`
+          `<span class="mono">+${Math.round(v.medianDiffAdded || 0)}/-${Math.round(v.medianDiffDeleted || 0)} · ${Math.round(v.medianDiffFiles)}f${v.medianDiffOverlapPct != null && !v.isReference ? ` · ${v.medianDiffOverlapPct.toFixed(0)}% match` : ''}</span>`
         );
       }
       if (v.judgeScore !== null) {
         qualParts.push(
           `<span class="pill-badge copilot" title="Blind LLM judge">AI ${v.judgeScore.toFixed(1)}/5</span>`
+        );
+      }
+      if (v.qualityPerDollar !== null) {
+        qualParts.push(
+          `<span class="pill-badge" title="Quality score per USD">${v.qualityPerDollar.toFixed(1)}/$</span>`
         );
       }
       if (v.humanScore !== null) {
@@ -1303,7 +1449,7 @@ function renderSelectedExperiment(exp) {
       }
       return `<tr>
         <td>
-          <strong>${esc(v.label)}</strong>
+          <strong>${esc(v.label)}</strong> ${v.isReference ? '<span class="pill-badge">Original</span>' : ''}
           ${renderSettingChips(v.config, v.isEffectiveBaseline)}
         </td>
         <td class="num">
@@ -1334,25 +1480,40 @@ function renderSelectedExperiment(exp) {
   const runRows = (exp.runs || [])
     .map((r) => {
       const ok = runPassed(r, exp);
+      const live = ui.expLiveRuns.get(r.id) || null;
+      const isRunActive = r.status === 'running' || Boolean(live);
+      const liveStartedAt = live?.startedAt || (isRunActive && r.started_at) || null;
+      const liveElapsed = liveStartedAt ? Math.max(0, Date.now() - liveStartedAt) : r.duration_ms;
+      const liveTokens = live?.counters?.total || r.total_tokens || 0;
+      const liveCost = live?.counters?.estCostUsd ?? r.est_cost_usd;
+      const showLiveCost = liveCost != null && (!isRunActive || liveTokens > 0 || liveCost > 0);
+      const liveFiles = live?.diffStats?.files ?? r.diff_files ?? 0;
+      const liveAdded = live?.diffStats?.added ?? r.diff_added ?? 0;
+      const liveDeleted = live?.diffStats?.deleted ?? r.diff_deleted ?? 0;
       const verifyBadge = !exp.verify_cmd
         ? '<span class="muted">n/a</span>'
         : r.verify_exit_code === null
-          ? '<span class="muted">—</span>'
+          ? live?.phase === 'verify_queued'
+            ? '<span class="pill-badge warn">QUEUED</span>'
+            : live?.phase === 'verify'
+              ? '<span class="pill-badge running">VERIFYING</span>'
+              : '<span class="muted">—</span>'
           : r.verify_exit_code === 0
             ? '<span class="pill-badge copilot">PASS</span>'
             : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})</span>`;
-      return `<tr class="session-row" data-inspect-run="${esc(r.id)}">
+      return `<tr class="session-row ${isRunActive ? 'is-active' : ''}" data-inspect-run="${esc(r.id)}" data-live-run-row="${esc(r.id)}">
         <td class="num">${r.order_index + 1}</td>
+        <td><button type="button" class="mini-btn run-id-btn" data-copy="${esc(r.id)}" title="Copy run ID ${esc(r.id)}">${esc(r.id)}</button></td>
         <td><strong>${esc(r.variant_label)}</strong> <small class="muted">#${r.repeat_index + 1}</small></td>
-        <td>${statusPill(r.status)}</td>
-        <td>${verifyBadge}</td>
-        <td class="num">${r.duration_ms != null ? fmtDur(r.duration_ms) : '—'}</td>
-        <td class="num">${r.total_tokens ? fmt(r.total_tokens) : '—'}</td>
-        <td class="num">${r.est_cost_usd != null ? usd(r.est_cost_usd) : '—'}</td>
-        <td class="num">${r.diff_files ? `+${r.diff_added}/-${r.diff_deleted} (${r.diff_files}f)` : '—'}</td>
+        <td data-live-row-status="${esc(r.id)}">${isRunActive && live?.phase ? `<span class="pill-badge ${live.phase === 'verify_queued' ? 'warn' : 'running'}">${esc(phaseLabel(live.phase))}</span>` : statusPill(r.status)}</td>
+        <td data-live-row-verify="${esc(r.id)}" data-has-verify="${exp.verify_cmd ? '1' : '0'}">${verifyBadge}</td>
+        <td class="num" ${isRunActive ? `data-live-elapsed="${esc(r.id)}" data-started-at="${liveStartedAt || ''}"` : ''}>${liveElapsed != null ? fmtDur(liveElapsed) : '—'}</td>
+        <td class="num" data-live-row-tokens="${esc(r.id)}">${liveTokens ? fmt(liveTokens) : '—'}</td>
+        <td class="num" data-live-row-cost="${esc(r.id)}">${showLiveCost ? usd(liveCost) : '—'}</td>
+        <td class="num" data-live-row-diff="${esc(r.id)}">${liveFiles ? `+${liveAdded}/-${liveDeleted} (${liveFiles}f)` : '—'}</td>
         <td class="num">${r.judge_score != null ? `${r.judge_score.toFixed(1)}/5` : '—'}</td>
         <td class="num">${r.human_score != null ? `★ ${r.human_score}/5` : '—'}</td>
-        <td><button type="button" class="mini-btn" data-inspect-run="${esc(r.id)}">${ok ? 'Diff →' : 'Inspect →'}</button></td>
+        <td><button type="button" class="mini-btn ${isRunActive ? 'accent' : ''}" data-inspect-run="${esc(r.id)}">${isRunActive ? 'Live X-Ray →' : ok ? 'X-Ray / Diff →' : 'Inspect →'}</button></td>
       </tr>`;
     })
     .join('');
@@ -1361,19 +1522,23 @@ function renderSelectedExperiment(exp) {
     <div class="panel-head">
       <div>
         <h2>${esc(exp.name)} ${statusPill(exp.status)}</h2>
-        <div class="panel-sub mono">${esc(projectName(exp.repo))} · ${esc(exp.base_ref)} (${esc(exp.base_sha.slice(0, 8))})${exp.verify_cmd ? ` · verify: ${esc(exp.verify_cmd)}` : ''}</div>
+        <div class="panel-sub mono">${esc(projectName(exp.repo))} · ${esc(exp.base_ref)} (${esc(exp.base_sha.slice(0, 8))}) · parallel ×${exp.concurrency || 3}${exp.verify_cmd ? ` · verify: ${esc(exp.verify_cmd)}` : ''}</div>
       </div>
       <div class="exp-presets">
         ${
           isRunning
             ? `<button type="button" class="mini-btn danger" data-exp-cancel="${esc(exp.id)}">Stop</button>`
-            : `<button type="button" class="mini-btn" data-exp-rerun="${esc(exp.id)}">+1 Repeat</button>
+            : `<button type="button" class="mini-btn" data-exp-edit="${esc(exp.id)}">Edit</button>
+               <button type="button" class="mini-btn" data-exp-rerun="${esc(exp.id)}">+1 Repeat</button>
                <button type="button" class="mini-btn" data-exp-judge="${esc(exp.id)}" ${ui.judgingExpId === exp.id ? 'disabled' : ''}>${ui.judgingExpId === exp.id ? 'Judging…' : 'Run Blind Judge'}</button>
+               ${!exp.arena_result && arenaElig.canComparePassing ? '<button type="button" class="mini-btn accent" data-scroll-arena="1">Compare in Arena</button>' : ''}
                <button type="button" class="mini-btn" data-exp-clone="${esc(exp.id)}">Clone</button>`
         }
         <button type="button" class="mini-btn danger" data-exp-delete="${esc(exp.id)}">Delete</button>
       </div>
     </div>
+
+    ${renderReplaySourceBar(exp)}
 
     <details class="exp-prompt-details">
       <summary>Task prompt${exp.setup_cmd ? ` · setup: ${esc(exp.setup_cmd)}` : ''}</summary>
@@ -1410,6 +1575,7 @@ function renderSelectedExperiment(exp) {
           <thead>
             <tr>
               <th class="num">#</th>
+              <th>Run ID</th>
               <th>Variant</th>
               <th>Status</th>
               <th>Verify</th>
@@ -1426,6 +1592,12 @@ function renderSelectedExperiment(exp) {
         </table>
       </div>
     </div>
+
+    ${renderArenaSection(exp, ui, runDetailCache, {
+      capabilities: expState.capabilities,
+      getKnownModels: knownModelList,
+      defaultAgent: defaultAgent()
+    })}
   </div>`;
 }
 
@@ -1493,8 +1665,56 @@ function renderManualCohortsSection(sessions) {
   </div>`;
 }
 
-function experimentsView({ sessions }) {
-  const exps = expState.experiments || [];
+function visibleExperiments() {
+  return filterExperimentsByProject(expState.experiments || [], $('project')?.value || '');
+}
+
+function renderExpTopActions(selectedCount, totalCount) {
+  if (selectedCount > 0) {
+    return `<span class="exp-bulk-count"><strong>${selectedCount}</strong> selected</span>
+      ${
+        selectedCount < totalCount
+          ? `<button type="button" class="mini-btn" data-exp-select-all="1" ${ui.bulkDeletingExps ? 'disabled' : ''}>Select all (${totalCount})</button>`
+          : ''
+      }
+      <button type="button" class="mini-btn" data-exp-clear-select="1" ${ui.bulkDeletingExps ? 'disabled' : ''}>Clear</button>
+      <button type="button" class="mini-btn danger exp-bulk-del-btn" data-exp-bulk-delete="1" ${ui.bulkDeletingExps ? 'disabled' : ''}>${ui.bulkDeletingExps ? 'Deleting…' : `Delete ${selectedCount}`}</button>`;
+  }
+  return `<div class="exp-caps">${renderCapsPills(expState.capabilities)}</div>
+    <button type="button" class="mini-btn accent" id="open-replay-modal">Replay PR / Branch</button>
+    <button type="button" class="mini-btn" id="open-exp-modal">+ New A/B Experiment</button>`;
+}
+
+function renderExpBulkBar(selectedCount, totalCount) {
+  if (selectedCount <= 0) return '';
+  return `<div class="exp-bulk-bar" id="exp-bulk-bar" role="region" aria-label="Selected experiments actions">
+    <span class="exp-bulk-count"><strong>${selectedCount}</strong> selected</span>
+    <span class="exp-bulk-hint muted">Shift+click or drag · Esc to clear</span>
+    <div class="exp-bulk-actions">
+      ${
+        selectedCount < totalCount
+          ? `<button type="button" class="mini-btn" data-exp-select-all="1" ${ui.bulkDeletingExps ? 'disabled' : ''}>Select all (${totalCount})</button>`
+          : ''
+      }
+      <button type="button" class="mini-btn" data-exp-clear-select="1" ${ui.bulkDeletingExps ? 'disabled' : ''}>Clear</button>
+      <button type="button" class="mini-btn danger exp-bulk-del-btn" data-exp-bulk-delete="1" ${ui.bulkDeletingExps ? 'disabled' : ''}>${ui.bulkDeletingExps ? 'Deleting…' : `Delete ${selectedCount}`}</button>
+    </div>
+  </div>`;
+}
+
+function experimentsView(project) {
+  const allExps = expState.experiments || [];
+  const exps = filterExperimentsByProject(allExps, project);
+  const visibleIds = new Set(exps.map((e) => e.id));
+  for (const id of ui.selectedExpIds) {
+    if (!visibleIds.has(id)) ui.selectedExpIds.delete(id);
+  }
+  if (ui.expAnchorId && !visibleIds.has(ui.expAnchorId)) {
+    ui.expAnchorId = null;
+  }
+  const projectSessions = project
+    ? state.sessions.filter((s) => sameProjectPath(s.project, project))
+    : state.sessions;
   if (exps.length && !exps.some((e) => e.id === ui.selectedExpId)) {
     ui.selectedExpId = exps[0].id;
   }
@@ -1504,36 +1724,42 @@ function experimentsView({ sessions }) {
     ? `<div class="exp-list">${exps
         .map((e) => {
           const sum = computeExperimentSummary(e, e.runs || []);
-          return `<button type="button" class="exp-card ${e.id === selected?.id ? 'selected' : ''}" data-select-exp="${esc(e.id)}">
-            <div class="exp-card-title">${esc(e.name)}</div>
-            <div class="exp-card-meta">
-              <span>${esc(projectName(e.repo))}</span>
-              ${statusPill(e.status)}
-            </div>
-            <div class="exp-card-meta">
-              <span>${e.variants.length} var · ${sum.passedRuns}/${sum.totalRuns} pass</span>
-              <span>${fmtDate(e.created_at)}</span>
-            </div>
-          </button>`;
+          const isMulti = ui.selectedExpIds.has(e.id);
+          return `<div class="exp-card ${e.id === selected?.id ? 'selected' : ''} ${isMulti ? 'multi-selected' : ''}" data-exp-id="${esc(e.id)}">
+            <button type="button" class="exp-card-select" data-select-exp="${esc(e.id)}" aria-pressed="${isMulti ? 'true' : 'false'}">
+              <div class="exp-card-title">${esc(e.name)}</div>
+              <div class="exp-card-meta">
+                <span>${esc(projectName(e.repo))}</span>
+                ${statusPill(e.status)}
+              </div>
+              <div class="exp-card-meta">
+                <span>${e.mode === 'replay' ? 'Replay · ' : ''}${e.variants.length} var · ${sum.passedRuns}/${sum.totalRuns} pass</span>
+                <span>${fmtDate(e.created_at)}</span>
+              </div>
+            </button>
+            <button type="button" class="exp-card-delete" data-exp-delete="${esc(e.id)}" aria-label="${isMulti && ui.selectedExpIds.size > 1 ? `Delete ${ui.selectedExpIds.size} selected experiments` : `Delete ${esc(e.name)}`}" title="${isMulti && ui.selectedExpIds.size > 1 ? `Delete ${ui.selectedExpIds.size} selected experiments` : 'Delete experiment'}">×</button>
+          </div>`;
         })
         .join('')}</div>`
-    : '<p class="muted" style="margin-top:10px">No automated A/B experiments yet. Launch one with <strong>+ New Experiment</strong> (or <code>node bench.mjs run spec.json</code>) to compare models, effort, RTK, MCP, and instruction styles side by side.</p>';
+    : project && allExps.length
+      ? `<p class="muted" style="margin-top:10px">No experiments for <strong>${esc(projectName(project))}</strong>. Clear the Project filter to view all ${allExps.length}, or create one above.</p>`
+      : '<p class="muted" style="margin-top:10px">No experiments yet. Click <strong>Replay PR / Branch</strong> to recreate a real PR and run a blind adversarial battle, or <strong>+ New A/B Experiment</strong> for custom prompts.</p>';
 
   return `<div class="panel">
       <div class="exp-top-bar">
         <div>
-          <h2>A/B Experiment Runner</h2>
-          <div class="panel-sub">Execute the same task in isolated git worktrees to measure speed, tokens, RTK savings &amp; quality.</div>
+          <h2>Experiments &amp; PR Replay Arena</h2>
+          <div class="panel-sub">Replay branches or Pull Requests in isolated git worktrees, gate on tests, and run blind adversarial reviews.</div>
         </div>
-        <div class="exp-presets">
-          <div class="exp-caps">${renderCapsPills(expState.capabilities)}</div>
-          <button type="button" class="primary" id="open-exp-modal">+ New Experiment</button>
+        <div class="exp-presets" id="exp-top-actions">
+          ${renderExpTopActions(ui.selectedExpIds.size, exps.length)}
         </div>
       </div>
       ${listHtml}
     </div>
+    ${renderExpBulkBar(ui.selectedExpIds.size, exps.length)}
     ${selected ? renderSelectedExperiment(selected) : ''}
-    ${renderManualCohortsSection(sessions)}`;
+    ${renderManualCohortsSection(projectSessions)}`;
 }
 
 function sortedFilteredSessions(sessions) {
@@ -1831,11 +2057,40 @@ async function loadSessionPreview(session) {
   }
 }
 
+function extractFilesFromPatch(patch) {
+  if (!patch) return [];
+  const chunks = String(patch).split(/(?=^diff --git )/m);
+  const files = [];
+  for (const chunk of chunks) {
+    const m = /^diff --git a\/(.+?) b\/(.+?)\r?\n/.exec(chunk);
+    if (!m) continue;
+    const isNew = /\nnew file mode /.test(chunk);
+    const isDel = /\ndeleted file mode /.test(chunk);
+    const isRen = /\nrename from /.test(chunk);
+    let added = 0;
+    let deleted = 0;
+    for (const line of chunk.split(/\r?\n/)) {
+      if (line.startsWith('+++') || line.startsWith('---')) continue;
+      if (line.startsWith('+')) added++;
+      else if (line.startsWith('-')) deleted++;
+    }
+    files.push({
+      path: m[2],
+      status: isNew ? 'A' : isDel ? 'D' : isRen ? 'R' : 'M',
+      added,
+      deleted
+    });
+  }
+  return files;
+}
+
 function renderDiffHtml(patch) {
-  if (!patch) return '<div class="empty">No file changes recorded for this run.</div>';
+  if (!patch) return '<div class="empty">No file changes recorded yet.</div>';
+  let fileIdx = 0;
   const lines = patch.split(/\r?\n/).map((line) => {
+    const isDiffHdr = line.startsWith('diff --git ');
     const cls =
-      line.startsWith('diff --git') || line.startsWith('+++') || line.startsWith('---')
+      isDiffHdr || line.startsWith('+++') || line.startsWith('---')
         ? 'hdr'
         : line.startsWith('@@')
           ? 'hunk'
@@ -1844,17 +2099,147 @@ function renderDiffHtml(patch) {
             : line.startsWith('-')
               ? 'del'
               : '';
-    return `<span class="diff-line ${cls}">${esc(line)}</span>`;
+    const anchor = isDiffHdr ? ` id="diff-file-${fileIdx++}"` : '';
+    return `<span class="diff-line ${cls}"${anchor}>${esc(line)}</span>`;
   });
   return `<div class="diff-box">${lines.join('')}</div>`;
 }
 
+function renderChangedFilesList(files) {
+  if (!files?.length) return '';
+  return `<div class="xray-files-list">
+    <div class="xray-files-head">Changed files (${files.length})</div>
+    ${files
+      .map(
+        (f, idx) => `<button type="button" class="xray-file-row" data-jump-file="${idx}">
+          <span class="xray-file-st st-${esc(f.status || 'M')}">${esc(f.status || 'M')}</span>
+          <span class="xray-file-path mono">${esc(f.path)}</span>
+          <span class="xray-file-stat mono"><span class="positive">+${f.added || 0}</span> <span class="negative">-${f.deleted || 0}</span></span>
+        </button>`
+      )
+      .join('')}
+  </div>`;
+}
+
+function traceMatchesFilter(ev, filter) {
+  if (filter === 'all') return true;
+  if (filter === 'tools') return ev.kind === 'tool_call';
+  if (filter === 'files') {
+    return (
+      (ev.filePaths && ev.filePaths.length > 0) ||
+      /(?:edit|write|create|patch|replace|file_change|delete)/i.test(ev.tool || '')
+    );
+  }
+  if (filter === 'errors') return ev.status === 'error';
+  return true;
+}
+
+function renderTraceItemHtml(ev) {
+  const isRunning = ev.status === 'running';
+  const isError = ev.status === 'error';
+  const badgeCls = isRunning ? 'running' : isError ? 'fail' : ev.kind === 'phase' ? 'copilot' : '';
+  const toolTag =
+    ev.tool || (ev.kind === 'message' ? 'assistant' : ev.kind === 'phase' ? 'phase' : 'call');
+  const filePills = ev.filePaths?.length
+    ? `<div class="xray-trace-files">${ev.filePaths.map((p) => `<span class="xray-trace-file mono">${esc(p)}</span>`).join('')}</div>`
+    : '';
+  const hasDetail = Boolean(ev.detail || ev.output);
+  const detailsHtml = hasDetail
+    ? `<details class="xray-trace-details">
+        <summary>${ev.output ? 'View input &amp; output' : 'View details'}</summary>
+        ${ev.detail ? `<div class="xray-trace-sub">Input / Args</div><pre>${esc(ev.detail)}</pre>` : ''}
+        ${ev.output ? `<div class="xray-trace-sub">Output</div><pre>${esc(ev.output)}</pre>` : ''}
+      </details>`
+    : '';
+  return `<div class="xray-trace-item kind-${esc(ev.kind)} ${isRunning ? 'is-running' : ''} ${isError ? 'is-error' : ''}" data-trace-seq="${ev.seq}">
+    <div class="xray-trace-top">
+      <div class="xray-trace-left">
+        <span class="xray-trace-time mono">+${esc(fmtDur(ev.elapsedMs || 0))}</span>
+        <span class="pill-badge ${badgeCls}">${isRunning ? '<i class="pulse-dot inline"></i>' : ''}${esc(toolTag)}</span>
+        <span class="xray-trace-summary">${esc(ev.summary || toolTag)}</span>
+      </div>
+      <div class="xray-trace-right mono">
+        ${ev.durationMs != null ? `<span class="muted">${ev.durationMs < 1000 ? `${ev.durationMs}ms` : fmtDur(ev.durationMs)}</span>` : ''}
+        ${isError ? '<span class="pill-badge fail">ERR</span>' : isRunning ? '<span class="muted">running…</span>' : ''}
+      </div>
+    </div>
+    ${filePills}
+    ${detailsHtml}
+  </div>`;
+}
+
+function mergeTraceEvents(existing, incoming) {
+  if (!incoming?.length) return existing || [];
+  const bySeq = new Map((existing || []).map((e) => [e.seq, e]));
+  for (const ev of incoming) {
+    bySeq.set(ev.seq, ev);
+  }
+  return [...bySeq.values()].toSorted((a, b) => a.seq - b.seq).slice(-400);
+}
+
+async function loadLiveRunSnapshot(runId, { silent = false } = {}) {
+  const prev = liveRunSnapshots.get(runId);
+  if (prev?.refreshing) return;
+  if (prev) prev.refreshing = true;
+  try {
+    const r = await fetch(`/api/experiments/runs/${encodeURIComponent(runId)}/live`);
+    if (!r.ok) throw Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    if (data.live) {
+      const mergedEvents = mergeTraceEvents(prev?.events || [], data.events || []);
+      liveRunSnapshots.set(runId, {
+        ...data,
+        events: mergedEvents,
+        fetchedAt: Date.now(),
+        refreshing: false
+      });
+      ui.expLiveRuns.set(runId, {
+        runId: data.runId,
+        experimentId: data.experimentId,
+        variantId: data.variantId,
+        variantLabel: data.variantLabel,
+        repeatIndex: data.repeatIndex,
+        agent: data.agent,
+        model: data.model,
+        phase: data.phase,
+        startedAt: data.startedAt,
+        elapsedMs: data.elapsedMs,
+        counters: data.counters,
+        diffStats: data.diffStats,
+        filesChanged: data.files || [],
+        latestSummary: data.latestSummary,
+        eventCount: mergedEvents.length
+      });
+      if (ui.drawerRunId === runId && !silent) renderRunDrawer();
+      else if (ui.drawerRunId === runId) patchOpenRunDrawerDiff(runId);
+    } else if (data.run) {
+      liveRunSnapshots.delete(runId);
+      ui.expLiveRuns.delete(runId);
+      runDetailCache.set(runId, data.run);
+      if (ui.drawerRunId === runId) renderRunDrawer();
+    }
+  } catch (err) {
+    if (prev) prev.refreshing = false;
+    if (!prev && ui.drawerRunId === runId) {
+      runDetailCache.set(runId, { error: err.message });
+      renderRunDrawer();
+    }
+  }
+}
+
 async function loadRunDetail(runId) {
+  if (ui.expLiveRuns.has(runId)) {
+    return loadLiveRunSnapshot(runId);
+  }
   try {
     const r = await fetch(`/api/experiments/runs/${encodeURIComponent(runId)}`);
     if (!r.ok) throw Error(`HTTP ${r.status}`);
     const data = await r.json();
     runDetailCache.set(runId, data.run);
+    if (data.run?.status === 'running') {
+      await loadLiveRunSnapshot(runId);
+      return;
+    }
     if (ui.drawerRunId === runId) renderDrawer();
   } catch (err) {
     runDetailCache.set(runId, { error: err.message });
@@ -1862,37 +2247,234 @@ async function loadRunDetail(runId) {
   }
 }
 
+function scheduleLiveDiffRefresh(runId) {
+  if (ui.drawerRunId !== runId) return;
+  if (liveDiffRefreshTimer) return;
+  liveDiffRefreshTimer = setTimeout(() => {
+    liveDiffRefreshTimer = null;
+    if (ui.drawerRunId === runId && ui.expLiveRuns.has(runId)) {
+      void loadLiveRunSnapshot(runId, { silent: true });
+    }
+  }, 1800);
+}
+
+function findRunSummaryById(runId) {
+  for (const exp of expState.experiments || []) {
+    const found = (exp.runs || []).find((r) => r.id === runId);
+    if (found) return { exp, run: found };
+  }
+  return { exp: null, run: null };
+}
+
+function patchOpenRunDrawerDiff(runId) {
+  if (ui.drawerRunId !== runId || ui.runDrawerTab !== 'diff') return;
+  const snap = liveRunSnapshots.get(runId);
+  const wrap = $('xray-diff-wrap');
+  if (!snap || !wrap) return;
+  const diffBox = wrap.querySelector('.diff-box');
+  const prevScroll = diffBox?.scrollTop ?? 0;
+  wrap.innerHTML = `${renderChangedFilesList(snap.files || [])}${renderDiffHtml(snap.diff?.patch || '')}`;
+  const nextBox = wrap.querySelector('.diff-box');
+  if (nextBox && prevScroll) nextBox.scrollTop = prevScroll;
+  const tabBtn = document.querySelector('[data-run-tab="diff"]');
+  if (tabBtn) tabBtn.textContent = `Files & Diff (${snap.diff?.files ?? snap.files?.length ?? 0})`;
+}
+
+function patchOpenRunDrawerActivity(runId, changedEvents) {
+  if (ui.drawerRunId !== runId) return;
+  const live = ui.expLiveRuns.get(runId);
+  const snap = liveRunSnapshots.get(runId);
+  const events = snap?.events || [];
+
+  const phaseEl = $('xray-live-phase');
+  if (phaseEl && live?.phase) {
+    phaseEl.textContent = phaseLabel(live.phase);
+    phaseEl.className = `pill-badge ${live.phase === 'verify_queued' ? 'warn' : 'running'}`;
+  }
+  const kpiTools = $('xray-kpi-tools');
+  if (kpiTools && live?.counters) {
+    kpiTools.textContent = `${live.counters.turns} turns · ${live.counters.toolCalls} calls`;
+  }
+  const kpiTok = $('xray-kpi-tokens');
+  if (kpiTok && live?.counters) {
+    kpiTok.textContent = live.counters.total ? fmt(live.counters.total) : '…';
+  }
+  const kpiCost = $('xray-kpi-cost');
+  if (kpiCost && live?.counters) {
+    const hasUsage = live.counters.total > 0 || (live.counters.estCostUsd || 0) > 0;
+    kpiCost.textContent = `${live.counters.input ? `${((live.counters.cached / live.counters.input) * 100).toFixed(0)}% cache · ` : ''}${hasUsage ? usd(live.counters.estCostUsd) : '—'}`;
+  }
+  const kpiDiff = $('xray-kpi-diff');
+  if (kpiDiff && live?.diffStats) {
+    kpiDiff.textContent = `+${live.diffStats.added}/-${live.diffStats.deleted}`;
+  }
+  const kpiFiles = $('xray-kpi-files');
+  if (kpiFiles && live?.diffStats) {
+    kpiFiles.textContent = `${live.diffStats.files} files`;
+  }
+  const actTabBtn = document.querySelector('[data-run-tab="activity"]');
+  if (actTabBtn) actTabBtn.textContent = `Activity (${events.length})`;
+  const diffTabBtn = document.querySelector('[data-run-tab="diff"]');
+  if (diffTabBtn && live?.diffStats) {
+    diffTabBtn.textContent = `Files & Diff (${live.diffStats.files})`;
+  }
+
+  if (ui.runDrawerTab !== 'activity') return;
+  const list = $('xray-activity-list');
+  if (!list || !changedEvents?.length) return;
+  const nearBottom = isNearBottom(list);
+  let mutated = false;
+
+  for (const ev of changedEvents) {
+    const matches = traceMatchesFilter(ev, ui.runActivityFilter);
+    const existing = list.querySelector(`[data-trace-seq="${ev.seq}"]`);
+    if (!matches) {
+      if (existing) {
+        existing.remove();
+        mutated = true;
+      }
+      continue;
+    }
+    const html = renderTraceItemHtml(ev);
+    if (existing) {
+      const wasOpen = existing.querySelector('details')?.open;
+      const tmp = document.createElement('div');
+      tmp.innerHTML = html;
+      const nextEl = tmp.firstElementChild;
+      if (wasOpen) {
+        const det = nextEl.querySelector('details');
+        if (det) det.open = true;
+      }
+      existing.replaceWith(nextEl);
+      mutated = true;
+    } else {
+      list.querySelector('.empty')?.remove();
+      list.insertAdjacentHTML('beforeend', html);
+      mutated = true;
+    }
+  }
+  if (nearBottom && mutated) list.scrollTop = list.scrollHeight;
+}
+
 function renderRunDrawer() {
   const drawer = $('drawer');
   const backdrop = $('drawer-backdrop');
   const runId = ui.drawerRunId;
+  const { exp, run: summaryRun } = findRunSummaryById(runId);
+  const liveSummary = ui.expLiveRuns.get(runId) || null;
+  const liveSnap = liveRunSnapshots.get(runId) || null;
+  const isLive = Boolean(liveSummary || summaryRun?.status === 'running');
   const cached = runDetailCache.get(runId);
 
-  if (!cached) {
+  if (isLive && !liveSnap) {
     $('drawer-body').innerHTML = `<div class="drawer-head">
-      <div><h2 id="drawer-title">Loading run…</h2></div>
-      <div class="drawer-actions"><button type="button" id="drawer-close">Close</button></div>
-    </div><div class="empty">Fetching diff, verify output &amp; judge details…</div>`;
+      <div>
+        <div class="eyebrow">LIVE AGENT X-RAY · ${esc(runId)}</div>
+        <h2 id="drawer-title">${esc(liveSummary?.variantLabel || summaryRun?.variant_label || 'Connecting…')}</h2>
+      </div>
+      <div class="drawer-actions">
+        <button type="button" class="mini-btn run-id-btn" data-copy="${esc(runId)}" title="Copy run ID">⌘ ${esc(runId)}</button>
+        <button type="button" id="drawer-close">Close</button>
+      </div>
+    </div><div class="empty">Loading live agent calls, files &amp; worktree diff…</div>`;
+    drawer.hidden = false;
+    backdrop.hidden = false;
+    void loadLiveRunSnapshot(runId);
+    return;
+  }
+
+  if (!isLive && !cached) {
+    $('drawer-body').innerHTML = `<div class="drawer-head">
+      <div>
+        <div class="eyebrow">AGENT X-RAY · ${esc(runId)}</div>
+        <h2 id="drawer-title">Loading run…</h2>
+      </div>
+      <div class="drawer-actions">
+        <button type="button" class="mini-btn run-id-btn" data-copy="${esc(runId)}" title="Copy run ID">⌘ ${esc(runId)}</button>
+        <button type="button" id="drawer-close">Close</button>
+      </div>
+    </div><div class="empty">Fetching diff, trace, verify output &amp; judge details…</div>`;
     drawer.hidden = false;
     backdrop.hidden = false;
     void loadRunDetail(runId);
     return;
   }
-  if (cached.error && !cached.id) {
+  if (!isLive && cached.error && !cached.id) {
     $('drawer-body').innerHTML = `<div class="drawer-head">
-      <div><h2 id="drawer-title">Run unavailable</h2></div>
-      <div class="drawer-actions"><button type="button" id="drawer-close">Close</button></div>
+      <div>
+        <div class="eyebrow">AGENT X-RAY · ${esc(runId)}</div>
+        <h2 id="drawer-title">Run unavailable</h2>
+      </div>
+      <div class="drawer-actions">
+        <button type="button" class="mini-btn run-id-btn" data-copy="${esc(runId)}" title="Copy run ID">⌘ ${esc(runId)}</button>
+        <button type="button" id="drawer-close">Close</button>
+      </div>
     </div><div class="empty">${esc(cached.error)}</div>`;
     drawer.hidden = false;
     backdrop.hidden = false;
     return;
   }
 
-  const run = cached;
-  const exp = (expState.experiments || []).find((e) => e.id === run.experiment_id);
+  const run = cached ||
+    summaryRun || {
+      id: runId,
+      variant_label: liveSummary?.variantLabel || '',
+      order_index: 0,
+      repeat_index: 0,
+      config: {}
+    };
   const cfg = run.config || {};
   const judge = run.judge || null;
   const rtk = run.rtk_stats || null;
+
+  const traceEvents = isLive ? liveSnap?.events || [] : Array.isArray(run.trace) ? run.trace : [];
+  const diffPatch = isLive ? liveSnap?.diff?.patch || '' : run.diff_patch || '';
+  const changedFiles = isLive ? liveSnap?.files || [] : extractFilesFromPatch(diffPatch);
+  const diffFilesCount = isLive
+    ? (liveSummary?.diffStats?.files ?? liveSnap?.diff?.files ?? changedFiles.length)
+    : run.diff_files || changedFiles.length;
+  const diffAdded = isLive
+    ? (liveSummary?.diffStats?.added ?? liveSnap?.diff?.added ?? 0)
+    : run.diff_added || 0;
+  const diffDeleted = isLive
+    ? (liveSummary?.diffStats?.deleted ?? liveSnap?.diff?.deleted ?? 0)
+    : run.diff_deleted || 0;
+  const liveStartedAt = liveSummary?.startedAt || liveSnap?.startedAt || run.started_at || null;
+  const elapsedMs =
+    isLive && liveStartedAt ? Math.max(0, Date.now() - liveStartedAt) : run.duration_ms;
+  const turns = isLive ? (liveSummary?.counters?.turns ?? 0) : run.turns || 0;
+  const toolCalls = isLive ? (liveSummary?.counters?.toolCalls ?? 0) : run.tool_calls || 0;
+  const totalTokens = isLive ? (liveSummary?.counters?.total ?? 0) : run.total_tokens || 0;
+  const inputTokens = isLive ? (liveSummary?.counters?.input ?? 0) : run.input_tokens || 0;
+  const cachedTokens = isLive ? (liveSummary?.counters?.cached ?? 0) : run.cached_tokens || 0;
+  const estCostUsd = isLive ? (liveSummary?.counters?.estCostUsd ?? 0) : run.est_cost_usd;
+  const curPhase = liveSummary?.phase || liveSnap?.phase || run.status;
+
+  const switcherHtml =
+    exp?.runs?.length > 1
+      ? `<div class="xray-switcher" role="tablist" aria-label="Switch agent run">
+          ${exp.runs
+            .map((r) => {
+              const rLive = ui.expLiveRuns.has(r.id) || r.status === 'running';
+              const activeCls = r.id === runId ? 'active' : '';
+              const tint = rLive
+                ? 'is-running'
+                : r.status === 'done'
+                  ? runPassed(r, exp)
+                    ? 'is-pass'
+                    : 'is-fail'
+                  : r.status === 'failed' || r.status === 'timeout'
+                    ? 'is-fail'
+                    : '';
+              return `<button type="button" class="xray-switch-pill ${activeCls} ${tint}" data-switch-run="${esc(r.id)}" title="${esc(r.variant_label)} · ${esc(r.id)} (${esc(r.status)})">
+                ${rLive ? '<i class="pulse-dot inline"></i>' : ''}
+                <span>${esc(r.variant_label)}</span>
+                ${exp.repeats > 1 ? `<small>#${r.repeat_index + 1}</small>` : ''}
+              </button>`;
+            })
+            .join('')}
+        </div>`
+      : '';
 
   const judgeHtml = !judge
     ? '<div class="empty">Not judged yet. Click <strong>Run Blind Judge</strong> on the experiment to grade this diff with a read-only rubric.</div>'
@@ -1916,12 +2498,61 @@ function renderRunDrawer() {
           </div>
         </div>`;
 
+  const filteredTrace = traceEvents.filter((ev) => traceMatchesFilter(ev, ui.runActivityFilter));
+  const activityHtml = `<div class="xray-activity-bar">
+      <div class="seg">
+        ${[
+          ['all', `All (${traceEvents.length})`],
+          ['tools', `Tools (${traceEvents.filter((e) => e.kind === 'tool_call').length})`],
+          ['files', `Files (${traceEvents.filter((e) => traceMatchesFilter(e, 'files')).length})`],
+          ['errors', `Errors (${traceEvents.filter((e) => e.status === 'error').length})`]
+        ]
+          .map(
+            ([k, lbl]) =>
+              `<button type="button" class="${ui.runActivityFilter === k ? 'active' : ''}" data-activity-filter="${k}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+      ${isLive ? '<span class="muted mono" style="font-size:11px">Streaming live</span>' : ''}
+    </div>
+    <div id="xray-activity-list" class="xray-activity-list" data-run-id="${esc(runId)}" data-rendered-filter="${esc(ui.runActivityFilter)}">
+      ${
+        filteredTrace.length
+          ? filteredTrace.map(renderTraceItemHtml).join('')
+          : `<div class="empty">${isLive ? 'Waiting for first tool call or message from agent…' : 'No activity trace recorded for this run.'}</div>`
+      }
+    </div>`;
+
+  const diffTabHtml = `<div class="xray-diff-toolbar">
+      <span class="muted mono" style="font-size:11.5px">${isLive ? 'Live read-only worktree snapshot (auto-updates on file edits)' : `Captured diff · ${diffFilesCount} file${diffFilesCount === 1 ? '' : 's'}`}</span>
+      <div class="exp-presets">
+        ${isLive ? `<button type="button" class="mini-btn" data-refresh-live-diff="${esc(runId)}">↻ Refresh diff</button>` : ''}
+        ${diffPatch ? `<button type="button" class="mini-btn" data-copy="${esc(diffPatch)}">Copy diff</button>` : ''}
+      </div>
+    </div>
+    <div id="xray-diff-wrap" data-run-id="${esc(runId)}">
+      ${renderChangedFilesList(changedFiles)}
+      ${renderDiffHtml(diffPatch)}
+    </div>`;
+
+  const verifyTabHtml = isLive
+    ? `<div class="diff-box">${esc(
+        curPhase === 'verify_queued'
+          ? 'Agent finished coding — waiting in queue for serialized verify slot…'
+          : curPhase === 'verify'
+            ? `Running verification command: ${exp?.verify_cmd || ''}`
+            : 'Verification runs automatically after the agent finishes coding.'
+      )}</div>`
+    : `<div class="diff-box">${esc(run.verify_output || '(no verification output)')}</div>`;
+
   const tabBody =
-    ui.runDrawerTab === 'diff'
-      ? renderDiffHtml(run.diff_patch)
-      : ui.runDrawerTab === 'verify'
-        ? `<div class="diff-box">${esc(run.verify_output || '(no verification output)')}</div>`
-        : judgeHtml;
+    ui.runDrawerTab === 'activity'
+      ? activityHtml
+      : ui.runDrawerTab === 'diff'
+        ? diffTabHtml
+        : ui.runDrawerTab === 'verify'
+          ? verifyTabHtml
+          : judgeHtml;
 
   const rateBtns = [1, 2, 3, 4, 5]
     .map(
@@ -1930,54 +2561,84 @@ function renderRunDrawer() {
     )
     .join('');
 
+  const wasOpen = !drawer.hidden;
+  const prevList = wasOpen ? $('xray-activity-list') : null;
+  const sameActivityList = Boolean(
+    prevList &&
+    prevList.dataset.runId === runId &&
+    prevList.dataset.renderedFilter === ui.runActivityFilter
+  );
+  const activityScroll = resolveActivityScroll({ prevList, sameList: sameActivityList, isLive });
+  const openTraceSeqs = sameActivityList
+    ? new Set(
+        [...prevList.querySelectorAll('[data-trace-seq]')]
+          .filter((el) => el.querySelector('details')?.open)
+          .map((el) => el.dataset.traceSeq)
+      )
+    : null;
+  const prevDiffScroll =
+    wasOpen && $('xray-diff-wrap')?.dataset.runId === runId
+      ? ($('xray-diff-wrap').querySelector('.diff-box')?.scrollTop ?? 0)
+      : 0;
+  const prevDrawerScroll = wasOpen && drawer.dataset.runId === runId ? drawer.scrollTop : 0;
+
+  drawer.dataset.runId = runId;
   $('drawer-body').innerHTML = `
     <div class="drawer-head">
       <div>
-        <div class="eyebrow">EXPERIMENT RUN · #${run.order_index + 1} · REPEAT ${run.repeat_index + 1}</div>
-        <h2 id="drawer-title">${esc(run.variant_label)} ${statusPill(run.status)}</h2>
+        <div class="eyebrow">${isLive ? 'LIVE AGENT X-RAY' : 'AGENT X-RAY'} · #${(run.order_index ?? 0) + 1} · REPEAT ${(run.repeat_index ?? 0) + 1} · ${esc(run.id)}</div>
+        <h2 id="drawer-title">${esc(run.variant_label)} ${isLive ? `<span class="pill-badge ${curPhase === 'verify_queued' ? 'warn' : 'running'}" id="xray-live-phase">${esc(phaseLabel(curPhase))}</span>` : statusPill(run.status)}</h2>
         ${renderSettingChips(cfg, run.is_baseline)}
       </div>
       <div class="drawer-actions">
-        ${run.diff_patch ? `<button type="button" class="mini-btn" data-copy="${esc(run.diff_patch)}">Copy diff</button>` : ''}
+        <button type="button" class="mini-btn run-id-btn" data-copy="${esc(run.id)}" title="Copy run ID ${esc(run.id)}">⌘ ${esc(run.id)}</button>
+        ${diffPatch ? `<button type="button" class="mini-btn" data-copy="${esc(diffPatch)}">Copy diff</button>` : ''}
         <button type="button" id="drawer-close">Close</button>
       </div>
     </div>
+
+    ${switcherHtml}
 
     ${run.error ? `<p class="warning" style="color:var(--coral);margin-bottom:12px">${esc(run.error)}</p>` : ''}
 
     <div class="drawer-kpis">
       <div class="mini-kpi">
         <div class="k">Speed</div>
-        <div class="v">${run.duration_ms != null ? fmtDur(run.duration_ms) : '—'}</div>
-        <div class="s">${run.first_token_ms != null ? `TTFT ${fmtDur(run.first_token_ms)}` : `${run.turns} turns · ${run.tool_calls} tools`}</div>
+        <div class="v" ${isLive ? `data-live-elapsed="${esc(runId)}" data-started-at="${liveStartedAt || ''}"` : ''}>${elapsedMs != null ? fmtDur(elapsedMs) : '—'}</div>
+        <div class="s" id="xray-kpi-tools">${!isLive && run.first_token_ms != null ? `TTFT ${fmtDur(run.first_token_ms)} · ` : ''}${turns} turns · ${toolCalls} calls</div>
       </div>
       <div class="mini-kpi">
         <div class="k">Tokens</div>
-        <div class="v">${fmt(run.total_tokens)}</div>
-        <div class="s">${run.input_tokens ? `${((run.cached_tokens / run.input_tokens) * 100).toFixed(0)}% cache · ` : ''}${usd(run.est_cost_usd)}</div>
+        <div class="v" id="xray-kpi-tokens">${totalTokens ? fmt(totalTokens) : isLive ? '…' : '0'}</div>
+        <div class="s" id="xray-kpi-cost">${inputTokens ? `${((cachedTokens / inputTokens) * 100).toFixed(0)}% cache · ` : ''}${!isLive || totalTokens > 0 || (estCostUsd || 0) > 0 ? usd(estCostUsd) : '—'}</div>
       </div>
       <div class="mini-kpi">
         <div class="k">Verify</div>
-        <div class="v">${run.verify_exit_code === null ? '—' : run.verify_exit_code === 0 ? 'PASS' : `EXIT ${run.verify_exit_code}`}</div>
-        <div class="s">${run.verify_duration_ms != null ? fmtDur(run.verify_duration_ms) : exp?.verify_cmd ? 'not run' : 'no check cmd'}</div>
+        <div class="v">${isLive ? esc(phaseLabel(curPhase).toUpperCase()) : run.verify_exit_code === null ? '—' : run.verify_exit_code === 0 ? 'PASS' : `EXIT ${run.verify_exit_code}`}</div>
+        <div class="s">${run.verify_duration_ms != null ? fmtDur(run.verify_duration_ms) : exp?.verify_cmd ? (isLive ? 'serialized after agent' : 'not run') : 'no check cmd'}</div>
       </div>
       <div class="mini-kpi">
         <div class="k">Diff${rtk ? ' · RTK' : ''}</div>
-        <div class="v">+${run.diff_added}/-${run.diff_deleted}</div>
-        <div class="s">${run.diff_files} files${rtk ? ` · RTK -${compact(rtk.savedTokens)} (${(rtk.savingsPct || 0).toFixed(0)}%)` : ''}</div>
+        <div class="v" id="xray-kpi-diff">+${diffAdded}/-${diffDeleted}</div>
+        <div class="s" id="xray-kpi-files">${diffFilesCount} files${rtk ? ` · RTK -${compact(rtk.savedTokens)} (${(rtk.savingsPct || 0).toFixed(0)}%)` : ''}</div>
       </div>
     </div>
 
-    <div class="rate-bar">
-      <span class="muted mono">Manual rating:</span>
-      <div class="rate-stars">${rateBtns}</div>
-      <input type="text" id="run-rate-notes" value="${esc(run.human_notes || '')}" placeholder="Notes on code quality…" />
-      <button type="button" class="mini-btn" id="run-rate-save" data-rate-run="${esc(run.id)}">Save</button>
-    </div>
+    ${
+      !isLive
+        ? `<div class="rate-bar">
+            <span class="muted mono">Manual rating:</span>
+            <div class="rate-stars">${rateBtns}</div>
+            <input type="text" id="run-rate-notes" value="${esc(run.human_notes || '')}" placeholder="Notes on code quality…" />
+            <button type="button" class="mini-btn" id="run-rate-save" data-rate-run="${esc(run.id)}">Save</button>
+          </div>`
+        : ''
+    }
 
     <div class="panel-head" style="margin-bottom:10px">
       <div class="seg">
-        <button type="button" class="${ui.runDrawerTab === 'diff' ? 'active' : ''}" data-run-tab="diff">Diff (${run.diff_files})</button>
+        <button type="button" class="${ui.runDrawerTab === 'activity' ? 'active' : ''}" data-run-tab="activity">Activity (${traceEvents.length})</button>
+        <button type="button" class="${ui.runDrawerTab === 'diff' ? 'active' : ''}" data-run-tab="diff">Files &amp; Diff (${diffFilesCount})</button>
         <button type="button" class="${ui.runDrawerTab === 'verify' ? 'active' : ''}" data-run-tab="verify">Verify log</button>
         <button type="button" class="${ui.runDrawerTab === 'judge' ? 'active' : ''}" data-run-tab="judge">Blind Judge${judge?.overall ? ` (${judge.overall}/5)` : ''}</button>
       </div>
@@ -1989,6 +2650,22 @@ function renderRunDrawer() {
 
   drawer.hidden = false;
   backdrop.hidden = false;
+  if (prevDrawerScroll) drawer.scrollTop = prevDrawerScroll;
+  if (prevDiffScroll) {
+    const nextDiffBox = $('xray-diff-wrap')?.querySelector('.diff-box');
+    if (nextDiffBox) nextDiffBox.scrollTop = prevDiffScroll;
+  }
+  const nextList = $('xray-activity-list');
+  if (nextList) {
+    if (openTraceSeqs?.size) {
+      for (const seq of openTraceSeqs) {
+        const det = nextList.querySelector(`[data-trace-seq="${CSS.escape(seq)}"] details`);
+        if (det) det.open = true;
+      }
+    }
+    if (activityScroll.stickToBottom) nextList.scrollTop = nextList.scrollHeight;
+    else if (activityScroll.scrollTop !== null) nextList.scrollTop = activityScroll.scrollTop;
+  }
 }
 
 function renderDrawer() {
@@ -2159,7 +2836,7 @@ function render({ reveal = false } = {}) {
 
   const filters = currentFilters();
   const sel = selectData(state.sessions, filters);
-  for (const id of Object.keys(comboState)) syncComboTrigger(id);
+  for (const id of FILTER_IDS) syncCombo(id);
   renderChips();
 
   $('content').innerHTML =
@@ -2168,7 +2845,7 @@ function render({ reveal = false } = {}) {
       : ui.tab === 'branches'
         ? branchesView(sel)
         : ui.tab === 'experiments'
-          ? experimentsView(sel)
+          ? experimentsView(filters.project)
           : sessionsView(sel);
 
   if (searchFocused) {
@@ -2190,9 +2867,39 @@ function defaultAgent() {
   return 'copilot';
 }
 
+function agentOptions(caps = expState.capabilities || {}) {
+  return AGENT_OPTIONS.map((a) => [a, caps[a]?.available === false ? `${a} (missing)` : a]);
+}
+
+function syncExpHarnessUi() {
+  const chk = $('exp-advanced-harness');
+  if (chk) chk.checked = expAdvancedHarness;
+  const judgeAgentField = $('exp-judge-agent-field');
+  if (judgeAgentField) judgeAgentField.hidden = !expAdvancedHarness;
+  const judgeFields = $('exp-judge-fields');
+  if (judgeFields) judgeFields.classList.toggle('single-col', !expAdvancedHarness);
+}
+
 function buildPresetVariants(kind) {
   const ag = defaultAgent();
   const rtkAvail = Boolean(expState.capabilities?.rtk?.available);
+  if (kind === 'harnesses') {
+    const caps = expState.capabilities || {};
+    const avail = AGENT_OPTIONS.filter((a) => caps[a]?.available);
+    const agents = avail.length >= 2 ? avail : [...AGENT_OPTIONS];
+    const names = { copilot: 'Copilot CLI', claude: 'Claude Code', codex: 'Codex CLI' };
+    return agents.map((agent, idx) => ({
+      label: names[agent] || agent,
+      isBaseline: idx === 0,
+      agent,
+      model: '',
+      effort: 'default',
+      rtk: 'off',
+      instructions: 'project',
+      customInstructions: '',
+      mcp: 'off'
+    }));
+  }
   if (kind === 'rtk') {
     return [
       {
@@ -2236,7 +2943,7 @@ function buildPresetVariants(kind) {
         label: 'Claude Sonnet 4.6',
         isBaseline: true,
         agent: ag,
-        model: 'claude-sonnet-4-6',
+        model: ag === 'copilot' ? 'claude-sonnet-4.6' : 'claude-sonnet-4-6',
         effort: 'medium',
         rtk: 'off',
         instructions: 'project',
@@ -2340,10 +3047,14 @@ function syncDraftVariantsFromDom() {
   if (!container) return;
   const cards = [...container.querySelectorAll('.var-card')];
   if (!cards.length) return;
+  const fallbackAgent = defaultAgent();
   draftVariants = cards.map((card, i) => ({
+    id: draftVariants[i]?.id || '',
     label: card.querySelector('[data-vf="label"]')?.value || `Variant ${i + 1}`,
     isBaseline: Boolean(card.querySelector('[data-vf="isBaseline"]')?.checked),
-    agent: card.querySelector('[data-vf="agent"]')?.value || 'copilot',
+    agent: expAdvancedHarness
+      ? card.querySelector('[data-vf="agent"]')?.value || fallbackAgent
+      : fallbackAgent,
     model: card.querySelector('[data-vf="model"]')?.value || '',
     effort: card.querySelector('[data-vf="effort"]')?.value || 'default',
     rtk: card.querySelector('[data-vf="rtk"]')?.value || 'off',
@@ -2372,21 +3083,23 @@ function makeEl(tag, attrs = {}, children = []) {
 }
 
 function makeSelect(field, title, current, options) {
-  const sel = makeEl('select', { 'data-vf': field, title });
-  for (const [val, label] of options) {
-    const o = makeEl('option', { value: val, textContent: label });
-    if (val === current) o.selected = true;
-    sel.append(o);
-  }
-  return sel;
+  return createCombo({
+    value: current,
+    options,
+    title,
+    ariaLabel: title,
+    inputAttrs: { 'data-vf': field }
+  });
 }
 
 function renderDraftVariants() {
   const container = $('exp-variants');
   if (!container) return;
   const caps = expState.capabilities || {};
+  const fallbackAgent = defaultAgent();
 
   const cards = draftVariants.map((v, i) => {
+    const knownModels = knownModelList(v.agent || fallbackAgent);
     const baseLabel = makeEl(
       'label',
       {
@@ -2408,63 +3121,69 @@ function renderDraftVariants() {
       ]
     );
 
-    const row = makeEl('div', { className: 'var-row' }, [
-      baseLabel,
-      makeEl('input', {
-        'data-vf': 'label',
-        value: v.label,
-        placeholder: 'Label'
-      }),
-      makeSelect('agent', 'Agent CLI', v.agent, [
-        ['copilot', caps.copilot?.available === false ? 'copilot (missing)' : 'copilot'],
-        ['claude', caps.claude?.available === false ? 'claude (missing)' : 'claude'],
-        ['codex', caps.codex?.available === false ? 'codex (missing)' : 'codex']
-      ]),
-      makeEl('input', {
-        'data-vf': 'model',
-        list: 'known-models',
-        value: v.model,
-        placeholder: 'Model (default)'
-      }),
-      makeSelect('effort', 'Reasoning effort', v.effort, [
-        ['default', 'effort: auto'],
-        ['low', 'low'],
-        ['medium', 'medium'],
-        ['high', 'high'],
-        ['xhigh', 'xhigh']
-      ]),
-      makeSelect('rtk', 'RTK compression', v.rtk, [
-        ['off', 'RTK: off'],
-        ['on', 'RTK: on'],
-        ['ultra', 'RTK: ultra']
-      ]),
-      makeSelect('instructions', 'Instructions mode', v.instructions, [
-        ['project', 'instr: project'],
-        ['none', 'instr: none'],
-        ['custom', 'instr: custom']
-      ]),
-      makeSelect('mcp', 'MCP servers', v.mcp, [
-        ['off', 'MCP: off'],
-        ['default', 'MCP: on']
-      ]),
-      makeEl('div', { style: 'display:flex;gap:4px' }, [
-        makeEl('button', {
-          type: 'button',
-          className: 'mini-btn',
-          'data-var-dup': i,
-          title: 'Duplicate',
-          textContent: '⧉'
+    const row = makeEl(
+      'div',
+      { className: expAdvancedHarness ? 'var-row' : 'var-row no-harness' },
+      [
+        baseLabel,
+        makeEl('input', {
+          'data-vf': 'label',
+          value: v.label,
+          placeholder: 'Label'
         }),
-        makeEl('button', {
-          type: 'button',
-          className: 'mini-btn danger',
-          'data-var-del': i,
-          title: 'Remove',
-          disabled: draftVariants.length <= 1,
-          textContent: '×'
-        })
-      ])
-    ]);
+        expAdvancedHarness ? makeSelect('agent', 'Agent CLI', v.agent, agentOptions(caps)) : null,
+        createCombo({
+          value: v.model,
+          options: knownModels,
+          searchable: true,
+          allowCustom: true,
+          emptyLabel: 'Default (auto)',
+          placeholder: 'Model (default)',
+          searchPlaceholder: 'Filter or type model…',
+          title: 'Model',
+          ariaLabel: 'Model',
+          inputAttrs: { 'data-vf': 'model' }
+        }),
+        makeSelect('effort', 'Reasoning effort', v.effort, [
+          ['default', 'effort: auto'],
+          ['low', 'low'],
+          ['medium', 'medium'],
+          ['high', 'high'],
+          ['xhigh', 'xhigh']
+        ]),
+        makeSelect('rtk', 'RTK compression', v.rtk, [
+          ['off', 'RTK: off'],
+          ['on', 'RTK: on'],
+          ['ultra', 'RTK: ultra']
+        ]),
+        makeSelect('instructions', 'Instructions mode', v.instructions, [
+          ['project', 'instr: project'],
+          ['none', 'instr: none'],
+          ['custom', 'instr: custom']
+        ]),
+        makeSelect('mcp', 'MCP servers', v.mcp, [
+          ['off', 'MCP: off'],
+          ['default', 'MCP: on']
+        ]),
+        makeEl('div', { style: 'display:flex;gap:4px' }, [
+          makeEl('button', {
+            type: 'button',
+            className: 'mini-btn',
+            'data-var-dup': i,
+            title: 'Duplicate',
+            textContent: '⧉'
+          }),
+          makeEl('button', {
+            type: 'button',
+            className: 'mini-btn danger',
+            'data-var-del': i,
+            title: 'Remove',
+            disabled: draftVariants.length <= 1,
+            textContent: '×'
+          })
+        ])
+      ]
+    );
 
     const card = makeEl(
       'div',
@@ -2491,54 +3210,137 @@ function renderDraftVariants() {
   container.replaceChildren(...cards);
 }
 
-function openExpModal(cloneFrom = null) {
+function syncExpModalModeUi() {
+  const isEdit = Boolean(editingExpId);
+  const titleEl = $('exp-modal-title');
+  const saveBtn = $('exp-save');
+  const submitBtn = $('exp-submit');
+  if (titleEl) titleEl.textContent = isEdit ? 'Edit A/B Experiment' : 'New A/B Experiment';
+  if (saveBtn) {
+    saveBtn.hidden = !isEdit;
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Save Changes';
+  }
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = isEdit ? 'Save & Re-run' : 'Start Experiment';
+  }
+}
+
+let expScriptsReqSeq = 0;
+let expLastAutoVerifyCmd = '';
+let expLastAutoSetupCmd = '';
+
+async function loadExpRepoScripts(repoPath, { preserveValue = false } = {}) {
+  const clean = String(repoPath || '').trim();
+  const reqSeq = ++expScriptsReqSeq;
+  if (!clean) {
+    setComboOptions('exp-verify-combo', [], { clearInvalid: false });
+    return;
+  }
+  try {
+    const r = await fetch(`/api/scm/scripts?repo=${encodeURIComponent(clean)}`);
+    const data = await r.json();
+    if (reqSeq !== expScriptsReqSeq) return;
+    setComboOptions('exp-verify-combo', buildVerifyScriptOptions(data.scripts || []), {
+      clearInvalid: false
+    });
+    const f = $('expform');
+    if (f && !preserveValue) {
+      const curVerify = f.elements.verifyCmd.value;
+      if (!curVerify || curVerify === expLastAutoVerifyCmd) {
+        const nextVerify = data.prefs?.verifyCmd || '';
+        setComboValue('exp-verify-combo', nextVerify);
+        expLastAutoVerifyCmd = nextVerify;
+      }
+      const curSetup = f.elements.setupCmd.value;
+      if (!curSetup || curSetup === expLastAutoSetupCmd) {
+        const nextSetup =
+          data.prefs?.setupCmd || (data.packageManager === 'pnpm' ? 'pnpm i --prefer-offline' : '');
+        f.elements.setupCmd.value = nextSetup;
+        expLastAutoSetupCmd = nextSetup;
+      }
+    }
+  } catch {
+    if (reqSeq === expScriptsReqSeq) {
+      setComboOptions('exp-verify-combo', [], { clearInvalid: false });
+    }
+  }
+}
+
+function openExpModal(sourceExp = null, { isEdit = false } = {}) {
   const f = $('expform');
+  editingExpId = isEdit && sourceExp ? sourceExp.id : null;
+  expLastAutoVerifyCmd = '';
+  expLastAutoSetupCmd = '';
   const repos = [
     ...new Set(state.sessions.map((s) => s.project).filter((p) => p && p !== 'unknown'))
   ].toSorted();
-  const models = [
-    ...new Set(state.sessions.flatMap((s) => (s.events || []).map((e) => e.model)).filter(Boolean))
-  ].toSorted();
-  $('known-repos').innerHTML = repos.map((r) => `<option value="${esc(r)}"></option>`).join('');
-  $('known-models').innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join('');
+  const baseAgent = defaultAgent();
+  const judgeAgent = sourceExp?.judge?.agent || baseAgent;
+  setComboOptions(
+    'exp-repo-combo',
+    repos.map((r) => ({ value: r, label: projectName(r), sub: r }))
+  );
+  setComboOptions('exp-verify-combo', [], { clearInvalid: false });
+  setComboOptions('exp-judge-agent-combo', agentOptions(expState.capabilities));
+  setComboOptions('exp-judge-model-combo', knownModelList(judgeAgent));
   $('exp-caps-pills').innerHTML = renderCapsPills(expState.capabilities);
   $('exp-form-error').textContent = '';
 
-  if (cloneFrom) {
-    f.elements.name.value = `${cloneFrom.name} (copy)`;
-    f.elements.repo.value = cloneFrom.repo || '';
-    f.elements.baseRef.value = cloneFrom.base_ref || 'HEAD';
-    f.elements.repeats.value = cloneFrom.repeats || 1;
-    f.elements.timeoutSec.value = cloneFrom.timeout_sec || 600;
-    f.elements.prompt.value = cloneFrom.prompt || '';
-    f.elements.setupCmd.value = cloneFrom.setup_cmd || '';
-    f.elements.verifyCmd.value = cloneFrom.verify_cmd || '';
-    f.elements.judgeEnabled.checked = Boolean(cloneFrom.judge?.enabled);
-    f.elements.judgeAgent.value = cloneFrom.judge?.agent || defaultAgent();
-    f.elements.judgeModel.value = cloneFrom.judge?.model || '';
-    f.elements.keepWorktrees.checked = Boolean(cloneFrom.keep_worktrees);
-    draftVariants = (cloneFrom.variants || []).map((v) => ({ ...v }));
+  if (sourceExp) {
+    f.elements.name.value = isEdit ? sourceExp.name || '' : `${sourceExp.name} (copy)`;
+    setComboValue('exp-repo-combo', sourceExp.repo || '');
+    f.elements.baseRef.value = sourceExp.base_ref || 'HEAD';
+    f.elements.repeats.value = sourceExp.repeats || 1;
+    if (f.elements.concurrency) f.elements.concurrency.value = sourceExp.concurrency || 3;
+    f.elements.timeoutMin.value = Math.min(
+      60,
+      Math.max(1, Math.round((sourceExp.timeout_sec || 3600) / 60))
+    );
+    f.elements.prompt.value = sourceExp.prompt || '';
+    f.elements.setupCmd.value = sourceExp.setup_cmd || '';
+    setComboValue('exp-verify-combo', sourceExp.verify_cmd || '');
+    f.elements.judgeEnabled.checked = Boolean(sourceExp.judge?.enabled);
+    setComboValue('exp-judge-agent-combo', sourceExp.judge?.agent || baseAgent);
+    setComboValue('exp-judge-model-combo', sourceExp.judge?.model || '');
+    f.elements.keepWorktrees.checked = Boolean(sourceExp.keep_worktrees);
+    draftVariants = (sourceExp.variants || []).map((v) => ({
+      ...v,
+      id: isEdit ? v.id || '' : ''
+    }));
+    expAdvancedHarness =
+      baseAgent !== 'copilot' ||
+      draftVariants.some((v) => (v.agent || 'copilot') !== baseAgent) ||
+      Boolean(sourceExp.judge?.agent && sourceExp.judge.agent !== baseAgent);
   } else {
     f.reset();
     f.elements.baseRef.value = 'HEAD';
     f.elements.repeats.value = 1;
-    f.elements.timeoutSec.value = 600;
-    f.elements.repo.value = $('project').value || repos[0] || '';
-    f.elements.judgeAgent.value = defaultAgent();
+    if (f.elements.concurrency) f.elements.concurrency.value = 3;
+    f.elements.timeoutMin.value = 60;
+    setComboValue('exp-repo-combo', $('project').value || repos[0] || '');
+    setComboValue('exp-verify-combo', '');
+    setComboValue('exp-judge-agent-combo', baseAgent);
+    setComboValue('exp-judge-model-combo', '');
     draftVariants = buildPresetVariants('rtk');
+    expAdvancedHarness = baseAgent !== 'copilot';
   }
   $('exp-judge-fields').style.display = f.elements.judgeEnabled.checked ? '' : 'none';
+  syncExpModalModeUi();
+  syncExpHarnessUi();
   renderDraftVariants();
   $('exp-modal').showModal();
+  void loadExpRepoScripts(f.elements.repo.value, { preserveValue: Boolean(sourceExp) });
 }
 
 function openEdit(id) {
   editing = state.sessions.find((s) => s.id === id);
   if (!editing) return;
   const f = $('tagform');
-  f.elements.strategy.value = editing.strategy || '';
+  setComboValue('tag-strategy-combo', editing.strategy || '');
   f.elements.task.value = editing.task || '';
-  f.elements.outcome.value = editing.outcome || 'unknown';
+  setComboValue('tag-outcome-combo', editing.outcome || 'unknown');
   f.elements.capture.checked = false;
   $('sessionlabel').textContent = `${editing.project} · ${fmtDate(editing.started)}`;
   $('formerror').textContent = '';
@@ -2600,6 +3402,18 @@ function trackNewEvents(sessions) {
   return newlyAdded.size;
 }
 
+function refreshProjectOptions(clearInvalid = false) {
+  opts('project', collectProjectOptions(state.sessions, expState.experiments), clearInvalid);
+}
+
+function alignProjectFilterToRepo(repo) {
+  const cur = $('project').value;
+  if (cur && repo && !sameProjectPath(cur, repo)) {
+    $('project').value = repo;
+    persistSelections();
+  }
+}
+
 async function load({ forceRender = false, reveal = false } = {}) {
   try {
     const r = await fetch('/api/data');
@@ -2611,12 +3425,22 @@ async function load({ forceRender = false, reveal = false } = {}) {
 
     if (versionChanged || forceRender) {
       const added = trackNewEvents(state.sessions);
-      opts('provider', [...new Set(state.sessions.map((s) => s.provider || 'codex'))].toSorted());
-      opts('project', [...new Set(state.sessions.map((s) => s.project))].toSorted());
-      opts('branch', [...new Set(state.sessions.map((s) => s.branch).filter(Boolean))].toSorted());
+      const clearInvalid = Boolean(state.scan?.last) && !state.scan?.scanning;
+      opts(
+        'provider',
+        [...new Set(state.sessions.map((s) => s.provider || 'codex'))].toSorted(),
+        clearInvalid
+      );
+      refreshProjectOptions(clearInvalid && experimentsLoaded);
+      opts(
+        'branch',
+        [...new Set(state.sessions.map((s) => s.branch).filter(Boolean))].toSorted(),
+        clearInvalid
+      );
       opts(
         'model',
-        [...new Set(state.sessions.flatMap((s) => s.events.map((e) => e.model)))].toSorted()
+        [...new Set(state.sessions.flatMap((s) => s.events.map((e) => e.model)))].toSorted(),
+        clearInvalid
       );
       if (added > 0) updateLivePill(true);
       render({ reveal });
@@ -2635,6 +3459,17 @@ async function loadExperiments({ includeCaps = false } = {}) {
       const data = await expRes.json();
       expState.experiments = data.experiments || [];
       expState.activeId = data.activeId || null;
+      const activeIds = new Set();
+      for (const lr of data.liveRuns || []) {
+        activeIds.add(lr.runId);
+        ui.expLiveRuns.set(lr.runId, { ...ui.expLiveRuns.get(lr.runId), ...lr });
+      }
+      for (const key of ui.expLiveRuns.keys()) {
+        if (!activeIds.has(key)) ui.expLiveRuns.delete(key);
+      }
+      syncElapsedTicker();
+      experimentsLoaded = true;
+      refreshProjectOptions(Boolean(state.scan?.last) && !state.scan?.scanning);
     }
     if (capsRes?.ok) {
       expState.capabilities = await capsRes.json();
@@ -2644,16 +3479,116 @@ async function loadExperiments({ includeCaps = false } = {}) {
   } catch {}
 }
 
-function patchLiveBanner(ev) {
-  const banner = $('exp-live-banner');
-  if (!banner || ev.experimentId !== ui.selectedExpId) return false;
-  const phaseEl = $('exp-live-phase');
-  const tailEl = $('exp-live-tail');
-  const elapEl = $('exp-live-elapsed');
-  if (phaseEl && ev.phase) phaseEl.textContent = ev.phase;
-  if (tailEl && ev.tail) tailEl.textContent = ev.tail;
-  if (elapEl && Number.isFinite(ev.elapsedMs)) elapEl.textContent = fmtDur(ev.elapsedMs);
+function syncElapsedTicker() {
+  const hasLive = ui.expLiveRuns.size > 0;
+  if (hasLive && !liveElapsedTicker) {
+    liveElapsedTicker = setInterval(() => {
+      if (!ui.expLiveRuns.size) {
+        clearInterval(liveElapsedTicker);
+        liveElapsedTicker = null;
+        return;
+      }
+      const now = Date.now();
+      for (const el of document.querySelectorAll('[data-live-elapsed]')) {
+        const started = Number(el.dataset.startedAt || 0);
+        if (started > 0) el.textContent = fmtDur(Math.max(0, now - started));
+      }
+    }, 1000);
+  } else if (!hasLive && liveElapsedTicker) {
+    clearInterval(liveElapsedTicker);
+    liveElapsedTicker = null;
+  }
+}
+
+function patchLiveRunRow(d) {
+  if (!d?.runId || d.experimentId !== ui.selectedExpId) return false;
+  const idEsc = CSS.escape(d.runId);
+  const row = document.querySelector(`[data-live-run-row="${idEsc}"]`);
+  if (!row) return false;
+  const statusEl = row.querySelector(`[data-live-row-status="${idEsc}"]`);
+  if (statusEl && d.phase) {
+    statusEl.innerHTML = `<span class="pill-badge ${d.phase === 'verify_queued' ? 'warn' : 'running'}">${esc(phaseLabel(d.phase))}</span>`;
+  }
+  const verifyEl = row.querySelector(`[data-live-row-verify="${idEsc}"]`);
+  if (verifyEl && verifyEl.dataset.hasVerify === '1' && d.phase) {
+    verifyEl.innerHTML =
+      d.phase === 'verify_queued'
+        ? '<span class="pill-badge warn">QUEUED</span>'
+        : d.phase === 'verify'
+          ? '<span class="pill-badge running">VERIFYING</span>'
+          : '<span class="muted">—</span>';
+  }
+  const elapsedEl = row.querySelector(`[data-live-elapsed="${idEsc}"]`);
+  if (elapsedEl) {
+    if (d.startedAt) elapsedEl.dataset.startedAt = String(d.startedAt);
+    const elapsedMs = d.startedAt ? Math.max(0, Date.now() - d.startedAt) : d.elapsedMs;
+    if (elapsedMs != null) elapsedEl.textContent = fmtDur(elapsedMs);
+  }
+  if (d.counters) {
+    const tok = d.counters.total || 0;
+    const cost = d.counters.estCostUsd;
+    const tokEl = row.querySelector(`[data-live-row-tokens="${idEsc}"]`);
+    if (tokEl) tokEl.textContent = tok ? fmt(tok) : '—';
+    const costEl = row.querySelector(`[data-live-row-cost="${idEsc}"]`);
+    if (costEl) costEl.textContent = cost != null && (tok > 0 || cost > 0) ? usd(cost) : '—';
+  }
+  if (d.diffStats) {
+    const diffEl = row.querySelector(`[data-live-row-diff="${idEsc}"]`);
+    if (diffEl) {
+      const df = d.diffStats.files || 0;
+      diffEl.textContent = df
+        ? `+${d.diffStats.added || 0}/-${d.diffStats.deleted || 0} (${df}f)`
+        : '—';
+    }
+  }
   return true;
+}
+
+function patchLiveAgentCard(d) {
+  if (!d?.runId || d.experimentId !== ui.selectedExpId) return false;
+  patchLiveRunRow(d);
+  const card = document.querySelector(`[data-live-card="${CSS.escape(d.runId)}"]`);
+  if (!card) return false;
+  const phaseEl = card.querySelector(`[data-live-phase="${CSS.escape(d.runId)}"]`);
+  if (phaseEl && d.phase) {
+    phaseEl.textContent = phaseLabel(d.phase);
+    phaseEl.className = `pill-badge ${d.phase === 'verify_queued' ? 'warn' : 'running'}`;
+  }
+  const summaryEl = card.querySelector(`[data-live-summary="${CSS.escape(d.runId)}"]`);
+  if (summaryEl && d.latestSummary) summaryEl.textContent = d.latestSummary;
+  const statsEl = card.querySelector(`[data-live-stats="${CSS.escape(d.runId)}"]`);
+  if (statsEl && d.counters) {
+    const elapsedMs = d.startedAt ? Math.max(0, Date.now() - d.startedAt) : d.elapsedMs;
+    const calls = d.counters.toolCalls || 0;
+    const turns = d.counters.turns || 0;
+    const tokens = d.counters.total || 0;
+    const cost = d.counters.estCostUsd || 0;
+    const df = d.diffStats?.files || 0;
+    const da = d.diffStats?.added || 0;
+    const dd = d.diffStats?.deleted || 0;
+    statsEl.innerHTML = `<span data-live-elapsed="${esc(d.runId)}" data-started-at="${d.startedAt || ''}">${elapsedMs != null ? esc(fmtDur(elapsedMs)) : '—'}</span>
+      <span>${calls} calls${turns ? ` · ${turns}t` : ''}</span>
+      ${tokens > 0 ? `<span>${esc(compact(tokens))} tok${cost > 0 ? ` · ${esc(usd(cost))}` : ''}</span>` : ''}
+      <span>${df ? `${df}f +${da}/-${dd}` : '0 files'}</span>`;
+  }
+  return true;
+}
+
+function patchLiveBanner(ev) {
+  if (ev.kind === 'arena_progress') {
+    const text = `${ev.phase || 'arena'}: ${ev.tail || ''}`;
+    const noteEl = document.querySelector(
+      `[data-arena-live-note="${CSS.escape(ev.experimentId)}"]`
+    );
+    if (noteEl) noteEl.textContent = text;
+    const tailEl = $('exp-live-tail');
+    if (tailEl && ev.experimentId === ui.selectedExpId) {
+      tailEl.textContent = text;
+      return true;
+    }
+    return false;
+  }
+  return patchLiveAgentCard(ev);
 }
 
 function hotSwapCss() {
@@ -2731,26 +3666,109 @@ function connectStream() {
     es.addEventListener('experiment', (ev) => {
       try {
         const d = JSON.parse(ev.data);
+        if (d.kind === 'run_activity') {
+          const prevLive = ui.expLiveRuns.get(d.runId);
+          const diffChanged =
+            prevLive?.diffStats?.files !== d.diffStats?.files ||
+            prevLive?.diffStats?.added !== d.diffStats?.added ||
+            prevLive?.diffStats?.deleted !== d.diffStats?.deleted;
+          const summary = {
+            runId: d.runId,
+            experimentId: d.experimentId,
+            variantId: d.variantId,
+            variantLabel: d.variantLabel,
+            repeatIndex: d.repeatIndex,
+            agent: d.agent,
+            model: d.model,
+            phase: d.phase,
+            startedAt: d.startedAt,
+            elapsedMs: d.elapsedMs,
+            counters: d.counters,
+            diffStats: d.diffStats,
+            filesChanged: d.filesChanged || prevLive?.filesChanged || [],
+            latestSummary: d.latestSummary,
+            eventCount: d.eventCount
+          };
+          ui.expLiveRuns.set(d.runId, summary);
+          syncElapsedTicker();
+
+          const snap = liveRunSnapshots.get(d.runId);
+          if (snap) {
+            snap.phase = d.phase;
+            snap.elapsedMs = d.elapsedMs;
+            snap.counters = d.counters;
+            snap.diffStats = d.diffStats;
+            if (d.filesChanged?.length) snap.files = d.filesChanged;
+            if (d.events?.length) snap.events = mergeTraceEvents(snap.events, d.events);
+          }
+
+          const patchedCard = patchLiveAgentCard(summary);
+          if (ui.drawerRunId === d.runId) {
+            patchOpenRunDrawerActivity(d.runId, d.events || []);
+            const hasFileEvent = (d.events || []).some((e) => traceMatchesFilter(e, 'files'));
+            if (ui.runDrawerTab === 'diff' && (diffChanged || hasFileEvent)) {
+              scheduleLiveDiffRefresh(d.runId);
+            }
+          }
+          if (!patchedCard && ui.tab === 'experiments' && d.experimentId === ui.selectedExpId) {
+            if (!ui.drawerRunId) render();
+          }
+          return;
+        }
         if (d.kind === 'run_progress') {
-          ui.expLiveProgress = { ...ui.expLiveProgress, ...d };
+          const cur = ui.expLiveRuns.get(d.runId);
+          if (cur) {
+            cur.phase = d.phase || cur.phase;
+            cur.elapsedMs = d.elapsedMs ?? cur.elapsedMs;
+            if (d.tail) cur.latestSummary = d.tail;
+            patchLiveAgentCard(cur);
+          }
+          return;
+        }
+        if (d.kind === 'arena_progress') {
+          ui.expArenaProgress = { ...ui.expArenaProgress, ...d };
           if (!patchLiveBanner(d) && ui.tab === 'experiments') render();
           return;
         }
         if (d.kind === 'run_started') {
-          ui.expLiveProgress = {
-            ...d,
-            phase: 'setup',
-            elapsedMs: 0,
-            tail: 'Starting worktree…'
-          };
-        } else if (
-          d.kind === 'experiment_done' &&
-          ui.expLiveProgress?.experimentId === d.experimentId
-        ) {
-          ui.expLiveProgress = null;
+          if (d.live) {
+            ui.expLiveRuns.set(d.runId, d.live);
+          } else {
+            ui.expLiveRuns.set(d.runId, {
+              runId: d.runId,
+              experimentId: d.experimentId,
+              variantLabel: d.variantLabel,
+              repeatIndex: d.repeatIndex,
+              phase: 'setup',
+              startedAt: Date.now(),
+              elapsedMs: 0,
+              counters: { turns: 0, toolCalls: 0, total: 0, estCostUsd: 0 },
+              diffStats: { files: 0, added: 0, deleted: 0 },
+              latestSummary: 'Starting worktree…'
+            });
+          }
+          syncElapsedTicker();
+        } else if (d.kind === 'run_done') {
+          ui.expLiveRuns.delete(d.runId);
+          liveRunSnapshots.delete(d.runId);
+          syncElapsedTicker();
+        } else if (d.kind === 'experiment_done' || d.kind === 'arena_done') {
+          if (d.kind === 'experiment_done') {
+            for (const [rid, lr] of ui.expLiveRuns.entries()) {
+              if (lr.experimentId === d.experimentId) {
+                ui.expLiveRuns.delete(rid);
+                liveRunSnapshots.delete(rid);
+              }
+            }
+            syncElapsedTicker();
+          }
+          if (ui.expArenaProgress?.experimentId === d.experimentId) {
+            ui.expArenaProgress = null;
+          }
         }
         if (d.runId) runDetailCache.delete(d.runId);
-        if (!$('exp-modal').open) void loadExperiments();
+        if (d.kind === 'arena_done') runDetailCache.clear();
+        if (!$('exp-modal').open && !$('replay-modal')?.open) void loadExperiments();
       } catch {}
     });
     es.addEventListener('error', () => {
@@ -2763,32 +3781,180 @@ function connectStream() {
   }
 }
 
+const expDrag = {
+  active: false,
+  dragging: false,
+  pointerId: null,
+  startClientX: 0,
+  startClientY: 0,
+  startPageX: 0,
+  startPageY: 0,
+  additive: false,
+  baseIds: new Set(),
+  marqueeEl: null,
+  suppressClick: false
+};
+
+function syncExpDragDom() {
+  const count = ui.selectedExpIds.size;
+  const total = visibleExperiments().length;
+  for (const card of document.querySelectorAll('.exp-list .exp-card[data-exp-id]')) {
+    const on = ui.selectedExpIds.has(card.dataset.expId);
+    card.classList.toggle('multi-selected', on);
+    const btn = card.querySelector('.exp-card-select');
+    if (btn) btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const delBtn = card.querySelector('.exp-card-delete');
+    if (delBtn) {
+      delBtn.title = on && count > 1 ? `Delete ${count} selected experiments` : 'Delete experiment';
+    }
+  }
+  const topActions = $('exp-top-actions');
+  if (topActions) topActions.innerHTML = renderExpTopActions(count, total);
+  const existing = $('exp-bulk-bar');
+  const html = renderExpBulkBar(count, total);
+  if (!html) {
+    existing?.remove();
+  } else if (existing) {
+    existing.outerHTML = html;
+  } else {
+    $('content')?.insertAdjacentHTML('beforeend', html);
+  }
+}
+
+async function bulkDeleteExperiments(ids) {
+  const uniqueIds = [...new Set(ids.filter(Boolean))];
+  if (!uniqueIds.length || ui.bulkDeletingExps) return;
+  ui.bulkDeletingExps = true;
+  render();
+  try {
+    const r = await fetch('/api/experiments', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: uniqueIds })
+    });
+    if (r.status === 404) {
+      // Fallback if running server predates batch DELETE /api/experiments route.
+      for (const id of uniqueIds) {
+        const res = await fetch(`/api/experiments/${encodeURIComponent(id)}`, {
+          method: 'DELETE'
+        });
+        if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+      }
+    } else if (!r.ok) {
+      const err = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+      throw new Error(err.error || `HTTP ${r.status}`);
+    }
+    for (const id of uniqueIds) ui.selectedExpIds.delete(id);
+    if (ui.selectedExpId && uniqueIds.includes(ui.selectedExpId)) ui.selectedExpId = null;
+    if (ui.expAnchorId && uniqueIds.includes(ui.expAnchorId)) ui.expAnchorId = null;
+  } catch (err) {
+    $('status').textContent = `Delete failed: ${err.message}`;
+  } finally {
+    ui.bulkDeletingExps = false;
+    await loadExperiments();
+    render();
+  }
+}
+
+function finishExpDrag(commit) {
+  if (!expDrag.active) return;
+  const wasDragging = expDrag.dragging;
+  expDrag.active = false;
+  expDrag.dragging = false;
+  expDrag.pointerId = null;
+  expDrag.marqueeEl?.remove();
+  expDrag.marqueeEl = null;
+  document.body.classList.remove('is-marquee-selecting');
+  if (wasDragging) {
+    expDrag.suppressClick = true;
+    setTimeout(() => {
+      expDrag.suppressClick = false;
+    }, 0);
+    if (commit) {
+      const lastSelected = [...ui.selectedExpIds].at(-1) || null;
+      if (lastSelected) ui.expAnchorId = lastSelected;
+      render();
+    }
+  }
+}
+
+document.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.pointerType === 'touch') return;
+  if (ui.tab !== 'experiments') return;
+  const listEl = e.target.closest?.('.exp-list');
+  if (!listEl || e.target.closest?.('[data-exp-delete]')) return;
+  if (e.shiftKey) e.preventDefault();
+  expDrag.active = true;
+  expDrag.dragging = false;
+  expDrag.pointerId = e.pointerId;
+  expDrag.startClientX = e.clientX;
+  expDrag.startClientY = e.clientY;
+  expDrag.startPageX = e.clientX + window.scrollX;
+  expDrag.startPageY = e.clientY + window.scrollY;
+  expDrag.additive = e.shiftKey || e.metaKey || e.ctrlKey;
+  expDrag.baseIds = expDrag.additive ? new Set(ui.selectedExpIds) : new Set();
+});
+
 /* Delegated Events */
 document.addEventListener('pointermove', (e) => {
+  if (expDrag.active && e.pointerId === expDrag.pointerId) {
+    if (!expDrag.dragging) {
+      const dist = Math.hypot(e.clientX - expDrag.startClientX, e.clientY - expDrag.startClientY);
+      if (dist >= 6) {
+        expDrag.dragging = true;
+        window.getSelection?.()?.removeAllRanges();
+        document.body.classList.add('is-marquee-selecting');
+        const box = document.createElement('div');
+        box.className = 'exp-marquee';
+        document.body.appendChild(box);
+        expDrag.marqueeEl = box;
+      }
+    }
+    if (expDrag.dragging) {
+      const curPageX = e.clientX + window.scrollX;
+      const curPageY = e.clientY + window.scrollY;
+      const pageRect = {
+        left: Math.min(expDrag.startPageX, curPageX),
+        top: Math.min(expDrag.startPageY, curPageY),
+        right: Math.max(expDrag.startPageX, curPageX),
+        bottom: Math.max(expDrag.startPageY, curPageY)
+      };
+      if (expDrag.marqueeEl) {
+        expDrag.marqueeEl.style.left = `${pageRect.left - window.scrollX}px`;
+        expDrag.marqueeEl.style.top = `${pageRect.top - window.scrollY}px`;
+        expDrag.marqueeEl.style.width = `${pageRect.right - pageRect.left}px`;
+        expDrag.marqueeEl.style.height = `${pageRect.bottom - pageRect.top}px`;
+      }
+      const next = new Set(expDrag.baseIds);
+      for (const card of document.querySelectorAll('.exp-list .exp-card[data-exp-id]')) {
+        const cr = card.getBoundingClientRect();
+        const cardPageRect = {
+          left: cr.left + window.scrollX,
+          top: cr.top + window.scrollY,
+          right: cr.right + window.scrollX,
+          bottom: cr.bottom + window.scrollY
+        };
+        if (rectsIntersect(pageRect, cardPageRect)) next.add(card.dataset.expId);
+      }
+      ui.selectedExpIds = next;
+      syncExpDragDom();
+      return;
+    }
+  }
   const target = e.target.closest?.('[data-hud]');
   if (target) showHud(target.dataset.hud, e.clientX, e.clientY);
   else hideHud();
 });
 
+document.addEventListener('pointerup', (e) => {
+  if (expDrag.active && e.pointerId === expDrag.pointerId) finishExpDrag(true);
+});
+
+document.addEventListener('pointercancel', (e) => {
+  if (expDrag.active && e.pointerId === expDrag.pointerId) finishExpDrag(false);
+});
+
 document.addEventListener('click', (e) => {
-  const comboTrig = e.target.closest?.('.combo-trigger');
-  if (comboTrig) {
-    const id = comboTrig.closest('.combo')?.dataset.combo;
-    if (id && comboState[id]) {
-      if (comboState[id].open) closeCombo(id);
-      else openCombo(id);
-    }
-    return;
-  }
-
-  const comboOpt = e.target.closest?.('[data-combo-opt], [data-combo-val]');
-  if (comboOpt && comboOpt.dataset.comboId) {
-    selectComboValue(comboOpt.dataset.comboId, comboOpt.dataset.comboVal ?? '');
-    return;
-  }
-
-  if (!e.target.closest?.('.combo')) closeAllCombos();
-
   const editBtn = e.target.closest?.('[data-edit]');
   if (editBtn) {
     e.stopPropagation();
@@ -2800,17 +3966,21 @@ document.addEventListener('click', (e) => {
   if (copyBtn) {
     e.stopPropagation();
     const text = copyBtn.dataset.copy;
-    const orig = copyBtn.textContent;
+    const orig = copyBtn.dataset.origLabel ?? copyBtn.textContent;
+    copyBtn.dataset.origLabel = orig;
     void (async () => {
       if (!navigator.clipboard) return;
       try {
         await navigator.clipboard.writeText(text);
+        clearTimeout(Number(copyBtn.dataset.copyTimer));
         copyBtn.textContent = '✓ Copied';
         copyBtn.classList.add('copied');
-        setTimeout(() => {
-          copyBtn.textContent = orig;
-          copyBtn.classList.remove('copied');
-        }, 1500);
+        copyBtn.dataset.copyTimer = String(
+          setTimeout(() => {
+            copyBtn.textContent = orig;
+            copyBtn.classList.remove('copied');
+          }, 1500)
+        );
       } catch {}
     })();
     return;
@@ -2824,20 +3994,152 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  if (e.target.closest?.('#open-replay-modal')) {
+    void replayWizard.open({ defaultRepo: $('project').value });
+    return;
+  }
+
   if (e.target.closest?.('#open-exp-modal')) {
     openExpModal();
     return;
   }
 
+  const blindToggle = e.target.closest?.('[data-arena-blind-toggle]');
+  if (blindToggle) {
+    ui.arenaBlindMode = !ui.arenaBlindMode;
+    render();
+    return;
+  }
+
+  const arenaSubTab = e.target.closest?.('[data-arena-subtab]');
+  if (arenaSubTab) {
+    ui.arenaSubTab = arenaSubTab.dataset.arenaSubtab;
+    const ids = (arenaSubTab.dataset.loadCompare || '').split(',').filter(Boolean);
+    render();
+    if (ui.arenaSubTab === 'compare' && ids.length) {
+      void loadRunDetailsForCompare(ids);
+    }
+    return;
+  }
+
+  if (e.target.closest?.('[data-scroll-arena]')) {
+    $('exp-arena-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+
+  const expArenaBtn = e.target.closest?.('[data-exp-arena]');
+  if (expArenaBtn) {
+    const id = expArenaBtn.dataset.expArena;
+    const mode = expArenaBtn.dataset.arenaMode || 'battle';
+    const passingOnly = expArenaBtn.dataset.arenaPassingOnly === '1';
+    ui.runningArenaExpId = id;
+    if (ui.arenaError?.expId === id) ui.arenaError = null;
+    render();
+    void (async () => {
+      try {
+        const exp = expState.experiments.find((x) => x.id === id);
+        const arenaCfg = resolveArenaConfig(exp, ui, {
+          capabilities: expState.capabilities,
+          defaultAgent: defaultAgent()
+        });
+        const r = await fetch(`/api/experiments/${encodeURIComponent(id)}/arena`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            mode,
+            passingOnly,
+            reviewer1: arenaCfg.reviewer1,
+            reviewer2: arenaCfg.reviewer2,
+            judge: arenaCfg.judge
+          })
+        });
+        if (!r.ok) {
+          const err = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+          ui.arenaError = { expId: id, message: err.error };
+          $('status').textContent = `Arena failed: ${err.error}`;
+        } else {
+          delete ui.arenaDrafts[id];
+        }
+        runDetailCache.clear();
+      } catch (err) {
+        ui.arenaError = { expId: id, message: err.message || 'Request failed' };
+        $('status').textContent = `Arena failed: ${ui.arenaError.message}`;
+      } finally {
+        ui.runningArenaExpId = null;
+        await loadExperiments();
+      }
+    })();
+    return;
+  }
+
+  const exportBtn = e.target.closest?.('[data-exp-export]');
+  if (exportBtn) {
+    const exp = expState.experiments.find((x) => x.id === exportBtn.dataset.expExport);
+    if (!exp) return;
+    void (async () => {
+      const ids = (exp.runs || []).map((r) => r.id);
+      await loadRunDetailsForCompare(ids, false);
+      const html = buildStandaloneReportHtml(exp, runDetailCache);
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${exp.name.replace(/[^a-z0-9-_]+/gi, '-').toLowerCase()}-report.html`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    })();
+    return;
+  }
+
   const selectExp = e.target.closest?.('[data-select-exp]');
   if (selectExp) {
-    ui.selectedExpId = selectExp.dataset.selectExp;
+    if (expDrag.suppressClick) {
+      expDrag.suppressClick = false;
+      return;
+    }
+    const targetId = selectExp.dataset.selectExp;
+    const orderedIds = visibleExperiments().map((x) => x.id);
+    const { selectedIds, anchorId } = selectExperimentRange(orderedIds, {
+      currentIds: ui.selectedExpIds,
+      anchorId: ui.expAnchorId || ui.selectedExpId,
+      targetId,
+      shiftKey: e.shiftKey,
+      toggleKey: e.metaKey || e.ctrlKey
+    });
+    ui.selectedExpIds = selectedIds;
+    ui.expAnchorId = anchorId;
+    ui.selectedExpId = targetId;
     render();
+    return;
+  }
+
+  if (e.target.closest?.('[data-exp-select-all]')) {
+    const orderedIds = visibleExperiments().map((x) => x.id);
+    ui.selectedExpIds = new Set(orderedIds);
+    if (!ui.expAnchorId && orderedIds.length) ui.expAnchorId = orderedIds[0];
+    render();
+    return;
+  }
+
+  if (e.target.closest?.('[data-exp-clear-select]')) {
+    ui.selectedExpIds.clear();
+    render();
+    return;
+  }
+
+  if (e.target.closest?.('[data-exp-bulk-delete]')) {
+    void bulkDeleteExperiments([...ui.selectedExpIds]);
     return;
   }
 
   const presetBtn = e.target.closest?.('[data-exp-preset]');
   if (presetBtn) {
+    if (presetBtn.dataset.expPreset === 'harnesses') {
+      expAdvancedHarness = true;
+      syncExpHarnessUi();
+    }
     draftVariants = buildPresetVariants(presetBtn.dataset.expPreset);
     renderDraftVariants();
     return;
@@ -2866,6 +4168,7 @@ document.addEventListener('click', (e) => {
     const idx = Number(varDup.dataset.varDup);
     const copy = {
       ...draftVariants[idx],
+      id: '',
       isBaseline: false,
       label: `${draftVariants[idx].label} (2)`
     };
@@ -2903,10 +4206,23 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  const editExp = e.target.closest?.('[data-exp-edit]');
+  if (editExp) {
+    const exp = expState.experiments.find((x) => x.id === editExp.dataset.expEdit);
+    if (exp) {
+      if (exp.mode === 'replay') void replayWizard.open({ editFrom: exp });
+      else openExpModal(exp, { isEdit: true });
+    }
+    return;
+  }
+
   const cloneExp = e.target.closest?.('[data-exp-clone]');
   if (cloneExp) {
     const exp = expState.experiments.find((x) => x.id === cloneExp.dataset.expClone);
-    if (exp) openExpModal(exp);
+    if (exp) {
+      if (exp.mode === 'replay') void replayWizard.open({ cloneFrom: exp });
+      else openExpModal(exp, { isEdit: false });
+    }
     return;
   }
 
@@ -2942,22 +4258,81 @@ document.addEventListener('click', (e) => {
   const delExp = e.target.closest?.('[data-exp-delete]');
   if (delExp) {
     const id = delExp.dataset.expDelete;
+    if (ui.selectedExpIds.has(id) && ui.selectedExpIds.size > 1) {
+      void bulkDeleteExperiments([...ui.selectedExpIds]);
+      return;
+    }
+    if (delExp.disabled) return;
+    delExp.disabled = true;
     void fetch(`/api/experiments/${encodeURIComponent(id)}`, {
       method: 'DELETE'
-    }).then(() => {
-      if (ui.selectedExpId === id) ui.selectedExpId = null;
-      return loadExperiments();
-    });
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        ui.selectedExpIds.delete(id);
+        if (ui.selectedExpId === id) ui.selectedExpId = null;
+        if (ui.expAnchorId === id) ui.expAnchorId = null;
+        return loadExperiments();
+      })
+      .catch((err) => {
+        delExp.disabled = false;
+        $('status').textContent = `Delete failed: ${err.message}`;
+      });
     return;
   }
 
   const inspectRun = e.target.closest?.('[data-inspect-run]');
   if (inspectRun) {
     e.stopPropagation();
+    const rid = inspectRun.dataset.inspectRun;
+    const { run: summaryRun } = findRunSummaryById(rid);
+    const isLive = ui.expLiveRuns.has(rid) || summaryRun?.status === 'running';
     ui.drawerSessionId = null;
-    ui.drawerRunId = inspectRun.dataset.inspectRun;
-    ui.runDrawerTab = 'diff';
+    ui.drawerRunId = rid;
+    ui.runDrawerTab = isLive ? 'activity' : 'diff';
+    ui.runActivityFilter = 'all';
     renderDrawer();
+    if (isLive) void loadLiveRunSnapshot(rid);
+    return;
+  }
+
+  const switchRun = e.target.closest?.('[data-switch-run]');
+  if (switchRun) {
+    const rid = switchRun.dataset.switchRun;
+    const { run: summaryRun } = findRunSummaryById(rid);
+    const isLive = ui.expLiveRuns.has(rid) || summaryRun?.status === 'running';
+    ui.drawerRunId = rid;
+    if (isLive && ui.runDrawerTab === 'judge') ui.runDrawerTab = 'activity';
+    renderDrawer();
+    if (isLive) void loadLiveRunSnapshot(rid);
+    return;
+  }
+
+  const actFilterBtn = e.target.closest?.('button[data-activity-filter]');
+  if (actFilterBtn) {
+    ui.runActivityFilter = actFilterBtn.dataset.activityFilter;
+    renderRunDrawer();
+    return;
+  }
+
+  const refreshDiffBtn = e.target.closest?.('[data-refresh-live-diff]');
+  if (refreshDiffBtn) {
+    const rid = refreshDiffBtn.dataset.refreshLiveDiff;
+    refreshDiffBtn.disabled = true;
+    refreshDiffBtn.textContent = 'Refreshing…';
+    void loadLiveRunSnapshot(rid).finally(() => {
+      if (refreshDiffBtn.isConnected) {
+        refreshDiffBtn.disabled = false;
+        refreshDiffBtn.textContent = '↻ Refresh diff';
+      }
+    });
+    return;
+  }
+
+  const jumpFileBtn = e.target.closest?.('[data-jump-file]');
+  if (jumpFileBtn) {
+    const target = $(`diff-file-${jumpFileBtn.dataset.jumpFile}`);
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     return;
   }
 
@@ -2965,6 +4340,9 @@ document.addEventListener('click', (e) => {
   if (runTabBtn) {
     ui.runDrawerTab = runTabBtn.dataset.runTab;
     renderDrawer();
+    if (ui.runDrawerTab === 'diff' && ui.drawerRunId && ui.expLiveRuns.has(ui.drawerRunId)) {
+      void loadLiveRunSnapshot(ui.drawerRunId, { silent: true });
+    }
     return;
   }
 
@@ -3040,10 +4418,8 @@ document.addEventListener('click', (e) => {
 
   const goTab = e.target.closest?.('[data-go-tab]');
   if (goTab) {
-    ui.tab = goTab.dataset.goTab;
-    document
-      .querySelectorAll('[data-tab]')
-      .forEach((x) => x.classList.toggle('active', x.dataset.tab === ui.tab));
+    setTab(goTab.dataset.goTab);
+    if (ui.tab === 'experiments') void loadExperiments();
     render({ reveal: true });
     return;
   }
@@ -3062,6 +4438,7 @@ document.addEventListener('click', (e) => {
     } else {
       $(k).value = '';
     }
+    persistSelections();
     connectStream();
     render();
     return;
@@ -3074,6 +4451,7 @@ document.addEventListener('click', (e) => {
     const same = $('branch').value === br && (!proj || $('project').value === proj);
     $('branch').value = same ? '' : br;
     if (!same && proj && /^(main|master|develop|dev)$/i.test(br)) $('project').value = proj;
+    persistSelections();
     render();
     return;
   }
@@ -3084,10 +4462,7 @@ document.addEventListener('click', (e) => {
     $('branch').value = focusBranchBtn.dataset.focusBranch;
     if (focusBranchBtn.dataset.focusProj) $('project').value = focusBranchBtn.dataset.focusProj;
     ui.drawerSessionId = null;
-    ui.tab = 'overview';
-    document
-      .querySelectorAll('[data-tab]')
-      .forEach((x) => x.classList.toggle('active', x.dataset.tab === 'overview'));
+    setTab('overview');
     renderDrawer();
     render({ reveal: true });
     return;
@@ -3097,10 +4472,7 @@ document.addEventListener('click', (e) => {
   if (openBranchRow) {
     $('branch').value = openBranchRow.dataset.openBranch;
     if (openBranchRow.dataset.openProj) $('project').value = openBranchRow.dataset.openProj;
-    ui.tab = 'sessions';
-    document
-      .querySelectorAll('[data-tab]')
-      .forEach((x) => x.classList.toggle('active', x.dataset.tab === 'sessions'));
+    setTab('sessions');
     render({ reveal: true });
     return;
   }
@@ -3120,7 +4492,14 @@ document.addEventListener('click', (e) => {
     const val = filterBtn.dataset.filterVal;
     const selEl = $(type);
     if (selEl) {
-      selEl.value = selEl.value === val ? '' : val;
+      if (type === 'period') {
+        selEl.value = val;
+        ui.customDay = null;
+      } else {
+        selEl.value = selEl.value === val ? '' : val;
+      }
+      persistSelections();
+      if (type === 'period') connectStream();
       render();
     }
     return;
@@ -3130,6 +4509,7 @@ document.addEventListener('click', (e) => {
   if (dayEl) {
     const d = dayEl.dataset.day;
     ui.customDay = ui.customDay === d ? null : d;
+    persistSelections();
     connectStream();
     render();
     return;
@@ -3152,15 +4532,26 @@ document.addEventListener('click', (e) => {
   }
 });
 
+function updateArenaDraft(expId, party, field, value) {
+  const exp = expState.experiments.find((x) => x.id === expId);
+  const base = resolveArenaConfig(exp, ui, {
+    capabilities: expState.capabilities,
+    defaultAgent: defaultAgent()
+  });
+  const next = {
+    reviewer1: { ...base.reviewer1 },
+    reviewer2: { ...base.reviewer2 },
+    judge: { ...base.judge }
+  };
+  if (!next[party]) return next;
+  next[party][field] = value;
+  if (field === 'agent') next[party].model = '';
+  ui.arenaDrafts[expId] = next;
+  return next;
+}
+
 document.addEventListener('input', (e) => {
-  if (e.target.classList?.contains('combo-search')) {
-    const id = e.target.closest('.combo')?.dataset.combo;
-    if (id && comboState[id]) {
-      comboState[id].query = e.target.value;
-      comboState[id].hi = 0;
-      renderComboList(id);
-    }
-  } else if (e.target.id === 'session-search') {
+  if (e.target.id === 'session-search') {
     ui.sessionSearch = e.target.value;
     const tbody = $('sessions-tbody');
     if (tbody) {
@@ -3174,8 +4565,24 @@ document.addEventListener('input', (e) => {
       const sel = selectData(state.sessions, currentFilters());
       tbody.innerHTML = renderBranchRows(computeBranchCosts(sel.sessions).items);
     }
+  } else if (e.target.dataset?.arenaCfg && e.target.dataset.arenaField === 'model') {
+    const expId = e.target.dataset.arenaCfg;
+    const next = updateArenaDraft(expId, e.target.dataset.arenaParty, 'model', e.target.value);
+    const sumEl = document.querySelector(`[data-arena-config-summary="${CSS.escape(expId)}"]`);
+    if (sumEl) sumEl.textContent = formatArenaConfigSummary(next);
   }
 });
+
+document.addEventListener(
+  'toggle',
+  (e) => {
+    const expId = e.target?.dataset?.arenaConfigExp;
+    if (!expId) return;
+    if (e.target.open) ui.arenaConfigOpenExpId = expId;
+    else if (ui.arenaConfigOpenExpId === expId) ui.arenaConfigOpenExpId = null;
+  },
+  true
+);
 
 document.addEventListener('change', (e) => {
   if (e.target.id === 'hide-default-branches') {
@@ -3186,50 +4593,71 @@ document.addEventListener('change', (e) => {
     render();
   } else if (e.target.name === 'judgeEnabled') {
     $('exp-judge-fields').style.display = e.target.checked ? '' : 'none';
-  } else if (e.target.dataset?.vf === 'instructions' || e.target.dataset?.vf === 'isBaseline') {
+  } else if (e.target.id === 'exp-advanced-harness') {
+    syncDraftVariantsFromDom();
+    expAdvancedHarness = e.target.checked;
+    if (!expAdvancedHarness) {
+      const ag = defaultAgent();
+      draftVariants = draftVariants.map((v) => ({ ...v, agent: ag }));
+      setComboValue('exp-judge-agent-combo', ag);
+      setComboOptions('exp-judge-model-combo', knownModelList(ag), { clearInvalid: false });
+    }
+    syncExpHarnessUi();
+    renderDraftVariants();
+  } else if (e.target.name === 'repo' && e.target.closest?.('#expform')) {
+    void loadExpRepoScripts(e.target.value);
+  } else if (e.target.name === 'judgeAgent' && e.target.closest?.('#expform')) {
+    setComboOptions('exp-judge-model-combo', knownModelList(e.target.value), {
+      clearInvalid: false
+    });
+  } else if (e.target.dataset?.arenaCfg && e.target.dataset.arenaField === 'agent') {
+    updateArenaDraft(
+      e.target.dataset.arenaCfg,
+      e.target.dataset.arenaParty,
+      'agent',
+      e.target.value
+    );
+    ui.arenaConfigOpenExpId = e.target.dataset.arenaCfg;
+    render();
+  } else if (e.target.dataset?.arenaCompare) {
+    if (e.target.dataset.arenaCompare === 'left') ui.compareLeftRunId = e.target.value;
+    else ui.compareRightRunId = e.target.value;
+    render();
+    void loadRunDetailsForCompare([e.target.value]);
+  } else if (
+    e.target.dataset?.vf === 'agent' ||
+    e.target.dataset?.vf === 'instructions' ||
+    e.target.dataset?.vf === 'isBaseline'
+  ) {
     syncDraftVariantsFromDom();
     renderDraftVariants();
   }
 });
 
 document.addEventListener('keydown', (e) => {
-  const openId = Object.keys(comboState).find((k) => comboState[k].open);
-  if (openId) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      closeCombo(openId, true);
-      return;
+  const modalOpen = $('edit').open || $('exp-modal').open || $('replay-modal')?.open;
+  if (modalOpen) return;
+  if (e.key === 'Escape') {
+    if (ui.drawerSessionId || ui.drawerRunId) {
+      ui.drawerSessionId = null;
+      ui.drawerRunId = null;
+      renderDrawer();
+    } else if (ui.tab === 'experiments' && ui.selectedExpIds.size > 0) {
+      ui.selectedExpIds.clear();
+      render();
     }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      const entries = comboEntries(openId);
-      if (!entries.length) return;
-      const delta = e.key === 'ArrowDown' ? 1 : -1;
-      comboState[openId].hi = (comboState[openId].hi + delta + entries.length) % entries.length;
-      renderComboList(openId);
-      $(`${openId}-list`)?.querySelector('.highlighted')?.scrollIntoView({ block: 'nearest' });
-      return;
-    }
-    if (
-      e.key === 'Enter' &&
-      (e.target.classList?.contains('combo-search') || e.target.id === `${openId}-trigger`)
-    ) {
-      e.preventDefault();
-      const entries = comboEntries(openId);
-      const picked = entries[comboState[openId].hi];
-      if (picked) selectComboValue(openId, picked.value);
-      return;
-    }
+    return;
   }
   if (
-    e.key === 'Escape' &&
-    (ui.drawerSessionId || ui.drawerRunId) &&
-    !$('edit').open &&
-    !$('exp-modal').open
+    (e.key === 'Delete' || e.key === 'Backspace') &&
+    ui.tab === 'experiments' &&
+    ui.selectedExpIds.size > 0 &&
+    !ui.drawerSessionId &&
+    !ui.drawerRunId &&
+    !e.target.closest?.('input, textarea, select, [contenteditable="true"]')
   ) {
-    ui.drawerSessionId = null;
-    ui.drawerRunId = null;
-    renderDrawer();
+    e.preventDefault();
+    void bulkDeleteExperiments([...ui.selectedExpIds]);
   }
 });
 
@@ -3239,45 +4667,76 @@ $('expform').addEventListener('submit', async (e) => {
   const f = e.currentTarget;
   const errEl = $('exp-form-error');
   errEl.textContent = '';
+  if (!f.elements.repo.value.trim()) {
+    errEl.textContent = 'Git repository path is required.';
+    return;
+  }
+  const isEdit = Boolean(editingExpId);
+  const saveOnly = isEdit && e.submitter?.value === 'save';
+  const rerun = isEdit && !saveOnly;
+  const saveBtn = $('exp-save');
   const submitBtn = $('exp-submit');
-  submitBtn.disabled = true;
+  if (saveBtn) saveBtn.disabled = true;
+  if (submitBtn) submitBtn.disabled = true;
+  if (saveOnly && saveBtn) saveBtn.textContent = 'Saving…';
+  else if (submitBtn) submitBtn.textContent = isEdit ? 'Saving & Re-running…' : 'Starting…';
   try {
+    const ag = defaultAgent();
+    const usedIds = new Set();
     const payload = {
       name: f.elements.name.value,
       repo: f.elements.repo.value,
       baseRef: f.elements.baseRef.value || 'HEAD',
       repeats: Number(f.elements.repeats.value) || 1,
-      timeoutSec: Number(f.elements.timeoutSec.value) || 600,
+      concurrency: Math.min(8, Math.max(1, Number(f.elements.concurrency?.value) || 3)),
+      timeoutSec: Math.round((Number(f.elements.timeoutMin.value) || 60) * 60),
       prompt: f.elements.prompt.value,
       setupCmd: f.elements.setupCmd.value,
       verifyCmd: f.elements.verifyCmd.value,
       keepWorktrees: f.elements.keepWorktrees.checked,
-      variants: draftVariants.map((v, i) => ({ ...v, id: `v-${i + 1}` })),
+      variants: draftVariants.map((v, i) => {
+        let id = v.id || `v-${i + 1}`;
+        while (usedIds.has(id)) id = `v-${i + 1}-${usedIds.size + 1}`;
+        usedIds.add(id);
+        return {
+          ...v,
+          agent: expAdvancedHarness ? v.agent || ag : ag,
+          id
+        };
+      }),
       judge: {
         enabled: f.elements.judgeEnabled.checked,
-        agent: f.elements.judgeAgent.value,
+        agent: expAdvancedHarness ? f.elements.judgeAgent.value || ag : ag,
         model: f.elements.judgeModel.value
       }
     };
-    const r = await fetch('/api/experiments', {
-      method: 'POST',
+    const url = isEdit
+      ? `/api/experiments/${encodeURIComponent(editingExpId)}`
+      : '/api/experiments';
+    const r = await fetch(url, {
+      method: isEdit ? 'PUT' : 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(isEdit ? { ...payload, rerun } : payload)
     });
     const data = await r.json();
     if (!r.ok) throw Error(data.error || `HTTP ${r.status}`);
+    if (rerun) runDetailCache.clear();
     ui.selectedExpId = data.experiment.id;
+    alignProjectFilterToRepo(data.experiment.repo);
     $('exp-modal').close();
     await loadExperiments();
     render();
   } catch (err) {
     errEl.textContent = err.message;
   } finally {
-    submitBtn.disabled = false;
+    syncExpModalModeUi();
   }
 });
 
 $('exp-cancel').addEventListener('click', () => $('exp-modal').close());
+$('exp-modal').addEventListener('close', () => {
+  editingExpId = null;
+});
 
 $('tagform').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -3307,8 +4766,7 @@ $('cancel').addEventListener('click', () => $('edit').close());
 $('tabs').addEventListener('click', (e) => {
   const b = e.target.closest('[data-tab]');
   if (!b) return;
-  ui.tab = b.dataset.tab;
-  document.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('active', x === b));
+  setTab(b.dataset.tab);
   if (ui.tab === 'experiments') void loadExperiments();
   render({ reveal: true });
 });
@@ -3322,6 +4780,37 @@ $('refresh').addEventListener('click', async () => {
   }
 });
 
+async function loadRunDetailsForCompare(runIds, shouldRender = true) {
+  const missing = [...new Set(runIds)].filter((id) => id && !runDetailCache.has(id));
+  if (!missing.length) return;
+  await Promise.all(
+    missing.map(async (id) => {
+      try {
+        const r = await fetch(`/api/experiments/runs/${encodeURIComponent(id)}`);
+        if (r.ok) {
+          const d = await r.json();
+          if (d.run) runDetailCache.set(id, d.run);
+        }
+      } catch {}
+    })
+  );
+  if (shouldRender && ui.tab === 'experiments') render();
+}
+
+const replayWizard = createReplayWizardController({
+  getCapabilities: () => expState.capabilities,
+  getKnownModels: knownModelList,
+  onExperimentCreated: async (exp) => {
+    runDetailCache.clear();
+    ui.selectedExpId = exp.id;
+    alignProjectFilterToRepo(exp.repo);
+    ui.arenaSubTab = 'debate';
+    ui.arenaBlindMode = false;
+    await loadExperiments();
+    render();
+  }
+});
+
 /* Boot */
 await Promise.all([
   load({ forceRender: true, reveal: true }),
@@ -3332,7 +4821,7 @@ connectStream();
 // Fallback poller when SSE is unavailable or old server instance is still running.
 let ticks = 0;
 setInterval(async () => {
-  if ($('edit').open || $('exp-modal').open || sseConnected) return;
+  if ($('edit').open || $('exp-modal').open || $('replay-modal')?.open || sseConnected) return;
   const live = isLiveView();
   if (!live && ++ticks % 3) return;
   if (live) await fetch('/api/refresh', { method: 'POST' }).catch(() => {});
