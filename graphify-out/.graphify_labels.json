@@ -1,6 +1,6 @@
 {
   "0": "analytics.js",
-  "1": "server.mjs",
+  "1": "bench.mjs",
   "2": "public/app.js",
   "3": "scripts",
   "4": "Experiments Runner & A/B Comparison Design",
@@ -14,7 +14,7 @@
   "12": "renderSessionRows",
   "13": "Token Lab — v0.1",
   "14": "copilot-instructions.md",
-  "15": "renderRunDrawer",
+  "15": "renderSelectedExperiment",
   "16": "doctor.config.json",
   "17": "Parallel Agent Execution & Live Agent X-Ray Design",
   "18": "scm.mjs",
@@ -23,9 +23,9 @@
   "21": "combo.js",
   "22": "arena.mjs",
   "23": "createExperimentRunner",
-  "24": "parseJsonSafe",
+  "24": "createLiveTracker",
   "25": "Token Lab Design System",
-  "26": "executeSingleRun",
-  "27": "renderSelectedExperiment",
+  "26": "runner.test.mjs",
+  "27": "loadLiveRunSnapshot",
   "28": "app.js"
 }
