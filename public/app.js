@@ -1,4 +1,5 @@
 import {
+  analyzeRunTrace,
   assessArenaEligibility,
   attributePromptCosts,
   buildTimeSeries,
@@ -46,7 +47,8 @@ import {
   renderArenaSection,
   renderReplaySourceBar,
   resolveActivityScroll,
-  resolveArenaConfig
+  resolveArenaConfig,
+  shouldRefreshRunDrawer
 } from './experiments.js';
 
 const $ = (id) => document.getElementById(id);
@@ -1254,7 +1256,30 @@ function renderCapsPills(caps) {
     .join('');
 }
 
-function renderSettingChips(cfg = {}, isBase = false) {
+function renderActivationChips(skillActivation = [], mcpActivation = []) {
+  const chips = [];
+  for (const s of skillActivation || []) {
+    const ok = s.status === 'activated';
+    const title = ok
+      ? `Skill "${s.name}" invoked ${s.count} time${s.count === 1 ? '' : 's'}`
+      : `Skill "${s.name}" was enabled but never triggered`;
+    chips.push(
+      `<span class="setting-chip ${ok ? 'activated' : 'unused'}" title="${esc(title)}">${ok ? '✓' : '!'} ${esc(s.name)} ${s.count}×</span>`
+    );
+  }
+  for (const m of mcpActivation || []) {
+    const ok = m.status === 'activated';
+    const title = ok
+      ? `MCP "${m.name}" called ${m.count} time${m.count === 1 ? '' : 's'}`
+      : `MCP "${m.name}" was enabled but never called`;
+    chips.push(
+      `<span class="setting-chip ${ok ? 'activated' : 'unused'}" title="${esc(title)}">${ok ? '✓' : '!'} mcp:${esc(m.name)} ${m.count}×</span>`
+    );
+  }
+  return chips;
+}
+
+function renderSettingChips(cfg = {}, isBase = false, { skillActivation, mcpActivation } = {}) {
   const chips = [];
   if (isBase) chips.push('<span class="setting-chip base">BASE</span>');
   if (cfg.agent) chips.push(`<span class="setting-chip">${esc(cfg.agent)}</span>`);
@@ -1266,9 +1291,35 @@ function renderSettingChips(cfg = {}, isBase = false) {
     chips.push(`<span class="setting-chip rtk">rtk:${esc(cfg.rtk)}</span>`);
   }
   if (cfg.instructions && cfg.instructions !== 'project') {
-    chips.push(`<span class="setting-chip">instr:${esc(cfg.instructions)}</span>`);
+    const lbl = cfg.instructions === 'working-tree' ? 'local' : cfg.instructions;
+    chips.push(
+      `<span class="setting-chip ${cfg.instructions === 'working-tree' ? 'cfg-local' : ''}">instr:${esc(lbl)}</span>`
+    );
+  }
+  if (cfg.includePersonalInstructions) {
+    chips.push('<span class="setting-chip">instr:+personal</span>');
+  }
+  const sk = cfg.skills && typeof cfg.skills === 'object' ? cfg.skills : null;
+  if (sk) {
+    if (sk.mode === 'none') {
+      chips.push('<span class="setting-chip">skills:off</span>');
+    } else if (sk.mode === 'select') {
+      const list = Array.isArray(sk.enable) ? sk.enable : [];
+      chips.push(
+        `<span class="setting-chip cfg-skill">skill:${esc(list.length ? `+${list.join(',')}` : 'none')}</span>`
+      );
+    } else if (sk.useWorkingTree) {
+      chips.push('<span class="setting-chip cfg-local">skills:local</span>');
+    }
   }
   if (cfg.mcp === 'default') chips.push('<span class="setting-chip">mcp:on</span>');
+  else if (cfg.mcp === 'select') {
+    const list = Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [];
+    chips.push(
+      `<span class="setting-chip">mcp:${esc(list.length ? list.join(',') : 'none')}</span>`
+    );
+  }
+  chips.push(...renderActivationChips(skillActivation, mcpActivation));
   return `<div class="setting-chips">${chips.join('')}</div>`;
 }
 
@@ -1479,10 +1530,25 @@ function renderSelectedExperiment(exp) {
           `<span class="pill-badge" title="Manual score">★ ${v.humanScore.toFixed(1)}/5</span>`
         );
       }
+      const toolSubParts = [];
+      if (v.medianToolErrors != null) toolSubParts.push(`${Math.round(v.medianToolErrors)} err`);
+      if (v.medianDuplicateCalls != null) {
+        toolSubParts.push(`${Math.round(v.medianDuplicateCalls)} dup`);
+      }
+      if (v.medianFirstEditMs != null) {
+        toolSubParts.push(`1st edit ${fmtDur(v.medianFirstEditMs)}`);
+      }
+      const toolCell =
+        v.medianToolCalls === null
+          ? '—'
+          : `${Math.round(v.medianToolCalls)}${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaToolCallsPct)}${toolSubParts.length ? `<span class="delta-sub">${esc(toolSubParts.join(' · '))}</span>` : ''}`;
       return `<tr>
         <td>
           <strong>${esc(v.label)}</strong> ${v.isReference ? '<span class="pill-badge">Original</span>' : ''}
-          ${renderSettingChips(v.config, v.isEffectiveBaseline)}
+          ${renderSettingChips(v.config, v.isEffectiveBaseline, {
+            skillActivation: v.skillActivation,
+            mcpActivation: v.mcpActivation
+          })}
         </td>
         <td class="num">
           ${v.passedRuns}/${v.completedRuns}${v.totalRuns > v.completedRuns ? ` <small class="muted">(${v.totalRuns})</small>` : ''}
@@ -1507,6 +1573,7 @@ function renderSelectedExperiment(exp) {
           ${v.medianCostUsd === null ? '—' : usd(v.medianCostUsd)}
           ${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaCostPct)}
         </td>
+        <td class="num">${toolCell}</td>
         <td class="num">${rtkCell}</td>
         <td>${qualParts.length ? qualParts.join(' ') : '<span class="muted">—</span>'}</td>
       </tr>`;
@@ -1601,6 +1668,7 @@ function renderSelectedExperiment(exp) {
             <th class="num">Tokens (med)</th>
             <th class="num">Tokens / pass*</th>
             <th class="num">Est. $</th>
+            <th class="num" title="Median tool calls, errors, duplicate calls, and time to first edit">Tools</th>
             <th class="num">RTK saved</th>
             <th>Quality &amp; Diff</th>
           </tr>
@@ -2652,6 +2720,93 @@ function patchOpenRunDrawerDiff(runId) {
   if (tabBtn) tabBtn.textContent = `Files & Diff (${snap.diff?.files ?? snap.files?.length ?? 0})`;
 }
 
+function captureDetailsPreScrolls(itemEl) {
+  const det = itemEl?.querySelector('details');
+  if (!det?.open) return null;
+  return [...det.querySelectorAll('pre')].map((pre) => ({
+    top: pre.scrollTop,
+    left: pre.scrollLeft
+  }));
+}
+
+function restoreDetailsPreScrolls(itemEl, scrolls) {
+  if (!scrolls) return;
+  const det = itemEl?.querySelector('details');
+  if (!det) return;
+  det.open = true;
+  const pres = det.querySelectorAll('pre');
+  for (let i = 0; i < scrolls.length && i < pres.length; i++) {
+    if (scrolls[i].top) pres[i].scrollTop = scrolls[i].top;
+    if (scrolls[i].left) pres[i].scrollLeft = scrolls[i].left;
+  }
+}
+
+function renderRunSwitcherHtml(exp, runId) {
+  if (!(exp?.runs?.length > 1)) return '';
+  return `<div class="xray-switcher" role="tablist" aria-label="Switch agent run">
+          ${exp.runs
+            .map((r) => {
+              const rLive = ui.expLiveRuns.has(r.id) || r.status === 'running';
+              const activeCls = r.id === runId ? 'active' : '';
+              const tint = rLive
+                ? 'is-running'
+                : r.status === 'done'
+                  ? runPassed(r, exp)
+                    ? 'is-pass'
+                    : 'is-fail'
+                  : r.status === 'failed' || r.status === 'timeout'
+                    ? 'is-fail'
+                    : '';
+              return `<button type="button" class="xray-switch-pill ${activeCls} ${tint}" data-switch-run="${esc(r.id)}" title="${esc(r.variant_label)} · ${esc(r.id)} (${esc(r.status)})">
+                ${rLive ? '<i class="pulse-dot inline"></i>' : ''}
+                <span>${esc(r.variant_label)}</span>
+                ${exp.repeats > 1 ? `<small>#${r.repeat_index + 1}</small>` : ''}
+              </button>`;
+            })
+            .join('')}
+        </div>`;
+}
+
+function patchOpenRunDrawerSwitcher(runId) {
+  if (ui.drawerRunId !== runId) return;
+  const existing = $('drawer-body')?.querySelector('.xray-switcher');
+  if (!existing) return;
+  const { exp } = findRunSummaryById(runId);
+  const nextHtml = renderRunSwitcherHtml(exp, runId);
+  if (!nextHtml) return;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = nextHtml;
+  const nextEl = tmp.firstElementChild;
+  if (nextEl && existing.outerHTML !== nextEl.outerHTML) {
+    existing.replaceWith(nextEl);
+  }
+}
+
+function syncOpenRunDrawerAfterExperimentsUpdate() {
+  const runId = ui.drawerRunId;
+  if (!runId) return;
+  const drawer = $('drawer');
+  const { run: summaryRun } = findRunSummaryById(runId);
+  const isLive = Boolean(ui.expLiveRuns.has(runId) || summaryRun?.status === 'running');
+  const action = shouldRefreshRunDrawer({
+    wasRendered:
+      !drawer.hidden && drawer.dataset.runId === runId && drawer.dataset.runLoaded === '1',
+    wasLive: drawer.dataset.runLive === '1',
+    isLive,
+    hasLiveSnap: liveRunSnapshots.has(runId),
+    cached: runDetailCache.get(runId) || null,
+    summaryRun
+  });
+  if (action === 'render') {
+    renderRunDrawer();
+  } else if (action === 'reload') {
+    runDetailCache.delete(runId);
+    void loadRunDetail(runId);
+  } else {
+    patchOpenRunDrawerSwitcher(runId);
+  }
+}
+
 function patchOpenRunDrawerActivity(runId, changedEvents) {
   if (ui.drawerRunId !== runId) return;
   const live = ui.expLiveRuns.get(runId);
@@ -2710,15 +2865,12 @@ function patchOpenRunDrawerActivity(runId, changedEvents) {
     }
     const html = renderTraceItemHtml(ev);
     if (existing) {
-      const wasOpen = existing.querySelector('details')?.open;
+      const savedScrolls = captureDetailsPreScrolls(existing);
       const tmp = document.createElement('div');
       tmp.innerHTML = html;
       const nextEl = tmp.firstElementChild;
-      if (wasOpen) {
-        const det = nextEl.querySelector('details');
-        if (det) det.open = true;
-      }
       existing.replaceWith(nextEl);
+      restoreDetailsPreScrolls(nextEl, savedScrolls);
       mutated = true;
     } else {
       list.querySelector('.empty')?.remove();
@@ -2740,6 +2892,9 @@ function renderRunDrawer() {
   const cached = runDetailCache.get(runId);
 
   if (isLive && !liveSnap) {
+    drawer.dataset.runId = runId;
+    drawer.dataset.runLoaded = '0';
+    drawer.dataset.runLive = '1';
     $('drawer-body').innerHTML = `<div class="drawer-head">
       <div>
         <div class="eyebrow">LIVE AGENT X-RAY · ${esc(runId)}</div>
@@ -2757,6 +2912,9 @@ function renderRunDrawer() {
   }
 
   if (!isLive && !cached) {
+    drawer.dataset.runId = runId;
+    drawer.dataset.runLoaded = '0';
+    drawer.dataset.runLive = '0';
     $('drawer-body').innerHTML = `<div class="drawer-head">
       <div>
         <div class="eyebrow">AGENT X-RAY · ${esc(runId)}</div>
@@ -2773,6 +2931,9 @@ function renderRunDrawer() {
     return;
   }
   if (!isLive && cached.error && !cached.id) {
+    drawer.dataset.runId = runId;
+    drawer.dataset.runLoaded = '0';
+    drawer.dataset.runLive = '0';
     $('drawer-body').innerHTML = `<div class="drawer-head">
       <div>
         <div class="eyebrow">AGENT X-RAY · ${esc(runId)}</div>
@@ -2828,42 +2989,19 @@ function renderRunDrawer() {
   const estCostUsd = isLive ? (liveSummary?.counters?.estCostUsd ?? 0) : run.est_cost_usd;
   const curPhase = liveSummary?.phase || liveSnap?.phase || run.status;
 
-  const switcherHtml =
-    exp?.runs?.length > 1
-      ? `<div class="xray-switcher" role="tablist" aria-label="Switch agent run">
-          ${exp.runs
-            .map((r) => {
-              const rLive = ui.expLiveRuns.has(r.id) || r.status === 'running';
-              const activeCls = r.id === runId ? 'active' : '';
-              const tint = rLive
-                ? 'is-running'
-                : r.status === 'done'
-                  ? runPassed(r, exp)
-                    ? 'is-pass'
-                    : 'is-fail'
-                  : r.status === 'failed' || r.status === 'timeout'
-                    ? 'is-fail'
-                    : '';
-              return `<button type="button" class="xray-switch-pill ${activeCls} ${tint}" data-switch-run="${esc(r.id)}" title="${esc(r.variant_label)} · ${esc(r.id)} (${esc(r.status)})">
-                ${rLive ? '<i class="pulse-dot inline"></i>' : ''}
-                <span>${esc(r.variant_label)}</span>
-                ${exp.repeats > 1 ? `<small>#${r.repeat_index + 1}</small>` : ''}
-              </button>`;
-            })
-            .join('')}
-        </div>`
-      : '';
+  const switcherHtml = renderRunSwitcherHtml(exp, runId);
 
   const judgeHtml = !judge
-    ? '<div class="empty">Not judged yet. Click <strong>Run Blind Judge</strong> on the experiment to grade this diff with a read-only rubric.</div>'
+    ? '<div class="empty">Not judged yet. Click <strong>Run Blind Judge</strong> on the experiment to grade this run with a read-only rubric.</div>'
     : judge.error
       ? `<p class="warning" style="color:var(--coral)">Judge error: ${esc(judge.error)}</p>`
       : `<div>
-          <div class="judge-grid">
+          <div class="judge-grid${judge.efficiency != null ? ' five-col' : ''}">
             <div class="mini-kpi"><div class="k">Overall</div><div class="v positive">${judge.overall}/5</div></div>
             <div class="mini-kpi"><div class="k">Correctness</div><div class="v">${judge.correctness}/5</div></div>
             <div class="mini-kpi"><div class="k">Completeness</div><div class="v">${judge.completeness}/5</div></div>
             <div class="mini-kpi"><div class="k">Cleanliness</div><div class="v">${judge.cleanliness}/5</div></div>
+            ${judge.efficiency != null ? `<div class="mini-kpi"><div class="k">Efficiency</div><div class="v">${judge.efficiency}/5</div></div>` : ''}
           </div>
           <div class="work-box">
             <p style="color:var(--text);margin-bottom:8px">${esc(judge.summary || '')}</p>
@@ -2876,8 +3014,74 @@ function renderRunDrawer() {
           </div>
         </div>`;
 
+  const traceMetrics =
+    run.trace_metrics && typeof run.trace_metrics === 'object'
+      ? run.trace_metrics
+      : traceEvents.length
+        ? analyzeRunTrace(traceEvents, cfg)
+        : null;
+
+  const toolAnalyticsHtml = (() => {
+    if (!traceMetrics && !run.config_snapshot) return '';
+    const cats = traceMetrics?.categories || {};
+    const catDefs = [
+      ['read', 'Read', 'var(--blue)'],
+      ['search', 'Search', 'var(--cached)'],
+      ['edit', 'Edit', 'var(--accent)'],
+      ['shell', 'Shell', 'var(--amber)'],
+      ['skill', 'Skill', 'var(--purple)'],
+      ['mcp', 'MCP', '#5bd0c8'],
+      ['other', 'Other', 'var(--border-hi)']
+    ];
+    const totalCat = catDefs.reduce((acc, [k]) => acc + (cats[k] || 0), 0);
+    const barHtml = totalCat
+      ? `<div class="tool-cat-bar">${catDefs
+          .filter(([k]) => (cats[k] || 0) > 0)
+          .map(
+            ([k]) =>
+              `<div class="tool-cat-seg ${k}" style="width:${(((cats[k] || 0) / totalCat) * 100).toFixed(1)}%"></div>`
+          )
+          .join('')}</div>
+         <div class="tool-cat-legend">${catDefs
+           .filter(([k]) => (cats[k] || 0) > 0)
+           .map(
+             ([k, lbl, col]) =>
+               `<span><i class="tool-cat-dot" style="background:${col}"></i>${lbl} ${cats[k]}</span>`
+           )
+           .join('')}</div>`
+      : '';
+    const actChips = renderActivationChips(
+      traceMetrics?.skillActivation,
+      traceMetrics?.mcpActivation
+    );
+    const snap = run.config_snapshot;
+    const snapText = snap?.overlaidFiles?.length
+      ? `Overlaid: ${snap.overlaidFiles.map((f) => `${f.relPath}${f.deleted ? ' (D)' : f.hash ? ` (${f.hash.slice(0, 7)})` : ''}`).join(', ')}`
+      : '';
+    const statsSummary = traceMetrics
+      ? `${traceMetrics.totalCalls} calls · ${traceMetrics.errorCount} err (${traceMetrics.errorRatePct}%) · ${traceMetrics.duplicateCalls} dup${traceMetrics.firstEditMs != null ? ` · 1st edit ${fmtDur(traceMetrics.firstEditMs)}` : ''}`
+      : '';
+    return `<div class="tool-analytics-strip">
+      <div class="tool-analytics-head">
+        <span>Tool Analytics${statsSummary ? ` · ${esc(statsSummary)}` : ''}</span>
+        ${actChips.length ? `<div class="setting-chips" style="margin-top:0">${actChips.join('')}</div>` : ''}
+      </div>
+      ${barHtml}
+      ${snapText ? `<div class="muted mono" style="font-size:10.5px">${esc(snapText)}</div>` : ''}
+    </div>`;
+  })();
+
+  const finalResponse = String(run.final_response ?? '').trim();
+  const responseTabHtml = finalResponse
+    ? `<div class="xray-diff-toolbar">
+        <span class="muted mono" style="font-size:11.5px">Final assistant response (${fmt(finalResponse.length)} chars)${diffFilesCount === 0 ? ' · output-only run' : ''}</span>
+        <button type="button" class="mini-btn" data-copy="${esc(finalResponse)}">Copy response</button>
+      </div>
+      <div class="response-box" data-xray-scroll="response">${esc(finalResponse)}</div>`
+    : `<div class="empty">${isLive ? 'Final response will be captured when the agent completes.' : 'No assistant text response recorded for this run.'}</div>`;
+
   const filteredTrace = traceEvents.filter((ev) => traceMatchesFilter(ev, ui.runActivityFilter));
-  const activityHtml = `<div class="xray-activity-bar">
+  const activityHtml = `${toolAnalyticsHtml}<div class="xray-activity-bar">
       <div class="seg">
         ${[
           ['all', `All (${traceEvents.length})`],
@@ -2914,23 +3118,25 @@ function renderRunDrawer() {
     </div>`;
 
   const verifyTabHtml = isLive
-    ? `<div class="diff-box">${esc(
+    ? `<div class="diff-box" data-xray-scroll="verify">${esc(
         curPhase === 'verify_queued'
           ? 'Agent finished coding — waiting in queue for serialized verify slot…'
           : curPhase === 'verify'
             ? `Running verification command: ${exp?.verify_cmd || ''}`
             : 'Verification runs automatically after the agent finishes coding.'
       )}</div>`
-    : `<div class="diff-box">${esc(run.verify_output || '(no verification output)')}</div>`;
+    : `<div class="diff-box" data-xray-scroll="verify">${esc(run.verify_output || '(no verification output)')}</div>`;
 
   const tabBody =
     ui.runDrawerTab === 'activity'
       ? activityHtml
-      : ui.runDrawerTab === 'diff'
-        ? diffTabHtml
-        : ui.runDrawerTab === 'verify'
-          ? verifyTabHtml
-          : judgeHtml;
+      : ui.runDrawerTab === 'response'
+        ? responseTabHtml
+        : ui.runDrawerTab === 'diff'
+          ? diffTabHtml
+          : ui.runDrawerTab === 'verify'
+            ? verifyTabHtml
+            : judgeHtml;
 
   const rateBtns = [1, 2, 3, 4, 5]
     .map(
@@ -2940,6 +3146,7 @@ function renderRunDrawer() {
     .join('');
 
   const wasOpen = !drawer.hidden;
+  const sameRun = wasOpen && drawer.dataset.runId === runId;
   const prevList = wasOpen ? $('xray-activity-list') : null;
   const sameActivityList = Boolean(
     prevList &&
@@ -2947,20 +3154,26 @@ function renderRunDrawer() {
     prevList.dataset.renderedFilter === ui.runActivityFilter
   );
   const activityScroll = resolveActivityScroll({ prevList, sameList: sameActivityList, isLive });
-  const openTraceSeqs = sameActivityList
-    ? new Set(
-        [...prevList.querySelectorAll('[data-trace-seq]')]
-          .filter((el) => el.querySelector('details')?.open)
-          .map((el) => el.dataset.traceSeq)
-      )
-    : null;
+  const openTraceDetails = sameActivityList ? new Map() : null;
+  if (openTraceDetails) {
+    for (const el of prevList.querySelectorAll('[data-trace-seq]')) {
+      const scrolls = captureDetailsPreScrolls(el);
+      if (scrolls) openTraceDetails.set(el.dataset.traceSeq, scrolls);
+    }
+  }
   const prevDiffScroll =
     wasOpen && $('xray-diff-wrap')?.dataset.runId === runId
       ? ($('xray-diff-wrap').querySelector('.diff-box')?.scrollTop ?? 0)
       : 0;
-  const prevDrawerScroll = wasOpen && drawer.dataset.runId === runId ? drawer.scrollTop : 0;
+  const prevTabScrollEl = sameRun ? $('drawer-body')?.querySelector('[data-xray-scroll]') : null;
+  const prevTabScroll = prevTabScrollEl
+    ? { key: prevTabScrollEl.dataset.xrayScroll, top: prevTabScrollEl.scrollTop }
+    : null;
+  const prevDrawerScroll = sameRun ? drawer.scrollTop : 0;
 
   drawer.dataset.runId = runId;
+  drawer.dataset.runLoaded = '1';
+  drawer.dataset.runLive = isLive ? '1' : '0';
   $('drawer-body').innerHTML = `
     <div class="drawer-head">
       <div>
@@ -3016,6 +3229,7 @@ function renderRunDrawer() {
     <div class="panel-head" style="margin-bottom:10px">
       <div class="seg">
         <button type="button" class="${ui.runDrawerTab === 'activity' ? 'active' : ''}" data-run-tab="activity">Activity (${traceEvents.length})</button>
+        <button type="button" class="${ui.runDrawerTab === 'response' ? 'active' : ''}" data-run-tab="response">Response</button>
         <button type="button" class="${ui.runDrawerTab === 'diff' ? 'active' : ''}" data-run-tab="diff">Files &amp; Diff (${diffFilesCount})</button>
         <button type="button" class="${ui.runDrawerTab === 'verify' ? 'active' : ''}" data-run-tab="verify">Verify log</button>
         <button type="button" class="${ui.runDrawerTab === 'judge' ? 'active' : ''}" data-run-tab="judge">Blind Judge${judge?.overall ? ` (${judge.overall}/5)` : ''}</button>
@@ -3033,12 +3247,18 @@ function renderRunDrawer() {
     const nextDiffBox = $('xray-diff-wrap')?.querySelector('.diff-box');
     if (nextDiffBox) nextDiffBox.scrollTop = prevDiffScroll;
   }
+  if (prevTabScroll?.top) {
+    const nextTabBox = $('drawer-body')?.querySelector(
+      `[data-xray-scroll="${CSS.escape(prevTabScroll.key)}"]`
+    );
+    if (nextTabBox) nextTabBox.scrollTop = prevTabScroll.top;
+  }
   const nextList = $('xray-activity-list');
   if (nextList) {
-    if (openTraceSeqs?.size) {
-      for (const seq of openTraceSeqs) {
-        const det = nextList.querySelector(`[data-trace-seq="${CSS.escape(seq)}"] details`);
-        if (det) det.open = true;
+    if (openTraceDetails?.size) {
+      for (const [seq, scrolls] of openTraceDetails) {
+        const item = nextList.querySelector(`[data-trace-seq="${CSS.escape(seq)}"]`);
+        restoreDetailsPreScrolls(item, scrolls);
       }
     }
     if (activityScroll.stickToBottom) nextList.scrollTop = nextList.scrollHeight;
@@ -3054,6 +3274,9 @@ function renderDrawer() {
     renderRunDrawer();
     return;
   }
+  delete drawer.dataset.runId;
+  drawer.dataset.runLoaded = '0';
+  drawer.dataset.runLive = '0';
   if (!ui.drawerSessionId) {
     drawer.hidden = true;
     backdrop.hidden = true;
@@ -3240,7 +3463,7 @@ function render({ reveal = false } = {}) {
     }
   }
   if (ui.tab === 'overview') animateKpis();
-  if (ui.drawerSessionId || ui.drawerRunId) renderDrawer();
+  if (ui.drawerSessionId) renderDrawer();
 }
 
 function defaultAgent() {
@@ -3264,165 +3487,204 @@ function syncExpHarnessUi() {
   if (judgeFields) judgeFields.classList.toggle('single-col', !expAdvancedHarness);
 }
 
+let expConfigCtx = null;
+let expConfigCtxReqSeq = 0;
+
+function defaultSkillsObj(raw = null) {
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const mode = ['none', 'default', 'select'].includes(s.mode) ? s.mode : 'default';
+  return {
+    mode,
+    enable: Array.isArray(s.enable) ? [...s.enable] : [],
+    disable: Array.isArray(s.disable) ? [...s.disable] : [],
+    useWorkingTree: Boolean(s.useWorkingTree)
+  };
+}
+
+function renderDirtyConfigBanner() {
+  const banner = $('exp-dirty-config-banner');
+  if (!banner) return;
+  const dirty = expConfigCtx?.dirtyFiles || [];
+  if (!dirty.length) {
+    banner.hidden = true;
+    banner.innerHTML = '';
+    return;
+  }
+  const pills = dirty
+    .slice(0, 6)
+    .map((f) => {
+      const tag = f.status === '?' ? '+' : f.status;
+      return `<span class="setting-chip ${f.status === 'D' ? 'unused' : 'cfg-local'}">${esc(f.relPath)} (${esc(tag)})</span>`;
+    })
+    .join('');
+  const extra =
+    dirty.length > 6
+      ? `<span class="muted mono" style="font-size:11px">+${dirty.length - 6} more</span>`
+      : '';
+  banner.innerHTML = `
+    <div class="exp-dirty-files">
+      <span class="setting-chip activated">LOCAL CONFIG EDITS</span>
+      ${pills}
+      ${extra}
+    </div>
+    <button type="button" class="mini-btn accent" data-exp-preset="local">Test local edits vs HEAD</button>
+  `;
+  banner.hidden = false;
+}
+
+async function loadExpConfigContext(repoPath, baseRef = 'HEAD') {
+  const clean = String(repoPath || '').trim();
+  const reqSeq = ++expConfigCtxReqSeq;
+  try {
+    const r = await fetch(
+      `/api/experiments/config-context?repo=${encodeURIComponent(clean)}&baseRef=${encodeURIComponent(baseRef || 'HEAD')}`
+    );
+    const data = await r.json();
+    if (reqSeq !== expConfigCtxReqSeq) return;
+    if (!r.ok) {
+      expConfigCtx = null;
+      renderDirtyConfigBanner();
+      return;
+    }
+    expConfigCtx = data;
+    renderDirtyConfigBanner();
+    if ($('exp-modal')?.open) {
+      syncDraftVariantsFromDom();
+      renderDraftVariants();
+    }
+  } catch {
+    if (reqSeq === expConfigCtxReqSeq) {
+      expConfigCtx = null;
+      renderDirtyConfigBanner();
+    }
+  }
+}
+
 function buildPresetVariants(kind) {
   const ag = defaultAgent();
   const rtkAvail = Boolean(expState.capabilities?.rtk?.available);
+  const baseVariant = (overrides = {}) => ({
+    label: 'Variant',
+    isBaseline: false,
+    agent: ag,
+    model: '',
+    effort: 'default',
+    rtk: 'off',
+    instructions: 'project',
+    customInstructions: '',
+    includePersonalInstructions: false,
+    skills: defaultSkillsObj(),
+    mcp: 'off',
+    mcpServers: [],
+    uiDetailsOpen: false,
+    uiSkillFilter: '',
+    ...overrides
+  });
+  if (kind === 'local') {
+    const dirty = expConfigCtx?.dirtyFiles || [];
+    const hasDirtyInstr = dirty.some((f) => f.kind === 'instruction');
+    const hasDirtySkill = dirty.some((f) => f.kind === 'skill');
+    const summaryParts = [];
+    if (hasDirtyInstr) summaryParts.push('instructions');
+    if (hasDirtySkill) summaryParts.push('skills');
+    const suffix = summaryParts.length ? ` (${summaryParts.join(' + ')})` : '';
+    return [
+      baseVariant({
+        label: 'Baseline · HEAD',
+        isBaseline: true,
+        instructions: 'project',
+        skills: defaultSkillsObj({ mode: 'default', useWorkingTree: false })
+      }),
+      baseVariant({
+        label: `Local edits${suffix}`,
+        isBaseline: false,
+        instructions: hasDirtyInstr ? 'working-tree' : 'project',
+        skills: defaultSkillsObj({ mode: 'default', useWorkingTree: hasDirtySkill })
+      })
+    ];
+  }
+  if (kind === 'skills') {
+    const firstSkill = expConfigCtx?.skills?.[0] || null;
+    return [
+      baseVariant({
+        label: 'Baseline · No Skills',
+        isBaseline: true,
+        skills: defaultSkillsObj({ mode: 'none' })
+      }),
+      baseVariant({
+        label: firstSkill ? `+ Skill: ${firstSkill.name}` : '+ Selected Skill',
+        isBaseline: false,
+        skills: defaultSkillsObj({
+          mode: 'select',
+          enable: firstSkill ? [firstSkill.name] : [],
+          useWorkingTree: Boolean(firstSkill?.dirty)
+        }),
+        uiDetailsOpen: true
+      })
+    ];
+  }
   if (kind === 'harnesses') {
     const caps = expState.capabilities || {};
     const avail = AGENT_OPTIONS.filter((a) => caps[a]?.available);
     const agents = avail.length >= 2 ? avail : [...AGENT_OPTIONS];
     const names = { copilot: 'Copilot CLI', claude: 'Claude Code', codex: 'Codex CLI' };
-    return agents.map((agent, idx) => ({
-      label: names[agent] || agent,
-      isBaseline: idx === 0,
-      agent,
-      model: '',
-      effort: 'default',
-      rtk: 'off',
-      instructions: 'project',
-      customInstructions: '',
-      mcp: 'off'
-    }));
+    return agents.map((agent, idx) =>
+      baseVariant({
+        label: names[agent] || agent,
+        isBaseline: idx === 0,
+        agent
+      })
+    );
   }
   if (kind === 'rtk') {
     return [
-      {
-        label: 'Baseline (RTK off)',
-        isBaseline: true,
-        agent: ag,
-        model: '',
-        effort: 'default',
-        rtk: 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      },
-      {
-        label: 'RTK Standard',
-        isBaseline: false,
-        agent: ag,
-        model: '',
-        effort: 'default',
-        rtk: rtkAvail ? 'on' : 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      },
-      {
-        label: 'RTK Ultra',
-        isBaseline: false,
-        agent: ag,
-        model: '',
-        effort: 'default',
-        rtk: rtkAvail ? 'ultra' : 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      }
+      baseVariant({ label: 'Baseline (RTK off)', isBaseline: true, rtk: 'off' }),
+      baseVariant({ label: 'RTK Standard', rtk: rtkAvail ? 'on' : 'off' }),
+      baseVariant({ label: 'RTK Ultra', rtk: rtkAvail ? 'ultra' : 'off' })
     ];
   }
   if (kind === 'models') {
     return [
-      {
+      baseVariant({
         label: 'Claude Sonnet 4.6',
         isBaseline: true,
-        agent: ag,
         model: ag === 'copilot' ? 'claude-sonnet-4.6' : 'claude-sonnet-4-6',
-        effort: 'medium',
-        rtk: 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      },
-      {
+        effort: 'medium'
+      }),
+      baseVariant({
         label: 'GPT-5.4',
-        isBaseline: false,
-        agent: ag,
         model: 'gpt-5.4',
-        effort: 'medium',
-        rtk: 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      }
+        effort: 'medium'
+      })
     ];
   }
   if (kind === 'effort') {
     return [
-      {
-        label: 'Effort Low',
-        isBaseline: true,
-        agent: ag,
-        model: '',
-        effort: 'low',
-        rtk: 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      },
-      {
-        label: 'Effort High',
-        isBaseline: false,
-        agent: ag,
-        model: '',
-        effort: 'high',
-        rtk: 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      }
+      baseVariant({ label: 'Effort Low', isBaseline: true, effort: 'low' }),
+      baseVariant({ label: 'Effort High', effort: 'high' })
     ];
   }
   if (kind === 'mcp') {
+    const servers = expConfigCtx?.mcpServers || [];
+    const firstMcp = servers.find((s) => s.source !== 'builtin') || servers[0] || null;
     return [
-      {
-        label: 'MCP Off',
-        isBaseline: true,
-        agent: ag,
-        model: '',
-        effort: 'default',
-        rtk: 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'off'
-      },
-      {
-        label: 'MCP Default',
-        isBaseline: false,
-        agent: ag,
-        model: '',
-        effort: 'default',
-        rtk: 'off',
-        instructions: 'project',
-        customInstructions: '',
-        mcp: 'default'
-      }
+      baseVariant({ label: 'MCP Off', isBaseline: true, mcp: 'off', mcpServers: [] }),
+      baseVariant({
+        label: firstMcp ? `+ MCP: ${firstMcp.name}` : 'MCP Selected',
+        mcp: firstMcp ? 'select' : 'default',
+        mcpServers: firstMcp ? [firstMcp.name] : [],
+        uiDetailsOpen: Boolean(firstMcp)
+      })
     ];
   }
   return [
-    {
-      label: 'No Instructions',
-      isBaseline: true,
-      agent: ag,
-      model: '',
-      effort: 'default',
-      rtk: 'off',
-      instructions: 'none',
-      customInstructions: '',
-      mcp: 'off'
-    },
-    {
+    baseVariant({ label: 'No Instructions', isBaseline: true, instructions: 'none' }),
+    baseVariant({
       label: 'Caveman Concise',
-      isBaseline: false,
-      agent: ag,
-      model: '',
-      effort: 'default',
-      rtk: 'off',
       instructions: 'custom',
       customInstructions:
-        'Be terse and surgical. Minimal diff, no filler prose, no unrequested refactors.',
-      mcp: 'off'
-    }
+        'Be terse and surgical. Minimal diff, no filler prose, no unrequested refactors.'
+    })
   ];
 }
 
@@ -3432,20 +3694,41 @@ function syncDraftVariantsFromDom() {
   const cards = [...container.querySelectorAll('.var-card')];
   if (!cards.length) return;
   const fallbackAgent = defaultAgent();
-  draftVariants = cards.map((card, i) => ({
-    id: draftVariants[i]?.id || '',
-    label: card.querySelector('[data-vf="label"]')?.value || `Variant ${i + 1}`,
-    isBaseline: Boolean(card.querySelector('[data-vf="isBaseline"]')?.checked),
-    agent: expAdvancedHarness
-      ? card.querySelector('[data-vf="agent"]')?.value || fallbackAgent
-      : fallbackAgent,
-    model: card.querySelector('[data-vf="model"]')?.value || '',
-    effort: card.querySelector('[data-vf="effort"]')?.value || 'default',
-    rtk: card.querySelector('[data-vf="rtk"]')?.value || 'off',
-    instructions: card.querySelector('[data-vf="instructions"]')?.value || 'project',
-    customInstructions: card.querySelector('[data-vf="customInstructions"]')?.value || '',
-    mcp: card.querySelector('[data-vf="mcp"]')?.value || 'off'
-  }));
+  draftVariants = cards.map((card, i) => {
+    const prev = draftVariants[i] || {};
+    const prevSkills = defaultSkillsObj(prev.skills);
+    const skillsMode = card.querySelector('[data-vf="skillsMode"]')?.value || prevSkills.mode;
+    const useWtEl = card.querySelector('[data-vf="skillsUseWorkingTree"]');
+    const personalEl = card.querySelector('[data-vf="includePersonalInstructions"]');
+    const mcpVal = card.querySelector('[data-vf="mcp"]')?.value || 'off';
+    return {
+      id: prev.id || '',
+      label: card.querySelector('[data-vf="label"]')?.value || `Variant ${i + 1}`,
+      isBaseline: Boolean(card.querySelector('[data-vf="isBaseline"]')?.checked),
+      agent: expAdvancedHarness
+        ? card.querySelector('[data-vf="agent"]')?.value || fallbackAgent
+        : fallbackAgent,
+      model: card.querySelector('[data-vf="model"]')?.value || '',
+      effort: card.querySelector('[data-vf="effort"]')?.value || 'default',
+      rtk: card.querySelector('[data-vf="rtk"]')?.value || 'off',
+      instructions: card.querySelector('[data-vf="instructions"]')?.value || 'project',
+      customInstructions: card.querySelector('[data-vf="customInstructions"]')?.value || '',
+      includePersonalInstructions: personalEl
+        ? Boolean(personalEl.checked)
+        : Boolean(prev.includePersonalInstructions),
+      skills: {
+        mode: skillsMode,
+        enable: skillsMode === 'select' ? [...prevSkills.enable] : [],
+        disable: skillsMode === 'default' ? [...prevSkills.disable] : [],
+        useWorkingTree: useWtEl ? Boolean(useWtEl.checked) : prevSkills.useWorkingTree
+      },
+      mcp: mcpVal,
+      mcpServers: mcpVal === 'select' ? [...(prev.mcpServers || [])] : [],
+      uiDetailsOpen: Boolean(prev.uiDetailsOpen),
+      uiSkillFilter:
+        card.querySelector('[data-var-skill-search]')?.value ?? prev.uiSkillFilter ?? ''
+    };
+  });
 }
 
 function makeEl(tag, attrs = {}, children = []) {
@@ -3481,8 +3764,13 @@ function renderDraftVariants() {
   if (!container) return;
   const caps = expState.capabilities || {};
   const fallbackAgent = defaultAgent();
+  const availSkills = expConfigCtx?.skills || [];
+  const availMcps = expConfigCtx?.mcpServers || [];
+  const hasDirtySkills = Boolean(expConfigCtx?.dirtyFiles?.some((f) => f.kind === 'skill'));
+  const hasPersonalInstr = Boolean(expConfigCtx?.hasPersonalInstructions);
 
   const cards = draftVariants.map((v, i) => {
+    const sk = defaultSkillsObj(v.skills);
     const knownModels = knownModelList(v.agent || fallbackAgent);
     const baseLabel = makeEl(
       'label',
@@ -3504,6 +3792,8 @@ function renderDraftVariants() {
         })
       ]
     );
+
+    const detailsNeeded = sk.mode === 'select' || v.mcp === 'select' || Boolean(v.uiDetailsOpen);
 
     const row = makeEl(
       'div',
@@ -3528,28 +3818,14 @@ function renderDraftVariants() {
           ariaLabel: 'Model',
           inputAttrs: { 'data-vf': 'model' }
         }),
-        makeSelect('effort', 'Reasoning effort', v.effort, [
-          ['default', 'effort: auto'],
-          ['low', 'low'],
-          ['medium', 'medium'],
-          ['high', 'high'],
-          ['xhigh', 'xhigh']
-        ]),
-        makeSelect('rtk', 'RTK compression', v.rtk, [
-          ['off', 'RTK: off'],
-          ['on', 'RTK: on'],
-          ['ultra', 'RTK: ultra']
-        ]),
-        makeSelect('instructions', 'Instructions mode', v.instructions, [
-          ['project', 'instr: project'],
-          ['none', 'instr: none'],
-          ['custom', 'instr: custom']
-        ]),
-        makeSelect('mcp', 'MCP servers', v.mcp, [
-          ['off', 'MCP: off'],
-          ['default', 'MCP: on']
-        ]),
         makeEl('div', { style: 'display:flex;gap:4px' }, [
+          makeEl('button', {
+            type: 'button',
+            className: `mini-btn${detailsNeeded ? ' active' : ''}`,
+            'data-var-details': i,
+            title: 'Pick skills, MCP servers & personal instructions',
+            textContent: detailsNeeded ? 'Hide Skills & MCP' : 'Skills & MCP'
+          }),
           makeEl('button', {
             type: 'button',
             className: 'mini-btn',
@@ -3569,14 +3845,46 @@ function renderDraftVariants() {
       ]
     );
 
+    const knobs = makeEl('div', { className: 'var-knobs' }, [
+      makeSelect('effort', 'Reasoning effort', v.effort, [
+        ['default', 'effort: auto'],
+        ['low', 'effort: low'],
+        ['medium', 'effort: medium'],
+        ['high', 'effort: high'],
+        ['xhigh', 'effort: xhigh']
+      ]),
+      makeSelect('rtk', 'RTK compression', v.rtk, [
+        ['off', 'RTK: off'],
+        ['on', 'RTK: on'],
+        ['ultra', 'RTK: ultra']
+      ]),
+      makeSelect('instructions', 'Instructions mode', v.instructions, [
+        ['project', 'instr: HEAD'],
+        ['working-tree', 'instr: local edits'],
+        ['none', 'instr: none'],
+        ['custom', 'instr: custom']
+      ]),
+      makeSelect('skillsMode', 'Skills mode', sk.mode, [
+        ['default', 'skills: repo'],
+        ['none', 'skills: off'],
+        ['select', 'skills: select']
+      ]),
+      makeSelect('mcp', 'MCP servers', v.mcp, [
+        ['off', 'MCP: off'],
+        ['default', 'MCP: all'],
+        ['select', 'MCP: select']
+      ])
+    ]);
+
     const card = makeEl(
       'div',
       {
         className: `var-card${v.isBaseline ? ' is-base' : ''}`,
         'data-var-idx': i
       },
-      [row]
+      [row, knobs]
     );
+
     if (v.instructions === 'custom') {
       card.append(
         makeEl('textarea', {
@@ -3588,6 +3896,127 @@ function renderDraftVariants() {
         })
       );
     }
+
+    if (detailsNeeded) {
+      const q = String(v.uiSkillFilter || '')
+        .trim()
+        .toLowerCase();
+      const filteredSkills = availSkills.filter(
+        (s) =>
+          !q ||
+          s.name.toLowerCase().includes(q) ||
+          (s.description || '').toLowerCase().includes(q) ||
+          s.source.includes(q)
+      );
+
+      const skillChipEls = filteredSkills.length
+        ? filteredSkills.map((s) => {
+            const selected = sk.mode === 'select' && sk.enable.includes(s.name);
+            const btn = makeEl(
+              'button',
+              {
+                type: 'button',
+                className: `cfg-pick-chip${selected ? ' on' : ''}`,
+                'data-var-skill': `${i}::${s.name}`,
+                title: s.description || s.relDir || s.dir
+              },
+              [
+                makeEl('span', { textContent: s.name }),
+                makeEl('span', { className: 'chip-src', textContent: s.source }),
+                s.dirty ? makeEl('span', { className: 'chip-dirty', textContent: 'edited' }) : null
+              ]
+            );
+            return btn;
+          })
+        : [
+            makeEl('span', {
+              className: 'muted mono',
+              style: 'font-size:11px',
+              textContent: availSkills.length ? 'No matching skills' : 'No skills discovered'
+            })
+          ];
+
+      const mcpChipEls = availMcps.length
+        ? availMcps.map((m) => {
+            const selected = v.mcp === 'select' && (v.mcpServers || []).includes(m.name);
+            return makeEl(
+              'button',
+              {
+                type: 'button',
+                className: `cfg-pick-chip${selected ? ' on' : ''}`,
+                'data-var-mcp': `${i}::${m.name}`,
+                title: `${m.source} (${m.type})`
+              },
+              [
+                makeEl('span', { textContent: m.name }),
+                makeEl('span', { className: 'chip-src', textContent: m.source })
+              ]
+            );
+          })
+        : [
+            makeEl('span', {
+              className: 'muted mono',
+              style: 'font-size:11px',
+              textContent: 'No MCP servers configured'
+            })
+          ];
+
+      const flags = makeEl('div', { className: 'var-config-flags' }, [
+        hasDirtySkills || sk.useWorkingTree
+          ? makeEl('label', { className: 'check' }, [
+              makeEl('input', {
+                type: 'checkbox',
+                'data-vf': 'skillsUseWorkingTree',
+                checked: sk.useWorkingTree
+              }),
+              document.createTextNode('Overlay dirty repo skill edits')
+            ])
+          : null,
+        hasPersonalInstr || v.includePersonalInstructions
+          ? makeEl('label', { className: 'check' }, [
+              makeEl('input', {
+                type: 'checkbox',
+                'data-vf': 'includePersonalInstructions',
+                checked: Boolean(v.includePersonalInstructions)
+              }),
+              document.createTextNode('Include personal instructions (~/.copilot)')
+            ])
+          : null
+      ]);
+
+      const details = makeEl('div', { className: 'var-config-details' }, [
+        makeEl('div', { className: 'var-config-grid' }, [
+          makeEl('div', {}, [
+            makeEl('div', { className: 'var-config-subhead' }, [
+              makeEl('span', {
+                textContent: `Skills (${sk.mode === 'select' ? `${sk.enable.length} selected` : sk.mode})`
+              }),
+              availSkills.length > 6
+                ? makeEl('input', {
+                    type: 'search',
+                    className: 'var-config-search',
+                    'data-var-skill-search': i,
+                    placeholder: 'Filter skills…',
+                    value: v.uiSkillFilter || ''
+                  })
+                : null
+            ]),
+            makeEl('div', { className: 'cfg-pick-chips' }, skillChipEls)
+          ]),
+          makeEl('div', {}, [
+            makeEl('div', { className: 'var-config-subhead' }, [
+              makeEl('span', {
+                textContent: `MCP Servers (${v.mcp === 'select' ? `${(v.mcpServers || []).length} selected` : v.mcp})`
+              })
+            ]),
+            makeEl('div', { className: 'cfg-pick-chips' }, mcpChipEls)
+          ])
+        ]),
+        flags.childNodes.length ? flags : null
+      ]);
+      card.append(details);
+    }
+
     return card;
   });
 
@@ -3657,9 +4086,21 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
   editingExpId = isEdit && sourceExp ? sourceExp.id : null;
   expLastAutoVerifyCmd = '';
   expLastAutoSetupCmd = '';
-  const repos = [
-    ...new Set(state.sessions.map((s) => s.project).filter((p) => p && p !== 'unknown'))
-  ].toSorted();
+  const recentRepos = [
+    ...new Set(
+      state.sessions
+        .toSorted((a, b) => (b.started || 0) - (a.started || 0))
+        .map((s) => s.project)
+        .filter((p) => p && p !== 'unknown')
+    )
+  ];
+  const repos = recentRepos.toSorted();
+  // Prefer the active project filter, else the most recently used nested repo (avoiding bare /Users/<user> home dir).
+  const defaultRepo =
+    $('project').value ||
+    recentRepos.find((p) => p.split('/').filter(Boolean).length >= 3) ||
+    recentRepos[0] ||
+    '';
   const baseAgent = defaultAgent();
   const judgeAgent = sourceExp?.judge?.agent || baseAgent;
   setComboOptions(
@@ -3692,6 +4133,11 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
     f.elements.keepWorktrees.checked = Boolean(sourceExp.keep_worktrees);
     draftVariants = (sourceExp.variants || []).map((v) => ({
       ...v,
+      skills: defaultSkillsObj(v.skills),
+      mcpServers: Array.isArray(v.mcpServers) ? [...v.mcpServers] : [],
+      includePersonalInstructions: Boolean(v.includePersonalInstructions),
+      uiDetailsOpen: v.skills?.mode === 'select' || v.mcp === 'select',
+      uiSkillFilter: '',
       id: isEdit ? v.id || '' : ''
     }));
     expAdvancedHarness =
@@ -3705,7 +4151,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
     if (f.elements.concurrency) f.elements.concurrency.value = 3;
     if (f.elements.verifyRetries) f.elements.verifyRetries.value = 3;
     f.elements.timeoutMin.value = 60;
-    setComboValue('exp-repo-combo', $('project').value || repos[0] || '');
+    setComboValue('exp-repo-combo', defaultRepo);
     setComboValue('exp-verify-combo', '');
     setComboValue('exp-judge-agent-combo', baseAgent);
     setComboValue('exp-judge-model-combo', '');
@@ -3718,6 +4164,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
   renderDraftVariants();
   $('exp-modal').showModal();
   void loadExpRepoScripts(f.elements.repo.value, { preserveValue: Boolean(sourceExp) });
+  void loadExpConfigContext(f.elements.repo.value, f.elements.baseRef.value || 'HEAD');
 }
 
 function openEdit(id) {
@@ -3861,7 +4308,7 @@ async function loadExperiments({ includeCaps = false } = {}) {
       expState.capabilities = await capsRes.json();
     }
     if (ui.tab === 'experiments' || ui.tab === 'highscores') render();
-    else if (ui.drawerRunId) renderDrawer();
+    if (ui.drawerRunId) syncOpenRunDrawerAfterExperimentsUpdate();
   } catch {}
 }
 
@@ -4181,7 +4628,15 @@ function connectStream() {
           }
         }
         if (d.runId) runDetailCache.delete(d.runId);
-        if (d.kind === 'arena_done') runDetailCache.clear();
+        if (d.kind === 'arena_done') {
+          if (d.experimentId) {
+            for (const [rid, cached] of runDetailCache.entries()) {
+              if (cached?.experiment_id === d.experimentId) runDetailCache.delete(rid);
+            }
+          } else {
+            runDetailCache.clear();
+          }
+        }
         if (!$('exp-modal').open && !$('replay-modal')?.open) void loadExperiments();
       } catch {}
     });
@@ -4596,9 +5051,58 @@ document.addEventListener('click', (e) => {
       rtk: 'off',
       instructions: 'project',
       customInstructions: '',
-      mcp: 'off'
+      includePersonalInstructions: false,
+      skills: defaultSkillsObj(),
+      mcp: 'off',
+      mcpServers: [],
+      uiDetailsOpen: false,
+      uiSkillFilter: ''
     });
     renderDraftVariants();
+    return;
+  }
+
+  const varDetails = e.target.closest?.('[data-var-details]');
+  if (varDetails) {
+    syncDraftVariantsFromDom();
+    const idx = Number(varDetails.dataset.varDetails);
+    if (draftVariants[idx]) {
+      draftVariants[idx].uiDetailsOpen = !draftVariants[idx].uiDetailsOpen;
+      renderDraftVariants();
+    }
+    return;
+  }
+
+  const varSkillBtn = e.target.closest?.('[data-var-skill]');
+  if (varSkillBtn) {
+    syncDraftVariantsFromDom();
+    const [idxStr, name] = varSkillBtn.dataset.varSkill.split('::');
+    const v = draftVariants[Number(idxStr)];
+    if (v && name) {
+      const sk = defaultSkillsObj(v.skills);
+      sk.mode = 'select';
+      sk.enable = sk.enable.includes(name)
+        ? sk.enable.filter((x) => x !== name)
+        : [...sk.enable, name];
+      v.skills = sk;
+      v.uiDetailsOpen = true;
+      renderDraftVariants();
+    }
+    return;
+  }
+
+  const varMcpBtn = e.target.closest?.('[data-var-mcp]');
+  if (varMcpBtn) {
+    syncDraftVariantsFromDom();
+    const [idxStr, name] = varMcpBtn.dataset.varMcp.split('::');
+    const v = draftVariants[Number(idxStr)];
+    if (v && name) {
+      v.mcp = 'select';
+      const cur = Array.isArray(v.mcpServers) ? v.mcpServers : [];
+      v.mcpServers = cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name];
+      v.uiDetailsOpen = true;
+      renderDraftVariants();
+    }
     return;
   }
 
@@ -4606,11 +5110,14 @@ document.addEventListener('click', (e) => {
   if (varDup) {
     syncDraftVariantsFromDom();
     const idx = Number(varDup.dataset.varDup);
+    const src = draftVariants[idx];
     const copy = {
-      ...draftVariants[idx],
+      ...src,
+      skills: defaultSkillsObj(src.skills),
+      mcpServers: Array.isArray(src.mcpServers) ? [...src.mcpServers] : [],
       id: '',
       isBaseline: false,
-      label: `${draftVariants[idx].label} (2)`
+      label: `${src.label} (2)`
     };
     draftVariants.splice(idx + 1, 0, copy);
     renderDraftVariants();
@@ -4729,7 +5236,11 @@ document.addEventListener('click', (e) => {
     const isLive = ui.expLiveRuns.has(rid) || summaryRun?.status === 'running';
     ui.drawerSessionId = null;
     ui.drawerRunId = rid;
-    ui.runDrawerTab = isLive ? 'activity' : 'diff';
+    ui.runDrawerTab = isLive
+      ? 'activity'
+      : !summaryRun?.diff_files && summaryRun?.has_final_response
+        ? 'response'
+        : 'diff';
     ui.runActivityFilter = 'all';
     renderDrawer();
     if (isLive) void loadLiveRunSnapshot(rid);
@@ -5080,6 +5591,18 @@ document.addEventListener('input', (e) => {
   } else if (e.target.id === 'hs-search') {
     ui.hsSearch = e.target.value;
     render();
+  } else if (e.target.dataset?.varSkillSearch !== undefined) {
+    const idx = Number(e.target.dataset.varSkillSearch);
+    if (draftVariants[idx]) {
+      const pos = e.target.selectionStart;
+      draftVariants[idx].uiSkillFilter = e.target.value;
+      renderDraftVariants();
+      const next = document.querySelector(`[data-var-skill-search="${idx}"]`);
+      if (next) {
+        next.focus();
+        if (pos !== null) next.setSelectionRange(pos, pos);
+      }
+    }
   } else if (e.target.dataset?.arenaCfg && e.target.dataset.arenaField === 'model') {
     const expId = e.target.dataset.arenaCfg;
     const next = updateArenaDraft(expId, e.target.dataset.arenaParty, 'model', e.target.value);
@@ -5124,6 +5647,7 @@ document.addEventListener('change', (e) => {
     renderDraftVariants();
   } else if (e.target.name === 'repo' && e.target.closest?.('#expform')) {
     void loadExpRepoScripts(e.target.value);
+    void loadExpConfigContext(e.target.value, $('expform')?.elements?.baseRef?.value || 'HEAD');
   } else if (e.target.name === 'judgeAgent' && e.target.closest?.('#expform')) {
     setComboOptions('exp-judge-model-combo', knownModelList(e.target.value), {
       clearInvalid: false
@@ -5145,9 +5669,20 @@ document.addEventListener('change', (e) => {
   } else if (
     e.target.dataset?.vf === 'agent' ||
     e.target.dataset?.vf === 'instructions' ||
+    e.target.dataset?.vf === 'skillsMode' ||
+    e.target.dataset?.vf === 'mcp' ||
     e.target.dataset?.vf === 'isBaseline'
   ) {
     syncDraftVariantsFromDom();
+    const cardIdx = Number(e.target.closest?.('.var-card')?.dataset?.varIdx);
+    if (
+      Number.isInteger(cardIdx) &&
+      draftVariants[cardIdx] &&
+      ((e.target.dataset.vf === 'skillsMode' && e.target.value === 'select') ||
+        (e.target.dataset.vf === 'mcp' && e.target.value === 'select'))
+    ) {
+      draftVariants[cardIdx].uiDetailsOpen = true;
+    }
     renderDraftVariants();
   }
 });
@@ -5222,9 +5757,10 @@ $('expform').addEventListener('submit', async (e) => {
         let id = v.id || `v-${i + 1}`;
         while (usedIds.has(id)) id = `v-${i + 1}-${usedIds.size + 1}`;
         usedIds.add(id);
+        const { uiDetailsOpen: _o, uiSkillFilter: _f, ...clean } = v;
         return {
-          ...v,
-          agent: expAdvancedHarness ? v.agent || ag : ag,
+          ...clean,
+          agent: expAdvancedHarness ? clean.agent || ag : ag,
           id
         };
       }),

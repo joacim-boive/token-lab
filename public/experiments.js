@@ -1545,9 +1545,34 @@ export function isNearBottom(el, threshold = 60) {
 
 export function resolveActivityScroll({ prevList, sameList, isLive, threshold = 60 }) {
   if (sameList && prevList) {
-    return isNearBottom(prevList, threshold)
+    return isLive && isNearBottom(prevList, threshold)
       ? { stickToBottom: true, scrollTop: null }
       : { stickToBottom: false, scrollTop: prevList.scrollTop };
   }
   return { stickToBottom: Boolean(isLive), scrollTop: null };
+}
+
+export function shouldRefreshRunDrawer({
+  wasRendered,
+  wasLive,
+  isLive,
+  hasLiveSnap,
+  cached,
+  summaryRun
+}) {
+  if (!wasRendered) return 'render';
+  if (isLive) return !wasLive || !hasLiveSnap ? 'render' : 'switcher';
+  if (!cached) return 'reload';
+  if (wasLive) return 'render';
+  if (
+    summaryRun &&
+    (cached.status !== summaryRun.status ||
+      (cached.finished_at ?? null) !== (summaryRun.finished_at ?? null) ||
+      (cached.judge_json ?? null) !== (summaryRun.judge_json ?? null) ||
+      (cached.human_score ?? null) !== (summaryRun.human_score ?? null) ||
+      (cached.human_notes ?? '') !== (summaryRun.human_notes ?? ''))
+  ) {
+    return 'reload';
+  }
+  return 'switcher';
 }

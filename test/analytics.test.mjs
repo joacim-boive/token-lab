@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {
+  analyzeRunTrace,
   assessArenaEligibility,
   buildVerifyScriptOptions,
   calcTokPerSec,
@@ -43,7 +44,11 @@ import {
 import { createApp } from '../server.mjs';
 import { parseCopilot, walk } from '../collector.mjs';
 import { buildComboEntries, renderComboHtml, resolveComboDisplay } from '../public/combo.js';
-import { isNearBottom, resolveActivityScroll } from '../public/experiments.js';
+import {
+  isNearBottom,
+  resolveActivityScroll,
+  shouldRefreshRunDrawer
+} from '../public/experiments.js';
 
 const DAY = 86400000;
 
@@ -1715,6 +1720,112 @@ test('live activity stream tails latest entry and preserves manual scroll positi
     }),
     { stickToBottom: true, scrollTop: null }
   );
+  // Completed run preserves exact scrollTop even when near bottom
+  assert.deepEqual(
+    resolveActivityScroll({
+      prevList: { scrollHeight: 2000, scrollTop: 1510, clientHeight: 460 },
+      sameList: true,
+      isLive: false
+    }),
+    { stickToBottom: false, scrollTop: 1510 }
+  );
+});
+
+test('shouldRefreshRunDrawer skips full rebuild when unrelated agent runs update', () => {
+  const completed = {
+    status: 'done',
+    finished_at: 1000,
+    judge_json: null,
+    human_score: null,
+    human_notes: ''
+  };
+
+  // Unchanged completed run only patches switcher pills when sibling agent updates
+  assert.equal(
+    shouldRefreshRunDrawer({
+      wasRendered: true,
+      wasLive: false,
+      isLive: false,
+      hasLiveSnap: false,
+      cached: completed,
+      summaryRun: { ...completed }
+    }),
+    'switcher'
+  );
+
+  // Already-rendered live run with snapshot also skips full rebuild on sibling update
+  assert.equal(
+    shouldRefreshRunDrawer({
+      wasRendered: true,
+      wasLive: true,
+      isLive: true,
+      hasLiveSnap: true,
+      cached: null,
+      summaryRun: { status: 'running' }
+    }),
+    'switcher'
+  );
+
+  // Completed run with invalidated cache or changed judge/rating reloads in background
+  assert.equal(
+    shouldRefreshRunDrawer({
+      wasRendered: true,
+      wasLive: false,
+      isLive: false,
+      hasLiveSnap: false,
+      cached: null,
+      summaryRun: completed
+    }),
+    'reload'
+  );
+  assert.equal(
+    shouldRefreshRunDrawer({
+      wasRendered: true,
+      wasLive: false,
+      isLive: false,
+      hasLiveSnap: false,
+      cached: completed,
+      summaryRun: { ...completed, judge_json: '{"overall":5}' }
+    }),
+    'reload'
+  );
+
+  // Live run finishing reloads completed detail without flashing loading state
+  assert.equal(
+    shouldRefreshRunDrawer({
+      wasRendered: true,
+      wasLive: true,
+      isLive: false,
+      hasLiveSnap: false,
+      cached: null,
+      summaryRun: completed
+    }),
+    'reload'
+  );
+
+  // Queued run starting or unrendered drawer triggers full render
+  assert.equal(
+    shouldRefreshRunDrawer({
+      wasRendered: true,
+      wasLive: false,
+      isLive: true,
+      hasLiveSnap: false,
+      cached: { ...completed, status: 'queued' },
+      summaryRun: { status: 'running' }
+    }),
+    'render'
+  );
+  assert.equal(
+    shouldRefreshRunDrawer({
+      wasRendered: false,
+      wasLive: false,
+      isLive: false,
+      hasLiveSnap: false,
+      cached: completed,
+      summaryRun: completed
+    }),
+    'render'
+  );
 });
 
 test('buildVerifyScriptOptions formats monorepo scripts, prioritizes PR-touched workspaces, and filters via combo', () => {
@@ -1826,4 +1937,153 @@ test('selectExperimentRange handles Shift range, Cmd/Ctrl toggle, and rectsInter
   assert.equal(rectsIntersect(box, { left: 50, top: 50, right: 120, bottom: 120 }), true);
   assert.equal(rectsIntersect(box, { left: 100, top: 100, right: 140, bottom: 140 }), true);
   assert.equal(rectsIntersect(box, { left: 101, top: 10, right: 140, bottom: 100 }), false);
+});
+
+test('analyzeRunTrace computes tool metrics, categories, activation, and separates Highscore configs', () => {
+  const trace = [
+    {
+      kind: 'tool_call',
+      tool: 'skill',
+      skillName: 'tdd-check',
+      summary: 'tdd-check',
+      status: 'ok',
+      elapsedMs: 800
+    },
+    { kind: 'tool_call', tool: 'grep', summary: 'buildKey', status: 'ok', elapsedMs: 1400 },
+    { kind: 'tool_call', tool: 'grep', summary: 'buildKey', status: 'error', elapsedMs: 1900 },
+    { kind: 'tool_call', tool: 'view', summary: 'src/a.js', status: 'ok', elapsedMs: 2500 },
+    { kind: 'tool_call', tool: 'edit', summary: 'src/a.js', status: 'ok', elapsedMs: 5200 },
+    { kind: 'tool_call', tool: 'bash', summary: 'pnpm test', status: 'ok', elapsedMs: 9100 },
+    {
+      kind: 'tool_call',
+      tool: 'context7-query-docs',
+      summary: 'react hooks',
+      status: 'ok',
+      elapsedMs: 10200
+    }
+  ];
+  const cfg = {
+    skills: { mode: 'select', enable: ['tdd-check', 'unused-skill'] },
+    mcp: 'select',
+    mcpServers: ['context7', 'sentry']
+  };
+  const m = analyzeRunTrace(trace, cfg);
+  assert.equal(m.totalCalls, 7);
+  assert.equal(m.errorCount, 1);
+  assert.equal(m.duplicateCalls, 1);
+  assert.equal(m.firstEditMs, 5200);
+  assert.deepEqual(m.categories, {
+    read: 1,
+    search: 2,
+    edit: 1,
+    shell: 1,
+    skill: 1,
+    mcp: 1,
+    other: 0
+  });
+  assert.deepEqual(m.skillActivation, [
+    { name: 'tdd-check', count: 1, expected: true, status: 'activated' },
+    { name: 'unused-skill', count: 0, expected: true, status: 'unused' }
+  ]);
+  assert.deepEqual(m.mcpActivation, [
+    { name: 'context7', count: 1, expected: true, status: 'activated' },
+    { name: 'sentry', count: 0, expected: true, status: 'unused' }
+  ]);
+
+  // Summary aggregates tool-efficiency medians and deltas
+  const exp = { id: 'e-cfg', mode: 'ab', verify_cmd: '' };
+  const sum = computeExperimentSummary(exp, [
+    {
+      id: 'r1',
+      variant_id: 'v1',
+      variant_label: 'Base',
+      is_baseline: true,
+      status: 'done',
+      duration_ms: 20000,
+      total_tokens: 10000,
+      tool_calls: 10,
+      config: {
+        agent: 'copilot',
+        model: 'm1',
+        instructions: 'project',
+        skills: { mode: 'none' },
+        mcp: 'off'
+      },
+      trace_metrics: {
+        errorCount: 2,
+        duplicateCalls: 3,
+        firstEditMs: 9000,
+        skillActivation: [],
+        mcpActivation: []
+      }
+    },
+    {
+      id: 'r2',
+      variant_id: 'v2',
+      variant_label: 'Local',
+      is_baseline: false,
+      status: 'done',
+      duration_ms: 12000,
+      total_tokens: 8000,
+      tool_calls: 6,
+      config: { agent: 'copilot', model: 'm1', instructions: 'working-tree', ...cfg },
+      trace_metrics: m
+    }
+  ]);
+  const v2 = sum.variants.find((v) => v.variantId === 'v2');
+  assert.equal(v2.medianToolErrors, 1);
+  assert.equal(v2.medianDuplicateCalls, 1);
+  assert.equal(v2.medianFirstEditMs, 5200);
+  assert.equal(v2.deltaToolErrors, -1);
+  assert.ok(v2.deltaToolCallsPct < 0);
+  assert.equal(v2.skillActivation.length, 2);
+
+  // Highscores separate config variants by instructions/skills/mcp
+  const hs = computeExperimentHighscores(
+    [
+      {
+        id: 'e-cfg',
+        mode: 'ab',
+        repo: '/tmp/demo',
+        verify_cmd: '',
+        runs: [
+          {
+            id: 'r1',
+            status: 'done',
+            duration_ms: 20000,
+            total_tokens: 10000,
+            config: {
+              agent: 'copilot',
+              model: 'm1',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'project',
+              skills: { mode: 'none' },
+              mcp: 'off'
+            }
+          },
+          {
+            id: 'r2',
+            status: 'done',
+            duration_ms: 12000,
+            total_tokens: 8000,
+            config: {
+              agent: 'copilot',
+              model: 'm1',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'working-tree',
+              ...cfg
+            }
+          }
+        ]
+      }
+    ],
+    { groupBy: 'config' }
+  );
+  assert.equal(hs.entries.length, 2);
+  const localEntry = hs.entries.find((e) => e.settingsTags.includes('instr:local'));
+  assert.ok(localEntry);
+  assert.ok(localEntry.settingsTags.some((t) => t.startsWith('skills:')));
+  assert.ok(localEntry.settingsTags.some((t) => t.startsWith('mcp:')));
 });

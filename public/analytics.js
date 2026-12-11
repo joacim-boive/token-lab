@@ -1650,6 +1650,196 @@ export function calcTokPerSec(outputTokens, durationMs) {
   return outputTokens / (durationMs / 1000);
 }
 
+const READ_TOOL_RE = /^(?:view|read|read_file|cat|open_file)$/i;
+const SEARCH_TOOL_RE = /^(?:grep|glob|find|search|ripgrep|rg|list_dir|ls)$/i;
+const EDIT_TOOL_RE =
+  /^(?:edit|create|write|write_file|apply_patch|file_change|multi_edit|str_replace)$/i;
+const SHELL_TOOL_RE = /^(?:bash|shell|sh|powershell|terminal|exec|run_command|command_execution)$/i;
+const SKILL_TOOL_RE = /^skill$/i;
+const SKILL_MD_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/i;
+
+function normalizeToolKey(tool) {
+  return String(tool || '')
+    .trim()
+    .toLowerCase();
+}
+
+function inferSkillFromEvent(ev) {
+  if (ev?.skillName) return String(ev.skillName).trim();
+  const tool = normalizeToolKey(ev?.tool);
+  if (SKILL_TOOL_RE.test(tool)) {
+    const det = String(ev?.detail || '');
+    const m = /"skill"\s*:\s*"([^"]+)"/.exec(det);
+    if (m) return m[1].trim();
+    const s = String(ev?.summary || '').trim();
+    const sm = /^(?:skill=)?([A-Za-z0-9._:/-]+)$/.exec(s);
+    if (sm && sm[1].toLowerCase() !== 'skill') return sm[1];
+  }
+  const paths = Array.isArray(ev?.filePaths) ? ev.filePaths : [];
+  for (const p of paths) {
+    const pm = SKILL_MD_PATH_RE.exec(String(p).replace(/\\/g, '/'));
+    if (pm) return pm[1];
+  }
+  return '';
+}
+
+function inferMcpFromEvent(ev, expectedMcpServers = []) {
+  if (ev?.mcpServer) return String(ev.mcpServer).trim();
+  const rawTool = String(ev?.tool || '').trim();
+  if (!rawTool) return '';
+  const claudeMcp = /^mcp__([^_]+(?:_[^_]+)*)__/.exec(rawTool);
+  if (claudeMcp) return claudeMcp[1];
+  const lowerTool = rawTool.toLowerCase();
+  for (const srv of expectedMcpServers) {
+    const clean = String(srv || '')
+      .trim()
+      .toLowerCase();
+    if (!clean) continue;
+    const alt = clean.replace(/[^a-z0-9_-]/g, '_');
+    if (
+      lowerTool.startsWith(`${clean}-`) ||
+      lowerTool.startsWith(`${clean}_`) ||
+      lowerTool.startsWith(`${alt}-`) ||
+      lowerTool.startsWith(`${alt}_`) ||
+      lowerTool === clean
+    ) {
+      return srv;
+    }
+  }
+  return '';
+}
+
+function categorizeTool(tool, skillName, mcpServer) {
+  if (skillName || SKILL_TOOL_RE.test(tool)) return 'skill';
+  if (mcpServer) return 'mcp';
+  if (EDIT_TOOL_RE.test(tool)) return 'edit';
+  if (READ_TOOL_RE.test(tool)) return 'read';
+  if (SEARCH_TOOL_RE.test(tool)) return 'search';
+  if (SHELL_TOOL_RE.test(tool)) return 'shell';
+  return 'other';
+}
+
+export function analyzeRunTrace(trace = [], variantConfig = {}) {
+  const events = Array.isArray(trace) ? trace : [];
+  const expectedSkills =
+    variantConfig?.skills?.mode === 'select' && Array.isArray(variantConfig.skills.enable)
+      ? [...new Set(variantConfig.skills.enable.map((s) => String(s || '').trim()).filter(Boolean))]
+      : [];
+  const expectedMcps =
+    variantConfig?.mcp === 'select' && Array.isArray(variantConfig.mcpServers)
+      ? [...new Set(variantConfig.mcpServers.map((s) => String(s || '').trim()).filter(Boolean))]
+      : [];
+
+  const categories = { read: 0, search: 0, edit: 0, shell: 0, skill: 0, mcp: 0, other: 0 };
+  const invokedSkills = {};
+  const invokedMcpServers = {};
+  const seenCalls = new Set();
+
+  let totalCalls = 0;
+  let errorCount = 0;
+  let duplicateCalls = 0;
+  let firstEditMs = null;
+
+  for (const ev of events) {
+    if (!ev || ev.kind !== 'tool_call') continue;
+    totalCalls++;
+    if (ev.status === 'error') errorCount++;
+
+    const tool = String(ev.tool || '').trim();
+    const skillName = inferSkillFromEvent(ev);
+    const mcpServer = inferMcpFromEvent(ev, expectedMcps);
+    const cat = categorizeTool(tool, skillName, mcpServer);
+    categories[cat] = (categories[cat] || 0) + 1;
+
+    if (skillName) {
+      invokedSkills[skillName] = (invokedSkills[skillName] || 0) + 1;
+    }
+    if (mcpServer) {
+      invokedMcpServers[mcpServer] = (invokedMcpServers[mcpServer] || 0) + 1;
+    }
+
+    if (firstEditMs === null && cat === 'edit' && Number.isFinite(ev.elapsedMs)) {
+      firstEditMs = Math.max(0, Math.round(ev.elapsedMs));
+    }
+
+    const normSummary = String(ev.summary || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (tool && normSummary) {
+      const sig = `${tool.toLowerCase()}::${normSummary}`;
+      if (seenCalls.has(sig)) duplicateCalls++;
+      else seenCalls.add(sig);
+    }
+  }
+
+  const invokedSkillLower = new Map(
+    Object.entries(invokedSkills).map(([k, v]) => [k.toLowerCase(), { name: k, count: v }])
+  );
+  const skillActivation = [];
+  const addedSkillKeys = new Set();
+  for (const name of expectedSkills) {
+    const key = name.toLowerCase();
+    addedSkillKeys.add(key);
+    const hit = invokedSkillLower.get(key);
+    const count = hit ? hit.count : 0;
+    skillActivation.push({
+      name,
+      count,
+      expected: true,
+      status: count > 0 ? 'activated' : 'unused'
+    });
+  }
+  for (const [name, count] of Object.entries(invokedSkills)) {
+    if (addedSkillKeys.has(name.toLowerCase())) continue;
+    skillActivation.push({ name, count, expected: false, status: 'activated' });
+  }
+
+  const invokedMcpLower = new Map(
+    Object.entries(invokedMcpServers).map(([k, v]) => [k.toLowerCase(), { name: k, count: v }])
+  );
+  const mcpActivation = [];
+  const addedMcpKeys = new Set();
+  for (const name of expectedMcps) {
+    const key = name.toLowerCase();
+    addedMcpKeys.add(key);
+    const hit = invokedMcpLower.get(key);
+    const count = hit ? hit.count : 0;
+    mcpActivation.push({ name, count, expected: true, status: count > 0 ? 'activated' : 'unused' });
+  }
+  for (const [name, count] of Object.entries(invokedMcpServers)) {
+    if (addedMcpKeys.has(name.toLowerCase())) continue;
+    mcpActivation.push({ name, count, expected: false, status: 'activated' });
+  }
+
+  return {
+    totalCalls,
+    errorCount,
+    errorRatePct: totalCalls ? Math.round((errorCount / totalCalls) * 1000) / 10 : 0,
+    duplicateCalls,
+    firstEditMs,
+    categories,
+    invokedSkills,
+    invokedMcpServers,
+    skillActivation,
+    mcpActivation
+  };
+}
+
+function parseTraceMetricsOf(run) {
+  if (run?.trace_metrics && typeof run.trace_metrics === 'object') return run.trace_metrics;
+  if (typeof run?.trace_metrics_json === 'string' && run.trace_metrics_json) {
+    try {
+      const parsed = JSON.parse(run.trace_metrics_json);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {}
+  }
+  if (Array.isArray(run?.trace) && run.trace.length) {
+    return analyzeRunTrace(run.trace, run.config || {});
+  }
+  return null;
+}
+
 export function computeExperimentSummary(experiment, runs = []) {
   const configuredVariants = Array.isArray(experiment?.variants)
     ? experiment.variants
@@ -1780,6 +1970,41 @@ export function computeExperimentSummary(experiment, runs = []) {
         .map((r) => r.diff_overlap_pct)
         .filter((x) => Number.isFinite(x) && x >= 0);
 
+      const traceMetricsList = completed.map(parseTraceMetricsOf).filter(Boolean);
+      const toolErrors = traceMetricsList
+        .map((m) => m.errorCount)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const dupCalls = traceMetricsList
+        .map((m) => m.duplicateCalls)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+      const firstEdits = traceMetricsList
+        .map((m) => m.firstEditMs)
+        .filter((x) => Number.isFinite(x) && x >= 0);
+
+      const mergeActivation = (field) => {
+        const byKey = new Map();
+        for (const m of traceMetricsList) {
+          for (const item of m[field] || []) {
+            const key = String(item.name || '').toLowerCase();
+            if (!key) continue;
+            const prev = byKey.get(key) || {
+              name: item.name,
+              count: 0,
+              expected: Boolean(item.expected)
+            };
+            prev.count += Number(item.count) || 0;
+            prev.expected = prev.expected || Boolean(item.expected);
+            byKey.set(key, prev);
+          }
+        }
+        return [...byKey.values()].map((x) => ({
+          ...x,
+          status: x.count > 0 ? 'activated' : 'unused'
+        }));
+      };
+      const skillActivation = mergeActivation('skillActivation');
+      const mcpActivation = mergeActivation('mcpActivation');
+
       const totalTokensSum = totals.reduce((a, b) => a + b, 0);
       const totalCostSum = costs.reduce((a, b) => a + b, 0);
       const inputSum = inputs.reduce((a, b) => a + b, 0);
@@ -1828,6 +2053,11 @@ export function computeExperimentSummary(experiment, runs = []) {
         medianDiffAdded: median(diffAdded),
         medianDiffDeleted: median(diffDeleted),
         medianDiffOverlapPct: median(diffOverlaps),
+        medianToolErrors: median(toolErrors),
+        medianDuplicateCalls: median(dupCalls),
+        medianFirstEditMs: median(firstEdits),
+        skillActivation,
+        mcpActivation,
         judgeScore: avgJudge,
         humanScore: mean(humanScores),
         runs: sortedRuns
@@ -1850,6 +2080,12 @@ export function computeExperimentSummary(experiment, runs = []) {
       ? 0
       : ratioDelta(v.tokensPerSuccess, baseline?.tokensPerSuccess);
     v.deltaCostPct = isRef ? 0 : ratioDelta(v.medianCostUsd, baseline?.medianCostUsd);
+    v.deltaToolCallsPct = isRef ? 0 : ratioDelta(v.medianToolCalls, baseline?.medianToolCalls);
+    v.deltaToolErrors = isRef
+      ? 0
+      : v.medianToolErrors != null && baseline?.medianToolErrors != null
+        ? v.medianToolErrors - baseline.medianToolErrors
+        : null;
     v.deltaJudge = isRef
       ? 0
       : v.judgeScore != null && baseline?.judgeScore != null
@@ -2082,8 +2318,23 @@ function highscoreSettingsTags(cfg) {
   const tags = [];
   if (cfg.effort && cfg.effort !== 'default') tags.push(`effort:${cfg.effort}`);
   if (cfg.rtk && cfg.rtk !== 'off') tags.push(`rtk:${cfg.rtk}`);
-  if (cfg.instructions && cfg.instructions !== 'project') tags.push(`instr:${cfg.instructions}`);
+  if (cfg.instructions && cfg.instructions !== 'project') {
+    tags.push(`instr:${cfg.instructions === 'working-tree' ? 'local' : cfg.instructions}`);
+  }
+  if (cfg.includePersonalInstructions) tags.push('instr:+personal');
+  const sk = cfg.skills && typeof cfg.skills === 'object' ? cfg.skills : null;
+  if (sk) {
+    if (sk.mode === 'none') tags.push('skills:off');
+    else if (sk.mode === 'select' && Array.isArray(sk.enable) && sk.enable.length) {
+      tags.push(`skills:${sk.enable.toSorted().join(',')}`);
+    } else if (sk.useWorkingTree) {
+      tags.push('skills:local');
+    }
+  }
   if (cfg.mcp === 'default') tags.push('mcp:on');
+  else if (cfg.mcp === 'select' && Array.isArray(cfg.mcpServers) && cfg.mcpServers.length) {
+    tags.push(`mcp:${cfg.mcpServers.toSorted().join(',')}`);
+  }
   return tags;
 }
 
@@ -2099,12 +2350,54 @@ function highscoreBucketKey(cfg, groupBy) {
     const rtk = String(cfg.rtk || 'off').toLowerCase();
     const instructions = String(cfg.instructions || 'project').toLowerCase();
     const mcp = String(cfg.mcp || 'off').toLowerCase();
+    const extra = [];
+    if (cfg.includePersonalInstructions) extra.push('pi:1');
+    const sk = cfg.skills && typeof cfg.skills === 'object' ? cfg.skills : null;
+    if (sk) {
+      if (sk.mode && sk.mode !== 'default') extra.push(`sk:${sk.mode}`);
+      if (sk.mode === 'select' && Array.isArray(sk.enable) && sk.enable.length) {
+        extra.push(
+          `ske:${sk.enable
+            .map((s) => s.toLowerCase())
+            .toSorted()
+            .join(',')}`
+        );
+      }
+      if (sk.mode === 'default' && Array.isArray(sk.disable) && sk.disable.length) {
+        extra.push(
+          `skd:${sk.disable
+            .map((s) => s.toLowerCase())
+            .toSorted()
+            .join(',')}`
+        );
+      }
+      if (sk.useWorkingTree) extra.push('skwt:1');
+    }
+    if (mcp === 'select' && Array.isArray(cfg.mcpServers) && cfg.mcpServers.length) {
+      extra.push(
+        `mcps:${cfg.mcpServers
+          .map((s) => s.toLowerCase())
+          .toSorted()
+          .join(',')}`
+      );
+    }
+    const suffix = extra.length ? `|${extra.join('|')}` : '';
     return {
-      key: `${modelKey}|${agent}|${effort}|${rtk}|${instructions}|${mcp}`,
+      key: `${modelKey}|${agent}|${effort}|${rtk}|${instructions}|${mcp}${suffix}`,
       model: modelDisplay,
       hasExplicitModel: Boolean(rawModel),
       agent,
-      config: { agent, model: rawModel, effort, rtk, instructions, mcp }
+      config: {
+        agent,
+        model: rawModel,
+        effort,
+        rtk,
+        instructions,
+        includePersonalInstructions: Boolean(cfg.includePersonalInstructions),
+        skills: sk || null,
+        mcp,
+        mcpServers: Array.isArray(cfg.mcpServers) ? cfg.mcpServers : []
+      }
     };
   }
   return {

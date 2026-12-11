@@ -9,6 +9,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   appendRepeatRound,
+  applyVariantHarness,
   buildAgentInvocation,
   buildBlindJudgePrompt,
   buildRunSchedule,
@@ -27,6 +28,7 @@ import {
   parseJudgeResponse,
   rateExperimentRun,
   resolveBaseCommit,
+  restoreHarnessFiles,
   runReadOnlyPrompt
 } from '../runner.mjs';
 import { extractJsonObject } from '../arena.mjs';
@@ -1805,10 +1807,8 @@ test('PUT /api/experiments/:id edits A/B and replay experiments (save-only vs sa
   );
 
   const app = await createApp({
-    dbPath: path.join(tmp, 'lab.sqlite'),
-    codexDir: path.join(tmp, 'empty1'),
-    copilotDir: path.join(tmp, 'empty2'),
-    vscodeDir: path.join(tmp, 'empty3'),
+    dataDir: path.join(tmp, 'data'),
+    sources: [],
     runnerBins: { copilot: fakeCopilot }
   });
 
@@ -2801,6 +2801,307 @@ test('runReadOnlyPrompt preserves NDJSON stdout beyond 256KB and disables copilo
     assert.notEqual(toolsIdx, -1, 'copilot read-only prompt should pass --available-tools ""');
     assert.equal(argv[toolsIdx + 1], '');
   } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('working-tree config overlay, rollback, Copilot skill/MCP isolation, and output-only Blind Judge', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-cfg-ab-'));
+  const prevCopilot = process.env.COPILOT_HOME;
+  try {
+    const repo = await initTempRepo(tmp);
+    await writeFile(path.join(repo, 'AGENTS.md'), '# HEAD rules\n');
+    await mkdir(path.join(repo, '.github'), { recursive: true });
+    await writeFile(path.join(repo, '.github', 'copilot-instructions.md'), 'Old rule\n');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, 'commit', '-m', 'add rules']);
+
+    const wtDir = path.join(tmp, 'wt');
+    await execFileAsync('git', ['-C', repo, 'worktree', 'add', '--detach', wtDir, 'HEAD']);
+
+    // Fake personal COPILOT_HOME with MCP servers + personal skill + personal instructions
+    const fakeCopHome = path.join(tmp, 'src-copilot-home');
+    await mkdir(path.join(fakeCopHome, 'skills', 'caveman'), { recursive: true });
+    await writeFile(
+      path.join(fakeCopHome, 'skills', 'caveman', 'SKILL.md'),
+      '---\nname: caveman\ndescription: Short replies\n---\n# Caveman\n'
+    );
+    await writeFile(path.join(fakeCopHome, 'copilot-instructions.md'), 'Personal pref\n');
+    await writeFile(
+      path.join(fakeCopHome, 'mcp-config.json'),
+      JSON.stringify({
+        mcpServers: {
+          context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp'] },
+          sentry: { command: 'npx', args: ['-y', '@sentry/mcp'] }
+        }
+      })
+    );
+    process.env.COPILOT_HOME = fakeCopHome;
+
+    // 1. Apply working-tree overlay (modify AGENTS.md, delete copilot-instructions.md, add untracked skill)
+    const runTmp = path.join(tmp, 'run-1');
+    await mkdir(runTmp, { recursive: true });
+    const variant = {
+      agent: 'copilot',
+      model: 'claude-sonnet-4.5',
+      effort: 'default',
+      rtk: 'off',
+      instructions: 'working-tree',
+      includePersonalInstructions: true,
+      skills: { mode: 'select', enable: ['caveman'], disable: [], useWorkingTree: true },
+      mcp: 'select',
+      mcpServers: ['context7']
+    };
+    const configSnapshot = {
+      entries: [
+        {
+          relPath: 'AGENTS.md',
+          kind: 'instruction',
+          deleted: false,
+          bytes: Buffer.from('# Local edited rules\n'),
+          hash: 'deadbeef1234'
+        },
+        {
+          relPath: '.github/copilot-instructions.md',
+          kind: 'instruction',
+          deleted: true,
+          bytes: null,
+          hash: null
+        },
+        {
+          relPath: '.github/skills/local-sk/SKILL.md',
+          kind: 'skill',
+          skillName: 'local-sk',
+          deleted: false,
+          bytes: Buffer.from('---\nname: local-sk\n---\n'),
+          hash: 'cafe1234'
+        }
+      ]
+    };
+    const discoveredSkills = [
+      {
+        name: 'caveman',
+        dirName: 'caveman',
+        source: 'personal',
+        dir: path.join(fakeCopHome, 'skills', 'caveman')
+      }
+    ];
+
+    const applied = await applyVariantHarness(wtDir, runTmp, variant, { git: 'git' }, null, {
+      configSnapshot,
+      discoveredSkills
+    });
+    assert.equal(await readFile(path.join(wtDir, 'AGENTS.md'), 'utf8'), '# Local edited rules\n');
+    await assert.rejects(readFile(path.join(wtDir, '.github', 'copilot-instructions.md'), 'utf8'));
+    assert.ok(applied.stagedSkillsDir);
+    assert.match(
+      await readFile(path.join(applied.stagedSkillsDir, 'caveman', 'SKILL.md'), 'utf8'),
+      /Caveman/
+    );
+
+    // 2. Verify isolated COPILOT_HOME config.json + filtered mcp-config.json
+    const inv = await buildAgentInvocation(variant, 'review this code', {
+      wtDir,
+      runTmp,
+      customInstrDir: applied.customInstrDir,
+      stagedSkillsDir: applied.stagedSkillsDir,
+      repoRoot: repo,
+      bins: { copilot: 'copilot' }
+    });
+    const copCfg = JSON.parse(await readFile(path.join(inv.isolatedHome, 'config.json'), 'utf8'));
+    assert.equal(copCfg.disableAllHooks, true);
+    assert.ok(copCfg.trustedFolders.includes(wtDir));
+    assert.deepEqual(copCfg.skillDirectories, [applied.stagedSkillsDir]);
+    assert.ok(
+      copCfg.ignoredSkillsLocations.some((p) => p.endsWith(path.join('.github', 'skills')))
+    );
+    assert.equal(
+      await readFile(path.join(inv.isolatedHome, 'copilot-instructions.md'), 'utf8'),
+      'Personal pref\n'
+    );
+    const mcpCfg = JSON.parse(
+      await readFile(path.join(inv.isolatedHome, 'mcp-config.json'), 'utf8')
+    );
+    assert.deepEqual(Object.keys(mcpCfg.mcpServers), ['context7']);
+    assert.ok(inv.args.includes('--disable-builtin-mcps'));
+
+    // 3. Rollback restores untouched AGENTS.md + deleted copilot-instructions.md + removes untracked skill
+    await restoreHarnessFiles(wtDir, applied.harnessRecords);
+    assert.equal(await readFile(path.join(wtDir, 'AGENTS.md'), 'utf8'), '# HEAD rules\n');
+    assert.equal(
+      await readFile(path.join(wtDir, '.github', 'copilot-instructions.md'), 'utf8'),
+      'Old rule\n'
+    );
+    await assert.rejects(
+      readFile(path.join(wtDir, '.github', 'skills', 'local-sk', 'SKILL.md'), 'utf8')
+    );
+
+    // 4. Stream parser extracts skillName, mcpServer, and fullText
+    const skillParsed = parseAgentStreamLine(
+      'copilot',
+      JSON.stringify({
+        type: 'tool.execution_start',
+        data: { toolName: 'skill', toolCallId: 'c1', arguments: { skill: 'caveman' } }
+      })
+    );
+    assert.equal(skillParsed.events[0].skillName, 'caveman');
+    const mcpParsed = parseAgentStreamLine(
+      'copilot',
+      JSON.stringify({
+        type: 'tool.execution_start',
+        data: {
+          toolName: 'context7-query-docs',
+          mcpServerName: 'context7',
+          toolCallId: 'c2',
+          arguments: { query: 'hooks' }
+        }
+      })
+    );
+    assert.equal(mcpParsed.events[0].mcpServer, 'context7');
+
+    // 5. Blind Judge handles output-only runs (diff=0) with zero config leaks and efficiency score
+    const judgePrompt = buildBlindJudgePrompt(
+      { prompt: 'Explain race conditions in runner.mjs', verify_cmd: '' },
+      {
+        variant_label: 'Local + caveman',
+        diff_files: 0,
+        diff_added: 0,
+        diff_deleted: 0,
+        diff_patch: '',
+        final_response: '1. removeWorktree lacks lock guard.',
+        turns: 2,
+        tool_calls: 4,
+        duration_ms: 5200,
+        trace_metrics: { errorCount: 0, duplicateCalls: 0 }
+      }
+    );
+    assert.match(judgePrompt, /FINAL ASSISTANT RESPONSE/);
+    assert.match(judgePrompt, /removeWorktree lacks lock guard/);
+    assert.match(judgePrompt, /Tool errors: 0/);
+    assert.equal(judgePrompt.includes('caveman'), false);
+    assert.equal(judgePrompt.includes('Local +'), false);
+
+    const parsedJudge = parseJudgeResponse(
+      JSON.stringify({
+        correctness: 4.5,
+        completeness: 4.5,
+        cleanliness: 5,
+        efficiency: 4.8,
+        overall: 4.7,
+        summary: 'Accurate and concise.',
+        issues: []
+      })
+    );
+    assert.equal(parsedJudge.efficiency, 4.8);
+    assert.equal(parsedJudge.overall, 4.7);
+  } finally {
+    if (prevCopilot === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = prevCopilot;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/experiments/config-context returns dirty configs and preflight fails fast on missing skill', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-cfg-api-'));
+  const dataDir = path.join(tmp, 'data');
+  const repo = await initTempRepo(tmp);
+  await writeFile(path.join(repo, 'AGENTS.md'), '# Original\n');
+  await execFileAsync('git', ['-C', repo, 'add', 'AGENTS.md']);
+  await execFileAsync('git', ['-C', repo, 'commit', '-m', 'add agents']);
+  await writeFile(path.join(repo, 'AGENTS.md'), '# Dirty edit\n');
+
+  const fakeCopilot = await writeStub(
+    tmp,
+    'fake-copilot-cfg',
+    `
+    console.log(JSON.stringify({ type: 'assistant.message', data: { content: 'Concise answer without edits.' } }));
+    console.log(JSON.stringify({ type: 'session.usage_record', data: { usage: { inputTokens: 200, outputTokens: 50, model: 'claude-sonnet-4.5' } } }));
+    `
+  );
+  const app = await createApp({
+    dataDir,
+    sources: [],
+    watchPublic: false,
+    runnerBins: { copilot: fakeCopilot }
+  });
+  try {
+    await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+
+    // 1. Config context endpoint returns dirty AGENTS.md
+    const ctxRes = await fetch(
+      `${base}/api/experiments/config-context?repo=${encodeURIComponent(repo)}`
+    );
+    assert.equal(ctxRes.status, 200);
+    const ctx = await ctxRes.json();
+    assert.ok(ctx.dirtyFiles.some((f) => f.relPath === 'AGENTS.md' && f.status === 'M'));
+
+    // 2. Output-only working-tree run persists final_response, config_snapshot, and trace_metrics
+    const okRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Output-only config test',
+        repo,
+        baseRef: 'HEAD',
+        prompt: 'Explain AGENTS.md',
+        repeats: 1,
+        variants: [
+          {
+            id: 'v-local',
+            label: 'Local',
+            agent: 'copilot',
+            isBaseline: true,
+            instructions: 'working-tree',
+            skills: { mode: 'none' },
+            mcp: 'off'
+          }
+        ]
+      })
+    });
+    assert.equal(okRes.status, 201);
+    const { experiment: created } = await okRes.json();
+    await app.runner.waitForIdle();
+    const expDone = (await (await fetch(`${base}/api/experiments/${created.id}`)).json())
+      .experiment;
+    assert.equal(expDone.status, 'done');
+    const runDetail = (
+      await (await fetch(`${base}/api/experiments/runs/${expDone.runs[0].id}`)).json()
+    ).run;
+    assert.equal(runDetail.final_response, 'Concise answer without edits.');
+    assert.equal(runDetail.config_snapshot.instructions, 'working-tree');
+    assert.equal(runDetail.config_snapshot.overlaidFiles[0].relPath, 'AGENTS.md');
+    assert.equal(runDetail.trace_metrics.totalCalls, 0);
+
+    // 3. Preflight fails fast when selecting a non-existent skill
+    const badRes = await fetch(`${base}/api/experiments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Missing skill preflight',
+        repo,
+        baseRef: 'HEAD',
+        prompt: 'Hello',
+        repeats: 1,
+        variants: [
+          {
+            id: 'v-bad',
+            label: 'Missing skill',
+            agent: 'copilot',
+            isBaseline: true,
+            skills: { mode: 'select', enable: ['definitely-missing-skill-xyz'] }
+          }
+        ]
+      })
+    });
+    assert.equal(badRes.status, 201);
+    const { experiment: badExp } = await badRes.json();
+    await app.runner.waitForIdle();
+    const badDone = (await (await fetch(`${base}/api/experiments/${badExp.id}`)).json()).experiment;
+    assert.equal(badDone.status, 'error');
+    assert.match(badDone.error, /definitely-missing-skill-xyz/);
+  } finally {
+    await app.close();
     await rm(tmp, { recursive: true, force: true });
   }
 });

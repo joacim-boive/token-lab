@@ -1734,7 +1734,7 @@ dialog .check {
 
 /* Experiments Runner & Matrix */
 .exp-modal {
-  width: min(860px, 96vw);
+  width: min(1120px, 96vw);
   max-height: 92vh;
   overflow-y: auto;
 }
@@ -1780,6 +1780,7 @@ dialog .check {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  align-items: end;
 }
 .exp-grid-2.single-col {
   grid-template-columns: minmax(0, 1fr);
@@ -1788,11 +1789,13 @@ dialog .check {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+  align-items: end;
 }
 .exp-grid-4 {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
+  align-items: end;
 }
 .exp-section-head {
   display: flex;
@@ -1868,12 +1871,128 @@ dialog .check {
 }
 .var-row {
   display: grid;
-  grid-template-columns: auto 1.4fr 0.85fr 1.15fr 0.75fr 0.75fr 0.85fr 0.75fr auto;
+  grid-template-columns: auto 1.35fr 0.85fr 1.25fr auto;
   gap: 6px;
   align-items: center;
 }
 .var-row.no-harness {
-  grid-template-columns: auto 1.5fr 1.35fr 0.75fr 0.75fr 0.85fr 0.75fr auto;
+  grid-template-columns: auto 1.45fr 1.35fr auto;
+}
+.var-knobs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  align-items: center;
+}
+.var-knobs .combo-trigger {
+  padding: 5px 22px 5px 8px;
+  font-size: 11.5px;
+}
+.var-knobs .combo-trigger::after {
+  right: 7px;
+}
+.exp-dirty-banner {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(143, 232, 173, 0.38);
+  background: rgba(143, 232, 173, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.exp-dirty-banner[hidden] {
+  display: none;
+}
+.exp-dirty-files {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.var-config-details {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.var-config-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.var-config-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.var-config-subhead span {
+  font: 600 10.5px/1.2 var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+}
+.var-config-search {
+  width: 140px;
+  padding: 3px 7px;
+  font: 11px/1.2 var(--font-mono);
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+}
+.cfg-pick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 112px;
+  overflow-y: auto;
+}
+.cfg-pick-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font: 500 11px/1.2 var(--font-mono);
+  cursor: pointer;
+}
+.cfg-pick-chip:hover {
+  border-color: var(--border-hi);
+  color: var(--text);
+}
+.cfg-pick-chip.on {
+  background: rgba(143, 232, 173, 0.12);
+  border-color: rgba(143, 232, 173, 0.42);
+  color: var(--accent);
+}
+.cfg-pick-chip .chip-src {
+  font-size: 9.5px;
+  opacity: 0.75;
+  text-transform: uppercase;
+}
+.cfg-pick-chip .chip-dirty {
+  color: var(--amber);
+}
+.var-config-flags {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.var-config-flags .check {
+  margin-top: 0;
+  font-size: 11.5px;
 }
 .exp-variants-foot,
 .replay-head-actions {
@@ -2296,6 +2415,104 @@ body.is-marquee-selecting * {
   border-color: rgba(122, 176, 228, 0.45);
   color: var(--blue);
 }
+.setting-chip.activated {
+  background: rgba(143, 232, 173, 0.1);
+  border-color: rgba(143, 232, 173, 0.38);
+  color: var(--accent);
+}
+.setting-chip.unused {
+  background: rgba(231, 192, 121, 0.1);
+  border-color: rgba(231, 192, 121, 0.38);
+  color: var(--amber);
+}
+.setting-chip.cfg-local {
+  border-color: rgba(143, 232, 173, 0.35);
+  color: var(--accent);
+}
+.setting-chip.cfg-skill {
+  border-color: rgba(189, 162, 234, 0.38);
+  color: var(--purple);
+}
+.tool-analytics-strip {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.tool-analytics-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font: 500 11px/1.3 var(--font-mono);
+}
+.tool-cat-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+.tool-cat-seg {
+  height: 100%;
+}
+.tool-cat-seg.read {
+  background: var(--blue);
+}
+.tool-cat-seg.search {
+  background: var(--cached);
+}
+.tool-cat-seg.edit {
+  background: var(--accent);
+}
+.tool-cat-seg.shell {
+  background: var(--amber);
+}
+.tool-cat-seg.skill {
+  background: var(--purple);
+}
+.tool-cat-seg.mcp {
+  background: #5bd0c8;
+}
+.tool-cat-seg.other {
+  background: var(--border-hi);
+}
+.tool-cat-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font: 10.5px/1.2 var(--font-mono);
+  color: var(--muted);
+}
+.tool-cat-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.tool-cat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.response-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  font: 13px/1.6 var(--font-display);
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 60vh;
+  overflow-y: auto;
+}
 .delta-sub {
   display: block;
   font: 500 10.5px/1.2 var(--font-mono);
@@ -2401,6 +2618,9 @@ body.is-marquee-selecting * {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 10px;
+}
+.judge-grid.five-col {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 /* PR/Branch Replay Wizard & Adversarial Arena */
@@ -3297,13 +3517,16 @@ body.is-marquee-selecting * {
 /* Responsive */
 @media (max-width: 1020px) {
   .var-row,
-  .var-row.no-harness {
+  .var-row.no-harness,
+  .var-knobs {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .exp-grid-2,
   .exp-grid-3,
   .exp-grid-4,
+  .var-config-grid,
   .judge-grid,
+  .judge-grid.five-col,
   .arena-2col,
   .replay-repo-bar,
   .replay-model-row,

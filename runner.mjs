@@ -18,6 +18,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { parseCodex, parseCopilot, walk } from './collector.mjs';
 import {
+  analyzeRunTrace,
   assessArenaEligibility,
   computeFileOverlapPct,
   eventCost,
@@ -28,6 +29,13 @@ import {
   extractNdjsonAssistantCandidate,
   runAdversarialArena
 } from './arena.mjs';
+import {
+  getPersonalSkillRoots,
+  getRepoSkillRoots,
+  inspectConfigContext,
+  loadRawMcpServerConfigs,
+  snapshotWorkingTreeConfig
+} from './config-context.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -35,23 +43,35 @@ const MAX_STORE_BYTES = 256 * 1024;
 const MAX_READONLY_STDOUT_BYTES = 16 * 1024 * 1024;
 const MAX_JUDGE_DIFF_BYTES = 48 * 1024;
 const MAX_JUDGE_VERIFY_BYTES = 8 * 1024;
+const MAX_FINAL_RESPONSE_BYTES = 16 * 1024;
+const MAX_JUDGE_RESPONSE_BYTES = 4 * 1024;
 const HARNESS_START = '<!-- token-lab-harness:start -->';
 const HARNESS_END = '<!-- token-lab-harness:end -->';
 const VALID_AGENTS = new Set(['copilot', 'claude', 'codex']);
 const VALID_RTK = new Set(['off', 'on', 'ultra']);
-const VALID_INSTRUCTIONS = new Set(['none', 'project', 'custom']);
-const VALID_MCP = new Set(['off', 'default']);
+const VALID_INSTRUCTIONS = new Set(['none', 'project', 'working-tree', 'custom']);
+const VALID_SKILLS_MODE = new Set(['none', 'default', 'select']);
+const VALID_MCP = new Set(['off', 'default', 'select']);
 const VALID_EFFORT = new Set(['default', 'low', 'medium', 'high', 'xhigh']);
 const VALID_PR_TESTS = new Set(['tdd', 'after', 'off']);
 
 const JUDGE_JSON_SCHEMA = JSON.stringify({
   type: 'object',
   additionalProperties: false,
-  required: ['correctness', 'completeness', 'cleanliness', 'overall', 'summary', 'issues'],
+  required: [
+    'correctness',
+    'completeness',
+    'cleanliness',
+    'efficiency',
+    'overall',
+    'summary',
+    'issues'
+  ],
   properties: {
     correctness: { type: 'number', minimum: 1, maximum: 5 },
     completeness: { type: 'number', minimum: 1, maximum: 5 },
     cleanliness: { type: 'number', minimum: 1, maximum: 5 },
+    efficiency: { type: 'number', minimum: 1, maximum: 5 },
     overall: { type: 'number', minimum: 1, maximum: 5 },
     summary: { type: 'string' },
     issues: { type: 'array', items: { type: 'string' } }
@@ -227,6 +247,15 @@ CREATE TABLE IF NOT EXISTS repo_prefs(
   if (!runCols.has('verify_attempts')) {
     db.exec('ALTER TABLE experiment_runs ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0');
   }
+  if (!runCols.has('final_response')) {
+    db.exec("ALTER TABLE experiment_runs ADD COLUMN final_response TEXT NOT NULL DEFAULT ''");
+  }
+  if (!runCols.has('config_snapshot_json')) {
+    db.exec('ALTER TABLE experiment_runs ADD COLUMN config_snapshot_json TEXT');
+  }
+  if (!runCols.has('trace_metrics_json')) {
+    db.exec('ALTER TABLE experiment_runs ADD COLUMN trace_metrics_json TEXT');
+  }
 }
 
 function canonicalRepoPath(repo) {
@@ -347,30 +376,42 @@ function hydrateRunSummary(row) {
     config: parseJsonSafe(row.config_json, {}),
     rtk_stats: parseJsonSafe(row.rtk_stats_json, null),
     judge: parseJsonSafe(row.judge_json, null),
+    config_snapshot: parseJsonSafe(row.config_snapshot_json, null),
+    trace_metrics: parseJsonSafe(row.trace_metrics_json, null),
     has_diff: Boolean(row.has_diff),
     has_verify_output: Boolean(row.has_verify_output),
-    has_trace: Boolean(row.has_trace)
+    has_trace: Boolean(row.has_trace),
+    has_final_response: Boolean(row.has_final_response)
   };
 }
 
 function hydrateRunFull(row) {
   if (!row) return null;
+  const config = parseJsonSafe(row.config_json, {});
+  const trace = parseJsonSafe(row.trace_json, []);
+  const traceMetrics =
+    parseJsonSafe(row.trace_metrics_json, null) ||
+    (trace.length ? analyzeRunTrace(trace, config) : null);
   return {
     ...row,
     is_baseline: Boolean(row.is_baseline),
     is_reference: Boolean(row.is_reference),
     test_overlay_applied: Boolean(row.test_overlay_applied),
-    config: parseJsonSafe(row.config_json, {}),
+    config,
     rtk_stats: parseJsonSafe(row.rtk_stats_json, null),
     judge: parseJsonSafe(row.judge_json, null),
-    trace: parseJsonSafe(row.trace_json, []),
+    config_snapshot: parseJsonSafe(row.config_snapshot_json, null),
+    trace_metrics: traceMetrics,
+    trace,
+    final_response: String(row.final_response ?? ''),
     has_diff: Boolean(row.diff_patch),
     has_verify_output: Boolean(row.verify_output),
-    has_trace: Boolean(row.trace_json)
+    has_trace: Boolean(row.trace_json),
+    has_final_response: Boolean(row.final_response)
   };
 }
 
-const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,verify_attempts,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,human_score,human_notes,session_id,worktree_path,error,(length(diff_patch)>0) AS has_diff,(length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace`;
+const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,verify_attempts,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,config_snapshot_json,trace_metrics_json,human_score,human_notes,session_id,worktree_path,error,(length(diff_patch)>0) AS has_diff,(length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace,(length(final_response)>0) AS has_final_response`;
 
 export function listExperiments(db) {
   const exps = db
@@ -432,6 +473,21 @@ export function deleteExperiment(db, id) {
   return res.changes > 0;
 }
 
+const cleanStringList = (arr, max = 64) =>
+  Array.isArray(arr)
+    ? [
+        ...new Set(
+          arr
+            .map((x) =>
+              String(x ?? '')
+                .trim()
+                .slice(0, 120)
+            )
+            .filter(Boolean)
+        )
+      ].slice(0, max)
+    : [];
+
 export function normalizeExperimentSpec(raw) {
   if (!raw || typeof raw !== 'object') throw new Error('Experiment payload must be an object');
   const name = String(raw.name ?? '')
@@ -465,7 +521,17 @@ export function normalizeExperimentSpec(raw) {
             .trim()
             .slice(0, 16000)
         : '';
+    const includePersonalInstructions = Boolean(v?.includePersonalInstructions);
+    const rawSkills = v?.skills && typeof v.skills === 'object' ? v.skills : {};
+    const skillsMode = pickEnum(rawSkills.mode, VALID_SKILLS_MODE, 'default');
+    const skills = {
+      mode: skillsMode,
+      enable: skillsMode === 'select' ? cleanStringList(rawSkills.enable) : [],
+      disable: skillsMode === 'default' ? cleanStringList(rawSkills.disable) : [],
+      useWorkingTree: Boolean(rawSkills.useWorkingTree)
+    };
     const mcp = pickEnum(v?.mcp, VALID_MCP, 'off');
+    const mcpServers = mcp === 'select' ? cleanStringList(v?.mcpServers) : [];
     const label =
       String(v?.label ?? '')
         .trim()
@@ -484,7 +550,10 @@ export function normalizeExperimentSpec(raw) {
       rtk,
       instructions,
       customInstructions,
-      mcp
+      includePersonalInstructions,
+      skills,
+      mcp,
+      mcpServers
     };
   });
 
@@ -1223,31 +1292,114 @@ async function copyDirIfExists(src, dst) {
   }
 }
 
-async function prepareIsolatedCopilotHome(runTmp, mcpMode) {
+async function prepareIsolatedCopilotHome(runTmp, mcpModeOrOpts = 'off') {
+  const opts =
+    typeof mcpModeOrOpts === 'string'
+      ? { mcpMode: mcpModeOrOpts }
+      : mcpModeOrOpts && typeof mcpModeOrOpts === 'object'
+        ? mcpModeOrOpts
+        : {};
+  const mcpMode = opts.mcpMode || 'off';
   const home = path.join(runTmp, 'copilot-home');
   await mkdir(home, { recursive: true });
-  const srcHome = process.env.COPILOT_HOME ?? path.join(os.homedir(), '.copilot');
+  const srcHome =
+    opts.copilotHome || process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot');
+  const userHome = opts.homeDir || os.homedir();
   for (const fname of ['hosts.json', 'auth.json', 'oauth.json', 'credentials.json']) {
     await copyIfExists(path.join(srcHome, fname), path.join(home, fname));
   }
+  let cfg = {};
   try {
     const raw = await readFile(path.join(srcHome, 'config.json'), 'utf8');
-    const cfg = parseJsoncSafe(raw, null);
-    if (cfg && typeof cfg === 'object') {
-      // Strip global hooks so RTK "off" baselines never inherit user hooks.
-      delete cfg.hooks;
-      if (mcpMode === 'off') {
-        delete cfg.mcpServers;
-        delete cfg.mcp_servers;
-      }
-      await writeFile(path.join(home, 'config.json'), JSON.stringify(cfg, null, 2));
-    }
+    const parsed = parseJsoncSafe(raw, null);
+    if (parsed && typeof parsed === 'object') cfg = { ...parsed };
   } catch {}
+
+  // Strip global hooks so RTK "off" baselines never inherit user hooks.
+  delete cfg.hooks;
+  if (opts.disableAllHooks) {
+    cfg.disableAllHooks = true;
+  }
+  if (mcpMode === 'off' || mcpMode === 'select') {
+    delete cfg.mcpServers;
+    delete cfg.mcp_servers;
+  }
+
+  // Trust the isolated worktree so project skills/instructions load without COPILOT_ALLOW_ALL side effects.
+  if (opts.wtDir) {
+    const prevTrusted = Array.isArray(cfg.trustedFolders) ? cfg.trustedFolders : [];
+    cfg.trustedFolders = [...new Set([...prevTrusted, opts.wtDir])];
+  }
+
+  // Isolate skills: always exclude ambient personal skill roots unless staged explicitly.
+  const personalRoots = getPersonalSkillRoots({ copilotHome: srcHome, homeDir: userHome });
+  const skillsCfg = opts.skills && typeof opts.skills === 'object' ? opts.skills : null;
+  if (skillsCfg) {
+    const ignored = new Set(personalRoots);
+    if ((skillsCfg.mode === 'none' || skillsCfg.mode === 'select') && opts.wtDir) {
+      for (const r of getRepoSkillRoots(opts.wtDir)) ignored.add(r);
+    }
+    cfg.ignoredSkillsLocations = [...ignored];
+    if (skillsCfg.mode === 'select' && opts.stagedSkillsDir) {
+      cfg.skillDirectories = [opts.stagedSkillsDir];
+      delete cfg.disabledSkills;
+    } else {
+      delete cfg.skillDirectories;
+      if (
+        skillsCfg.mode === 'default' &&
+        Array.isArray(skillsCfg.disable) &&
+        skillsCfg.disable.length
+      ) {
+        cfg.disabledSkills = [...skillsCfg.disable];
+      } else {
+        delete cfg.disabledSkills;
+      }
+    }
+  } else if (opts.wtDir) {
+    // Even legacy callers stay isolated from ambient personal skill dirs.
+    cfg.ignoredSkillsLocations = personalRoots;
+    delete cfg.skillDirectories;
+  }
+
+  if (Object.keys(cfg).length) {
+    await writeFile(path.join(home, 'config.json'), JSON.stringify(cfg, null, 2));
+  }
+
+  if (opts.includePersonalInstructions) {
+    await copyIfExists(
+      path.join(srcHome, 'copilot-instructions.md'),
+      path.join(home, 'copilot-instructions.md')
+    );
+    await copyDirIfExists(path.join(srcHome, 'instructions'), path.join(home, 'instructions'));
+  }
+
   if (mcpMode === 'default') {
     await copyIfExists(path.join(srcHome, 'mcp-config.json'), path.join(home, 'mcp-config.json'));
     await copyDirIfExists(
       path.join(srcHome, 'mcp-oauth-config'),
       path.join(home, 'mcp-oauth-config')
+    );
+  } else if (mcpMode === 'select') {
+    await copyDirIfExists(
+      path.join(srcHome, 'mcp-oauth-config'),
+      path.join(home, 'mcp-oauth-config')
+    );
+    const rawMap =
+      opts.rawMcpMap instanceof Map
+        ? opts.rawMcpMap
+        : await loadRawMcpServerConfigs(opts.repoRoot || opts.wtDir || null, {
+            copilotHome: srcHome,
+            homeDir: userHome
+          });
+    const selected = {};
+    for (const name of opts.mcpServers || []) {
+      if (name === 'github-mcp-server') continue;
+      const hit = rawMap.get(name);
+      if (hit?.rawConfig) selected[name] = hit.rawConfig;
+    }
+    await writeFile(
+      path.join(home, 'mcp-config.json'),
+      JSON.stringify({ mcpServers: selected }, null, 2)
     );
   }
   return home;
@@ -1311,9 +1463,48 @@ async function snapshotFiles(wtDir, relPaths) {
   return new Map(entries);
 }
 
-async function applyVariantHarness(wtDir, runTmp, variant, bins, signal) {
-  const before = await snapshotFiles(wtDir, RTK_CANDIDATE_FILES);
+export async function applyVariantHarness(
+  wtDir,
+  runTmp,
+  variant,
+  bins,
+  signal,
+  { configSnapshot = null, discoveredSkills = [] } = {}
+) {
+  const overlayEntries = [];
+  if (configSnapshot && Array.isArray(configSnapshot.entries)) {
+    for (const entry of configSnapshot.entries) {
+      if (entry.kind === 'instruction' && variant.instructions === 'working-tree') {
+        overlayEntries.push(entry);
+      } else if (entry.kind === 'skill' && variant.skills?.useWorkingTree) {
+        overlayEntries.push(entry);
+      }
+    }
+  }
+
+  const candidatePaths = [
+    ...new Set([...RTK_CANDIDATE_FILES, ...overlayEntries.map((e) => e.relPath)])
+  ];
+  const before = await snapshotFiles(wtDir, candidatePaths);
   const env = { ...process.env };
+
+  // Apply snapshotted working-tree overlays (modified, added, untracked, or deleted).
+  const appliedOverlays = [];
+  for (const entry of overlayEntries) {
+    const abs = path.join(wtDir, entry.relPath);
+    if (entry.deleted) {
+      await rm(abs, { force: true });
+      appliedOverlays.push({ relPath: entry.relPath, kind: entry.kind, deleted: true });
+    } else if (entry.bytes) {
+      await mkdir(path.dirname(abs), { recursive: true });
+      await writeFile(abs, entry.bytes);
+      appliedOverlays.push({
+        relPath: entry.relPath,
+        kind: entry.kind,
+        hash: entry.hash ? entry.hash.slice(0, 12) : null
+      });
+    }
+  }
 
   if (variant.rtk === 'on' || variant.rtk === 'ultra') {
     const rtkArgs = ['init'];
@@ -1352,28 +1543,96 @@ async function applyVariantHarness(wtDir, runTmp, variant, bins, signal) {
     }
   }
 
-  const after = await snapshotFiles(wtDir, RTK_CANDIDATE_FILES);
+  // Stage exact allowlisted skills into runTmp/skills when skills.mode === 'select'.
+  let stagedSkillsDir = null;
+  const stagedSkillNames = [];
+  if (variant.agent === 'copilot' && variant.skills?.mode === 'select') {
+    stagedSkillsDir = path.join(runTmp, 'skills');
+    await mkdir(stagedSkillsDir, { recursive: true });
+    const byKey = new Map();
+    for (const sk of discoveredSkills || []) {
+      byKey.set(String(sk.name || '').toLowerCase(), sk);
+      if (sk.dirName) byKey.set(String(sk.dirName).toLowerCase(), sk);
+    }
+    for (const wanted of variant.skills.enable || []) {
+      const sk = byKey.get(String(wanted).toLowerCase());
+      if (!sk) continue;
+      // For repo skills, prefer the worktree copy (which already has HEAD or working-tree overlay applied).
+      let srcDir = sk.dir;
+      if (sk.source === 'repo' && sk.relDir) {
+        const wtSkillDir = path.join(wtDir, sk.relDir);
+        try {
+          if ((await stat(wtSkillDir)).isDirectory()) srcDir = wtSkillDir;
+        } catch {}
+      }
+      const dstName = sk.dirName || sk.name.replace(/[^A-Za-z0-9._-]/g, '_');
+      const ok = await copyDirIfExists(srcDir, path.join(stagedSkillsDir, dstName));
+      if (ok) stagedSkillNames.push(sk.name);
+    }
+  }
+
+  const after = await snapshotFiles(wtDir, candidatePaths);
   const harnessRecords = [];
-  for (const rel of RTK_CANDIDATE_FILES) {
+  for (const rel of candidatePaths) {
     const b = before.get(rel);
     const a = after.get(rel);
+    if (!a.existed && b.existed) {
+      harnessRecords.push({
+        rel,
+        existed: true,
+        originalBytes: b.bytes,
+        postSetupHash: null,
+        deletedByHarness: true
+      });
+      continue;
+    }
     if (!a.existed) continue;
     if (!b.existed || b.hash !== a.hash) {
       harnessRecords.push({
         rel,
         existed: b.existed,
         originalBytes: b.bytes,
-        postSetupHash: a.hash
+        postSetupHash: a.hash,
+        deletedByHarness: false
       });
     }
   }
 
-  return { harnessRecords, customInstrDir };
+  const configSnapshotMeta = {
+    instructions: variant.instructions || 'project',
+    includePersonalInstructions: Boolean(variant.includePersonalInstructions),
+    skillsMode: variant.skills?.mode || 'default',
+    skillsEnabled:
+      variant.skills?.mode === 'select'
+        ? stagedSkillNames.length
+          ? stagedSkillNames
+          : variant.skills.enable || []
+        : [],
+    skillsUseWorkingTree: Boolean(variant.skills?.useWorkingTree),
+    mcp: variant.mcp || 'off',
+    mcpServers: variant.mcp === 'select' ? variant.mcpServers || [] : [],
+    overlaidFiles: appliedOverlays
+  };
+
+  return { harnessRecords, customInstrDir, stagedSkillsDir, configSnapshotMeta };
 }
 
-async function restoreHarnessFiles(wtDir, harnessRecords) {
+export async function restoreHarnessFiles(wtDir, harnessRecords) {
   for (const rec of harnessRecords) {
     const abs = path.join(wtDir, rec.rel);
+    if (rec.deletedByHarness) {
+      let existsNow = false;
+      try {
+        await stat(abs);
+        existsNow = true;
+      } catch {}
+      // Only restore if the agent did not re-create the file itself.
+      if (!existsNow && rec.originalBytes) {
+        await mkdir(path.dirname(abs), { recursive: true });
+        await writeFile(abs, rec.originalBytes);
+      }
+      continue;
+    }
     let curBuf;
     try {
       curBuf = await readFile(abs);
@@ -1411,14 +1670,24 @@ async function restoreHarnessFiles(wtDir, harnessRecords) {
 export async function buildAgentInvocation(
   variant,
   prompt,
-  { wtDir, runTmp, customInstrDir, bins }
+  { wtDir, runTmp, customInstrDir, stagedSkillsDir = null, rawMcpMap = null, repoRoot = null, bins }
 ) {
   const env = { ...process.env };
   const usageFile = path.join(runTmp, 'usage.json');
   const effectiveModel = normalizeModelForAgent(variant.agent, variant.model);
 
   if (variant.agent === 'copilot') {
-    const copilotHome = await prepareIsolatedCopilotHome(runTmp, variant.mcp);
+    const copilotHome = await prepareIsolatedCopilotHome(runTmp, {
+      mcpMode: variant.mcp || 'off',
+      mcpServers: variant.mcpServers || [],
+      rawMcpMap,
+      repoRoot: repoRoot || wtDir,
+      wtDir,
+      skills: variant.skills || { mode: 'default', enable: [], disable: [], useWorkingTree: false },
+      stagedSkillsDir,
+      disableAllHooks: variant.rtk === 'off',
+      includePersonalInstructions: Boolean(variant.includePersonalInstructions)
+    });
     env.COPILOT_HOME = copilotHome;
     env.COPILOT_AUTO_UPDATE = 'false';
     if (variant.rtk !== 'off') {
@@ -1446,7 +1715,10 @@ export async function buildAgentInvocation(
       args.push('--reasoning-effort', variant.effort);
     }
     if (variant.instructions === 'none') args.push('--no-custom-instructions');
-    if (variant.mcp === 'off') args.push('--disable-builtin-mcps');
+    const wantBuiltinMcp =
+      variant.mcp === 'default' ||
+      (variant.mcp === 'select' && (variant.mcpServers || []).includes('github-mcp-server'));
+    if (!wantBuiltinMcp) args.push('--disable-builtin-mcps');
     return { bin: bins.copilot, args, env, usageFile, isolatedHome: copilotHome };
   }
 
@@ -1992,15 +2264,36 @@ export function parseAgentStreamLine(agent, line, modelHint = 'unknown') {
     } else if (obj.type === 'tool.execution_start' || obj.type === 'tool_call') {
       const tool = String(d.toolName || d.name || 'tool');
       const args = d.arguments ?? d.args ?? d.input ?? null;
+      const parsedArgs = typeof args === 'string' ? parseJsonSafe(args, null) : args;
+      const filePaths = extractFilePathsFromArgs(parsedArgs);
+      let skillName = null;
+      if (tool.toLowerCase() === 'skill' && parsedArgs && typeof parsedArgs === 'object') {
+        const s = parsedArgs.skill || parsedArgs.name;
+        if (typeof s === 'string' && s.trim()) skillName = s.trim();
+      } else {
+        for (const fp of filePaths) {
+          const m = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/i.exec(String(fp).replace(/\\/g, '/'));
+          if (m) {
+            skillName = m[1];
+            break;
+          }
+        }
+      }
+      const mcpServer =
+        typeof d.mcpServerName === 'string' && d.mcpServerName.trim()
+          ? d.mcpServerName.trim()
+          : typeof d.serverName === 'string' && d.serverName.trim()
+            ? d.serverName.trim()
+            : null;
       events.push({
         kind: 'tool_start',
         tool,
         callId: d.toolCallId || d.callId || d.id ? String(d.toolCallId || d.callId || d.id) : null,
         summary: summarizeToolArgs(tool, args) || tool,
         detail: formatArgsDetail(args),
-        filePaths: extractFilePathsFromArgs(
-          typeof args === 'string' ? parseJsonSafe(args, null) : args
-        ),
+        filePaths,
+        ...(skillName ? { skillName } : {}),
+        ...(mcpServer ? { mcpServer } : {}),
         mutatesFiles: FILE_MUTATING_TOOL_RE.test(tool)
       });
     } else if (obj.type === 'tool.execution_complete' || obj.type === 'tool_result') {
@@ -2033,6 +2326,7 @@ export function parseAgentStreamLine(agent, line, modelHint = 'unknown') {
           callId: null,
           summary: clipText(text, 200),
           detail: clipBlock(text),
+          fullText: capText(text, MAX_FINAL_RESPONSE_BYTES),
           filePaths: [],
           mutatesFiles: false
         });
@@ -2235,6 +2529,14 @@ async function computeHarnessIgnoreSet(wtDir, harnessRecords = []) {
   for (const rec of harnessRecords) {
     if (!rec?.rel) continue;
     const abs = path.join(wtDir, rec.rel);
+    if (rec.deletedByHarness) {
+      try {
+        await stat(abs);
+      } catch {
+        ignore.add(rec.rel);
+      }
+      continue;
+    }
     try {
       const curBuf = await readFile(abs);
       const curHash = sha256(curBuf);
@@ -2399,30 +2701,88 @@ export async function captureLiveWorktreeDiff(
 }
 
 export function buildBlindJudgePrompt(experiment, run) {
-  // Strictly omit variant_label, agent, model, effort, rtk, mcp so the judge stays blind.
+  // Strictly omit variant_label, agent, model, effort, rtk, instructions, skills, mcp so the judge stays blind.
   const verifySection = experiment.verify_cmd
     ? `Verification command: ${experiment.verify_cmd}\nExit code: ${run.verify_exit_code ?? 'not run'}\nOutput tail:\n${capTail(run.verify_output || '(empty)', MAX_JUDGE_VERIFY_BYTES)}`
     : 'Verification command: (none configured)';
 
+  const traceMetrics =
+    run.trace_metrics && typeof run.trace_metrics === 'object'
+      ? run.trace_metrics
+      : Array.isArray(run.trace) && run.trace.length
+        ? analyzeRunTrace(run.trace)
+        : null;
+  const durSec =
+    Number.isFinite(run.duration_ms) && run.duration_ms >= 0
+      ? `${(run.duration_ms / 1000).toFixed(1)}s`
+      : 'n/a';
+  const telemetryLine = [
+    `Turns: ${num(run.turns)}`,
+    `Tool calls: ${num(run.tool_calls)}`,
+    ...(traceMetrics
+      ? [
+          `Tool errors: ${num(traceMetrics.errorCount)}`,
+          `Duplicate calls: ${num(traceMetrics.duplicateCalls)}`
+        ]
+      : []),
+    `Duration: ${durSec}`
+  ].join(' | ');
+
+  const finalResp = String(run.final_response ?? '').trim();
+  const isOutputOnly =
+    !num(run.diff_files) && !String(run.diff_patch || '').trim() && Boolean(finalResp);
+
+  if (isOutputOnly) {
+    return [
+      'You are an impartial senior engineer grading an automated assistant response to a non-editing prompt.',
+      'No repository files were modified; grade strictly on the final response against the task prompt.',
+      'Return ONLY a valid JSON object matching this exact schema (no markdown fences):',
+      '{"correctness":1-5,"completeness":1-5,"cleanliness":1-5,"efficiency":1-5,"overall":1-5,"summary":"1-2 concise sentences","issues":["short issue"]}',
+      '',
+      'Scoring rubric (1=wrong/unhelpful, 3=acceptable with caveats, 5=accurate, thorough, and concise):',
+      '- correctness: factual and technical accuracy, grounded claims.',
+      '- completeness: directly addresses every part of the prompt.',
+      '- cleanliness: clear, well-structured, concise presentation without filler.',
+      '- efficiency: direct execution path with minimal failed or redundant tool calls.',
+      '',
+      '=== TASK PROMPT ===',
+      experiment.prompt,
+      '',
+      '=== EXECUTION TELEMETRY ===',
+      telemetryLine,
+      ...(experiment.verify_cmd ? ['', '=== VERIFICATION ===', verifySection] : []),
+      '',
+      '=== FINAL ASSISTANT RESPONSE ===',
+      capText(finalResp, MAX_FINAL_RESPONSE_BYTES)
+    ].join('\n');
+  }
+
   return [
     'You are an impartial senior code reviewer grading an automated coding attempt.',
-    'Grade strictly on the diff and verification output against the task prompt.',
+    'Grade strictly on the diff, verification output, and execution telemetry against the task prompt.',
     'Return ONLY a valid JSON object matching this exact schema (no markdown fences):',
-    '{"correctness":1-5,"completeness":1-5,"cleanliness":1-5,"overall":1-5,"summary":"1-2 concise sentences","issues":["short issue"]}',
+    '{"correctness":1-5,"completeness":1-5,"cleanliness":1-5,"efficiency":1-5,"overall":1-5,"summary":"1-2 concise sentences","issues":["short issue"]}',
     '',
     'Scoring rubric (1=broken/wrong, 3=acceptable with caveats, 5=clean and complete):',
     '- correctness: logic accuracy, edge-case safety, tests/checks passing.',
     '- completeness: satisfies all requirements in the prompt.',
     '- cleanliness: minimal, readable, idiomatic diff without unrelated edits.',
+    '- efficiency: direct path to solution with minimal failed or redundant tool calls.',
     '',
     '=== TASK PROMPT ===',
     experiment.prompt,
+    '',
+    '=== EXECUTION TELEMETRY ===',
+    telemetryLine,
     '',
     '=== VERIFICATION ===',
     verifySection,
     '',
     `=== GIT DIFF (${run.diff_files} files, +${run.diff_added} / -${run.diff_deleted}) ===`,
-    capText(run.diff_patch || '(no changes)', MAX_JUDGE_DIFF_BYTES)
+    capText(run.diff_patch || '(no changes)', MAX_JUDGE_DIFF_BYTES),
+    ...(finalResp
+      ? ['', '=== FINAL ASSISTANT RESPONSE ===', capText(finalResp, MAX_JUDGE_RESPONSE_BYTES)]
+      : [])
   ].join('\n');
 }
 
@@ -2491,7 +2851,8 @@ export function parseJudgeResponse(rawText) {
   const correctness = clampJudgeScore(parsed.correctness);
   const completeness = clampJudgeScore(parsed.completeness);
   const cleanliness = clampJudgeScore(parsed.cleanliness);
-  const axes = [correctness, completeness, cleanliness].filter((x) => x !== null);
+  const efficiency = clampJudgeScore(parsed.efficiency);
+  const axes = [correctness, completeness, cleanliness, efficiency].filter((x) => x !== null);
   const overall =
     clampJudgeScore(parsed.overall) ??
     (axes.length ? Math.round((axes.reduce((a, b) => a + b, 0) / axes.length) * 10) / 10 : null);
@@ -2501,6 +2862,7 @@ export function parseJudgeResponse(rawText) {
     correctness: correctness ?? overall,
     completeness: completeness ?? overall,
     cleanliness: cleanliness ?? overall,
+    ...(efficiency !== null ? { efficiency } : {}),
     overall,
     summary: String(parsed.summary ?? '')
       .trim()
@@ -3041,6 +3403,7 @@ export function createExperimentRunner(
       },
       diffStats: { files: 0, added: 0, deleted: 0 },
       filesChanged: [],
+      finalResponse: '',
       latestSummary: 'Creating git worktree…',
       events: [],
       nextSeq: 1,
@@ -3095,7 +3458,9 @@ export function createExperimentRunner(
         output: entry.output ? clipBlock(entry.output) : '',
         status: entry.status || 'ok',
         durationMs: Number.isFinite(entry.durationMs) ? entry.durationMs : null,
-        filePaths: Array.isArray(entry.filePaths) ? entry.filePaths : []
+        filePaths: Array.isArray(entry.filePaths) ? entry.filePaths : [],
+        ...(entry.skillName ? { skillName: entry.skillName } : {}),
+        ...(entry.mcpServer ? { mcpServer: entry.mcpServer } : {})
       };
       live.events.push(full);
       if (live.events.length > MAX_TRACE_EVENTS) {
@@ -3343,7 +3708,9 @@ export function createExperimentRunner(
             summary: ev.summary,
             detail: ev.detail,
             status: 'running',
-            filePaths: ev.filePaths
+            filePaths: ev.filePaths,
+            skillName: ev.skillName,
+            mcpServer: ev.mcpServer
           });
           if (ev.mutatesFiles) sawFileMutation = true;
         } else if (ev.kind === 'tool_end') {
@@ -3396,6 +3763,10 @@ export function createExperimentRunner(
           }
           if (ev.mutatesFiles) sawFileMutation = true;
         } else if (ev.kind === 'message') {
+          if (ev.tool !== 'reasoning') {
+            const candidate = String(ev.fullText || ev.detail || ev.summary || '').trim();
+            if (candidate) live.finalResponse = capText(candidate, MAX_FINAL_RESPONSE_BYTES);
+          }
           pushEvent({
             kind: 'message',
             tool: ev.tool || '',
@@ -3463,7 +3834,13 @@ export function createExperimentRunner(
     };
   }
 
-  async function executeSingleRun(experiment, runRow, abortController, verifyGate) {
+  async function executeSingleRun(
+    experiment,
+    runRow,
+    abortController,
+    verifyGate,
+    expConfigCtx = null
+  ) {
     const variant = parseJsonSafe(runRow.config_json, {});
     const startedAt = Date.now();
     db.prepare('UPDATE experiment_runs SET status=?, started_at=? WHERE id=?').run(
@@ -3608,6 +3985,7 @@ export function createExperimentRunner(
       let verifyDurationMs = null;
       let verifyOutput = '';
       let verifyAttempts = 0;
+      let configSnapshotMeta = null;
       let agentRes = { exitCode: 0, stdout: '', stderr: '', timedOut: false, aborted: false };
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -3628,9 +4006,14 @@ export function createExperimentRunner(
           attemptTmp,
           variant,
           bins,
-          abortController.signal
+          abortController.signal,
+          {
+            configSnapshot: expConfigCtx?.snapshot || null,
+            discoveredSkills: expConfigCtx?.ctx?.skills || []
+          }
         );
         harnessRecords = applied.harnessRecords;
+        configSnapshotMeta = applied.configSnapshotMeta;
         tracker.live.harnessRecords = harnessRecords;
         tracker.live.worktreeReady = true;
 
@@ -3651,6 +4034,9 @@ export function createExperimentRunner(
           wtDir,
           runTmp: attemptTmp,
           customInstrDir: applied.customInstrDir,
+          stagedSkillsDir: applied.stagedSkillsDir,
+          rawMcpMap: expConfigCtx?.rawMcpMap || null,
+          repoRoot: experiment.repo,
           bins
         });
 
@@ -3872,6 +4258,8 @@ export function createExperimentRunner(
             : '';
 
       const traceJson = serializeTrace(tracker.live.events);
+      const traceMetrics = analyzeRunTrace(tracker.live.events, variant);
+      const finalResponse = capText(tracker.live.finalResponse || '', MAX_FINAL_RESPONSE_BYTES);
       db.prepare(
         `UPDATE experiment_runs SET
           status=?, finished_at=?, duration_ms=?, first_token_ms=?,
@@ -3879,7 +4267,8 @@ export function createExperimentRunner(
           est_cost_usd=?, turns=?, tool_calls=?, rtk_stats_json=?,
           verify_exit_code=?, verify_duration_ms=?, verify_attempts=?, verify_output=?,
           diff_files=?, diff_added=?, diff_deleted=?, diff_overlap_pct=?, test_overlay_applied=?, diff_patch=?,
-          trace_json=?, session_id=?, worktree_path=?, error=?
+          trace_json=?, final_response=?, config_snapshot_json=?, trace_metrics_json=?,
+          session_id=?, worktree_path=?, error=?
          WHERE id=?`
       ).run(
         status,
@@ -3906,6 +4295,9 @@ export function createExperimentRunner(
         testOverlayApplied,
         diff.patch,
         traceJson,
+        finalResponse,
+        configSnapshotMeta ? JSON.stringify(configSnapshotMeta) : null,
+        JSON.stringify(traceMetrics),
         telemetry.sessionId,
         experiment.keep_worktrees ? wtDir : '',
         errMsg,
@@ -4244,9 +4636,7 @@ export function createExperimentRunner(
       needed.add(exp.arena.reviewer2?.agent || 'copilot');
       needed.add(exp.arena.judge?.agent || 'copilot');
     }
-    const missing = [...needed].filter((k) => !caps[k]?.available);
-    if (missing.length) {
-      const msg = `Missing required CLI tool(s): ${missing.join(', ')}`;
+    const failPreflight = (msg) => {
       db.prepare('UPDATE experiments SET status=?, error=?, finished_at=? WHERE id=?').run(
         'error',
         msg,
@@ -4257,7 +4647,69 @@ export function createExperimentRunner(
         "UPDATE experiment_runs SET status='failed', error=? WHERE experiment_id=? AND status='queued'"
       ).run(msg, experimentId);
       emit({ kind: 'experiment_done', experimentId, status: 'error', error: msg });
+    };
+
+    const missing = [...needed].filter((k) => !caps[k]?.available);
+    if (missing.length) {
+      failPreflight(`Missing required CLI tool(s): ${missing.join(', ')}`);
       return;
+    }
+
+    // Config preflight & once-per-experiment working-tree snapshot (consistent across repeats).
+    const needsConfigCtx = exp.variants.some(
+      (v) =>
+        v.instructions === 'working-tree' ||
+        v.skills?.useWorkingTree ||
+        v.skills?.mode === 'select' ||
+        v.mcp === 'select'
+    );
+    let expConfigCtx = null;
+    if (needsConfigCtx) {
+      try {
+        const ctx = await inspectConfigContext(exp.repo, { baseRef: exp.base_ref });
+        const skillNames = new Set();
+        for (const sk of ctx.skills) {
+          skillNames.add(String(sk.name || '').toLowerCase());
+          if (sk.dirName) skillNames.add(String(sk.dirName).toLowerCase());
+        }
+        const mcpNames = new Set(ctx.mcpServers.map((m) => m.name));
+        const missingSkills = [];
+        const missingMcps = [];
+        for (const v of exp.variants) {
+          if (v.skills?.mode === 'select') {
+            for (const s of v.skills.enable || []) {
+              if (!skillNames.has(String(s).toLowerCase())) missingSkills.push(s);
+            }
+          }
+          if (v.mcp === 'select') {
+            for (const m of v.mcpServers || []) {
+              if (m !== 'github-mcp-server' && !mcpNames.has(m)) missingMcps.push(m);
+            }
+          }
+        }
+        if (missingSkills.length) {
+          failPreflight(
+            `Selected skill(s) not found on disk: ${[...new Set(missingSkills)].join(', ')}`
+          );
+          return;
+        }
+        if (missingMcps.length) {
+          failPreflight(
+            `Selected MCP server(s) not configured: ${[...new Set(missingMcps)].join(', ')}`
+          );
+          return;
+        }
+        const snapshot = await snapshotWorkingTreeConfig(ctx.repo, ctx.dirtyFiles, {
+          kinds: ['instruction', 'skill']
+        });
+        const rawMcpMap = exp.variants.some((v) => v.mcp === 'select')
+          ? await loadRawMcpServerConfigs(ctx.repo)
+          : null;
+        expConfigCtx = { ctx, snapshot, rawMcpMap };
+      } catch (ce) {
+        failPreflight(`Config preflight failed: ${ce.message || ce}`);
+        return;
+      }
     }
 
     db.prepare('UPDATE experiments SET status=? WHERE id=?').run('running', experimentId);
@@ -4291,7 +4743,7 @@ export function createExperimentRunner(
       if (runRow.is_reference) {
         await executeReferenceVerify(exp, runRow, abortController, verifyGate);
       } else {
-        await executeSingleRun(exp, runRow, abortController, verifyGate);
+        await executeSingleRun(exp, runRow, abortController, verifyGate, expConfigCtx);
       }
     });
 

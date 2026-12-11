@@ -15,6 +15,7 @@ import {
   previewSession,
   walk
 } from './collector.mjs';
+import { inspectConfigContext } from './config-context.mjs';
 import {
   appendRepeatRound,
   createExperimentRecord,
@@ -524,6 +525,16 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           res,
           await expRunner.capabilities({ refresh: u.searchParams.get('refresh') === '1' })
         );
+      }
+      if (req.method === 'GET' && u.pathname === '/api/experiments/config-context') {
+        const repo = u.searchParams.get('repo') || '';
+        const baseRef = u.searchParams.get('baseRef') || 'HEAD';
+        try {
+          const ctx = await inspectConfigContext(repo, { baseRef });
+          return json(res, ctx);
+        } catch (err) {
+          return json(res, { error: err.message || 'Failed to inspect config context' }, 400);
+        }
       }
       if (req.method === 'GET' && u.pathname === '/api/experiments') {
         return json(res, {
