@@ -3,6 +3,7 @@ import {
   attributePromptCosts,
   buildTimeSeries,
   buildVerifyScriptOptions,
+  calcTokPerSec,
   collectExperimentModels,
   collectProjectOptions,
   computeBranchCosts,
@@ -86,6 +87,22 @@ const fmtDur = (ms) => {
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m ${s % 60}s`;
   return `${Math.floor(m / 60)}h ${m % 60}m`;
+};
+const fmtSpeed = (tps) =>
+  tps == null || !Number.isFinite(tps) || tps <= 0
+    ? '—'
+    : `${tps >= 100 ? Math.round(tps) : tps.toFixed(1)} tok/s`;
+const liveAgentElapsedMs = (live, now = Date.now(), fallbackStartedAt = null) => {
+  if (live) {
+    if (live.phase && live.phase !== 'agent' && live.phase !== 'setup') {
+      if (Number.isFinite(live.agentElapsedMs) && live.agentElapsedMs > 0) {
+        return live.agentElapsedMs;
+      }
+    }
+    if (live.startedAt) return Math.max(0, now - live.startedAt);
+    if (Number.isFinite(live.elapsedMs)) return live.elapsedMs;
+  }
+  return fallbackStartedAt ? Math.max(0, now - fallbackStartedAt) : null;
 };
 const vscodeUrl = (p) => {
   if (!p || p === 'unknown') return null;
@@ -1305,7 +1322,7 @@ function renderExperimentScatter(summary) {
 
   return `<div class="exp-scatter">
     <div class="panel-head" style="margin-bottom:6px">
-      <h3>Speed vs Tokens trade-off</h3>
+      <h3>Time vs Tokens trade-off</h3>
       <span class="muted">Lower-left = faster &amp; fewer tokens · dot size = quality · dashed ring = baseline</span>
     </div>
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
@@ -1474,6 +1491,10 @@ function renderSelectedExperiment(exp) {
           ${v.medianDurationMs === null ? '—' : fmtDur(v.medianDurationMs)}
           ${v.isEffectiveBaseline ? '<span class="delta-sub">baseline</span>' : fmtDeltaBadge(v.deltaDurationPct)}
         </td>
+        <td class="num" title="Median output tokens per second (agent wall time, incl. tools)">
+          ${v.medianTokPerSec === null ? '—' : fmtSpeed(v.medianTokPerSec)}
+          ${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaTokPerSecPct, { invertGood: false })}
+        </td>
         <td class="num" data-hud="${hid}">
           ${v.medianTokens === null ? '—' : fmt(v.medianTokens)}
           ${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaTokensPct)}
@@ -1499,12 +1520,18 @@ function renderSelectedExperiment(exp) {
       const isRunActive = r.status === 'running' || Boolean(live);
       const liveStartedAt = live?.startedAt || (isRunActive && r.started_at) || null;
       const liveElapsed = liveStartedAt ? Math.max(0, Date.now() - liveStartedAt) : r.duration_ms;
+      const liveOutput = live?.counters?.output || r.output_tokens || 0;
+      const speedMs = isRunActive
+        ? liveAgentElapsedMs(live, Date.now(), liveStartedAt)
+        : r.duration_ms;
+      const runTokPerSec = calcTokPerSec(liveOutput, speedMs);
       const liveTokens = live?.counters?.total || r.total_tokens || 0;
       const liveCost = live?.counters?.estCostUsd ?? r.est_cost_usd;
       const showLiveCost = liveCost != null && (!isRunActive || liveTokens > 0 || liveCost > 0);
       const liveFiles = live?.diffStats?.files ?? r.diff_files ?? 0;
       const liveAdded = live?.diffStats?.added ?? r.diff_added ?? 0;
       const liveDeleted = live?.diffStats?.deleted ?? r.diff_deleted ?? 0;
+      const triesSuffix = r.verify_attempts > 1 ? ` · ${r.verify_attempts} tries` : '';
       const verifyBadge = !exp.verify_cmd
         ? '<span class="muted">n/a</span>'
         : r.verify_exit_code === null
@@ -1514,8 +1541,8 @@ function renderSelectedExperiment(exp) {
               ? '<span class="pill-badge running">VERIFYING</span>'
               : '<span class="muted">—</span>'
           : r.verify_exit_code === 0
-            ? '<span class="pill-badge copilot">PASS</span>'
-            : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})</span>`;
+            ? `<span class="pill-badge copilot">PASS${triesSuffix}</span>`
+            : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})${triesSuffix}</span>`;
       return `<tr class="session-row ${isRunActive ? 'is-active' : ''}" data-inspect-run="${esc(r.id)}" data-live-run-row="${esc(r.id)}">
         <td class="num">${r.order_index + 1}</td>
         <td><button type="button" class="mini-btn run-id-btn" data-copy="${esc(r.id)}" title="Copy run ID ${esc(r.id)}">${esc(r.id)}</button></td>
@@ -1523,6 +1550,7 @@ function renderSelectedExperiment(exp) {
         <td data-live-row-status="${esc(r.id)}">${isRunActive && live?.phase ? `<span class="pill-badge ${live.phase === 'verify_queued' ? 'warn' : 'running'}">${esc(phaseLabel(live.phase))}</span>` : statusPill(r.status)}</td>
         <td data-live-row-verify="${esc(r.id)}" data-has-verify="${exp.verify_cmd ? '1' : '0'}">${verifyBadge}</td>
         <td class="num" ${isRunActive ? `data-live-elapsed="${esc(r.id)}" data-started-at="${liveStartedAt || ''}"` : ''}>${liveElapsed != null ? fmtDur(liveElapsed) : '—'}</td>
+        <td class="num" ${isRunActive ? `data-live-speed="${esc(r.id)}"` : ''} title="${runTokPerSec != null ? `${fmt(liveOutput)} out tok / ${fmtDur(speedMs)}` : 'Output tokens per second (agent wall time, incl. tools)'}">${fmtSpeed(runTokPerSec)}</td>
         <td class="num" data-live-row-tokens="${esc(r.id)}">${liveTokens ? fmt(liveTokens) : '—'}</td>
         <td class="num" data-live-row-cost="${esc(r.id)}">${showLiveCost ? usd(liveCost) : '—'}</td>
         <td class="num" data-live-row-diff="${esc(r.id)}">${liveFiles ? `+${liveAdded}/-${liveDeleted} (${liveFiles}f)` : '—'}</td>
@@ -1537,7 +1565,7 @@ function renderSelectedExperiment(exp) {
     <div class="panel-head">
       <div>
         <h2>${esc(exp.name)} ${statusPill(exp.status)}</h2>
-        <div class="panel-sub mono">${esc(projectName(exp.repo))} · ${esc(exp.base_ref)} (${esc(exp.base_sha.slice(0, 8))}) · parallel ×${exp.concurrency || 3}${exp.verify_cmd ? ` · verify: ${esc(exp.verify_cmd)}` : ''}</div>
+        <div class="panel-sub mono">${esc(projectName(exp.repo))} · ${esc(exp.base_ref)} (${esc(exp.base_sha.slice(0, 8))}) · parallel ×${exp.concurrency || 3}${exp.verify_cmd ? ` · verify: ${esc(exp.verify_cmd)} (retries ×${exp.verify_retries ?? 3})` : ''}</div>
       </div>
       <div class="exp-presets">
         ${
@@ -1568,7 +1596,8 @@ function renderSelectedExperiment(exp) {
           <tr>
             <th>Variant &amp; Settings</th>
             <th class="num">Passed</th>
-            <th class="num">Speed (med)</th>
+            <th class="num">Time (med)</th>
+            <th class="num" title="Median output tokens per second (agent wall time, incl. tools)">Speed (med)</th>
             <th class="num">Tokens (med)</th>
             <th class="num">Tokens / pass*</th>
             <th class="num">Est. $</th>
@@ -1594,7 +1623,8 @@ function renderSelectedExperiment(exp) {
               <th>Variant</th>
               <th>Status</th>
               <th>Verify</th>
-              <th class="num">Speed</th>
+              <th class="num">Time</th>
+              <th class="num" title="Output tokens per second (agent wall time, incl. tools)">Speed</th>
               <th class="num">Tokens</th>
               <th class="num">Est. $</th>
               <th class="num">Diff</th>
@@ -1647,7 +1677,7 @@ function renderManualCohortsSection(sessions) {
                       <th>Strategy</th>
                       <th class="num">Runs</th>
                       <th class="num">Passed</th>
-                      <th class="num">Med Speed</th>
+                      <th class="num">Med Time</th>
                       <th class="num">Med Tokens</th>
                       <th class="num">Est. $</th>
                       <th class="num">Tokens / pass*</th>
@@ -2039,7 +2069,7 @@ function highscoresView(project) {
                 ${sortHeader('passRate', 'Pass %')}
                 ${sortHeader('arenaWinRate', 'Arena')}
                 ${sortHeader('quality', 'Quality')}
-                ${sortHeader('duration', 'Speed (med)')}
+                ${sortHeader('duration', 'Time (med)')}
                 ${sortHeader('tokens', 'Tokens (med)')}
                 ${sortHeader('cost', 'Cost / pass')}
                 ${sortHeader('runs', 'Runs')}
@@ -2635,7 +2665,8 @@ function patchOpenRunDrawerActivity(runId, changedEvents) {
   }
   const kpiTools = $('xray-kpi-tools');
   if (kpiTools && live?.counters) {
-    kpiTools.textContent = `${live.counters.turns} turns · ${live.counters.toolCalls} calls`;
+    const tps = calcTokPerSec(live.counters.output || 0, liveAgentElapsedMs(live));
+    kpiTools.textContent = `${tps != null ? `${fmtSpeed(tps)} · ` : ''}${live.counters.turns} turns · ${live.counters.toolCalls} calls`;
   }
   const kpiTok = $('xray-kpi-tokens');
   if (kpiTok && live?.counters) {
@@ -2787,6 +2818,11 @@ function renderRunDrawer() {
   const turns = isLive ? (liveSummary?.counters?.turns ?? 0) : run.turns || 0;
   const toolCalls = isLive ? (liveSummary?.counters?.toolCalls ?? 0) : run.tool_calls || 0;
   const totalTokens = isLive ? (liveSummary?.counters?.total ?? 0) : run.total_tokens || 0;
+  const outputTokens = isLive ? (liveSummary?.counters?.output ?? 0) : run.output_tokens || 0;
+  const speedMs = isLive
+    ? liveAgentElapsedMs(liveSummary, Date.now(), liveStartedAt)
+    : run.duration_ms;
+  const runTps = calcTokPerSec(outputTokens, speedMs);
   const inputTokens = isLive ? (liveSummary?.counters?.input ?? 0) : run.input_tokens || 0;
   const cachedTokens = isLive ? (liveSummary?.counters?.cached ?? 0) : run.cached_tokens || 0;
   const estCostUsd = isLive ? (liveSummary?.counters?.estCostUsd ?? 0) : run.est_cost_usd;
@@ -2945,9 +2981,9 @@ function renderRunDrawer() {
 
     <div class="drawer-kpis">
       <div class="mini-kpi">
-        <div class="k">Speed</div>
+        <div class="k">Time</div>
         <div class="v" ${isLive ? `data-live-elapsed="${esc(runId)}" data-started-at="${liveStartedAt || ''}"` : ''}>${elapsedMs != null ? fmtDur(elapsedMs) : '—'}</div>
-        <div class="s" id="xray-kpi-tools">${!isLive && run.first_token_ms != null ? `TTFT ${fmtDur(run.first_token_ms)} · ` : ''}${turns} turns · ${toolCalls} calls</div>
+        <div class="s" id="xray-kpi-tools">${runTps != null ? `${esc(fmtSpeed(runTps))} · ` : ''}${!isLive && run.first_token_ms != null ? `TTFT ${fmtDur(run.first_token_ms)} · ` : ''}${turns} turns · ${toolCalls} calls</div>
       </div>
       <div class="mini-kpi">
         <div class="k">Tokens</div>
@@ -3649,6 +3685,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
     f.elements.prompt.value = sourceExp.prompt || '';
     f.elements.setupCmd.value = sourceExp.setup_cmd || '';
     setComboValue('exp-verify-combo', sourceExp.verify_cmd || '');
+    if (f.elements.verifyRetries) f.elements.verifyRetries.value = sourceExp.verify_retries ?? 3;
     f.elements.judgeEnabled.checked = Boolean(sourceExp.judge?.enabled);
     setComboValue('exp-judge-agent-combo', sourceExp.judge?.agent || baseAgent);
     setComboValue('exp-judge-model-combo', sourceExp.judge?.model || '');
@@ -3666,6 +3703,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
     f.elements.baseRef.value = 'HEAD';
     f.elements.repeats.value = 1;
     if (f.elements.concurrency) f.elements.concurrency.value = 3;
+    if (f.elements.verifyRetries) f.elements.verifyRetries.value = 3;
     f.elements.timeoutMin.value = 60;
     setComboValue('exp-repo-combo', $('project').value || repos[0] || '');
     setComboValue('exp-verify-combo', '');
@@ -3841,6 +3879,13 @@ function syncElapsedTicker() {
         const started = Number(el.dataset.startedAt || 0);
         if (started > 0) el.textContent = fmtDur(Math.max(0, now - started));
       }
+      for (const el of document.querySelectorAll('[data-live-speed]')) {
+        const live = ui.expLiveRuns.get(el.dataset.liveSpeed);
+        if (!live) continue;
+        const speedMs = liveAgentElapsedMs(live, now);
+        const tps = calcTokPerSec(live.counters?.output || 0, speedMs);
+        el.textContent = fmtSpeed(tps);
+      }
     }, 1000);
   } else if (!hasLive && liveElapsedTicker) {
     clearInterval(liveElapsedTicker);
@@ -3874,7 +3919,15 @@ function patchLiveRunRow(d) {
   }
   if (d.counters) {
     const tok = d.counters.total || 0;
+    const out = d.counters.output || 0;
     const cost = d.counters.estCostUsd;
+    const speedEl = row.querySelector(`[data-live-speed="${idEsc}"]`);
+    if (speedEl) {
+      const speedMs = liveAgentElapsedMs(d);
+      const tps = calcTokPerSec(out, speedMs);
+      speedEl.textContent = fmtSpeed(tps);
+      if (tps != null) speedEl.title = `${fmt(out)} out tok / ${fmtDur(speedMs)}`;
+    }
     const tokEl = row.querySelector(`[data-live-row-tokens="${idEsc}"]`);
     if (tokEl) tokEl.textContent = tok ? fmt(tok) : '—';
     const costEl = row.querySelector(`[data-live-row-cost="${idEsc}"]`);
@@ -4020,6 +4073,13 @@ function connectStream() {
             prevLive?.diffStats?.files !== d.diffStats?.files ||
             prevLive?.diffStats?.added !== d.diffStats?.added ||
             prevLive?.diffStats?.deleted !== d.diffStats?.deleted;
+          const agentElapsedMs =
+            d.phase === 'agent' || d.phase === 'setup'
+              ? null
+              : (prevLive?.agentElapsedMs ??
+                (prevLive?.startedAt
+                  ? Math.max(0, Date.now() - prevLive.startedAt)
+                  : (d.elapsedMs ?? prevLive?.elapsedMs ?? null)));
           const summary = {
             runId: d.runId,
             experimentId: d.experimentId,
@@ -4031,6 +4091,7 @@ function connectStream() {
             phase: d.phase,
             startedAt: d.startedAt,
             elapsedMs: d.elapsedMs,
+            agentElapsedMs,
             counters: d.counters,
             diffStats: d.diffStats,
             filesChanged: d.filesChanged || prevLive?.filesChanged || [],
@@ -4068,6 +4129,11 @@ function connectStream() {
           if (cur) {
             cur.phase = d.phase || cur.phase;
             cur.elapsedMs = d.elapsedMs ?? cur.elapsedMs;
+            if (cur.phase === 'agent' || cur.phase === 'setup') {
+              cur.agentElapsedMs = null;
+            } else if (Number.isFinite(d.elapsedMs) && d.elapsedMs > 0) {
+              cur.agentElapsedMs = d.elapsedMs;
+            }
             if (d.tail) cur.latestSummary = d.tail;
             patchLiveAgentCard(cur);
           }
@@ -5135,12 +5201,18 @@ $('expform').addEventListener('submit', async (e) => {
   try {
     const ag = defaultAgent();
     const usedIds = new Set();
+    const rawVerifyRetries = f.elements.verifyRetries?.value;
+    const verifyRetries =
+      rawVerifyRetries === '' || rawVerifyRetries == null
+        ? 3
+        : Math.min(10, Math.max(0, Math.round(Number(rawVerifyRetries))));
     const payload = {
       name: f.elements.name.value,
       repo: f.elements.repo.value,
       baseRef: f.elements.baseRef.value || 'HEAD',
       repeats: Number(f.elements.repeats.value) || 1,
       concurrency: Math.min(8, Math.max(1, Number(f.elements.concurrency?.value) || 3)),
+      verifyRetries: Number.isFinite(verifyRetries) ? verifyRetries : 3,
       timeoutSec: Math.round((Number(f.elements.timeoutMin.value) || 60) * 60),
       prompt: f.elements.prompt.value,
       setupCmd: f.elements.setupCmd.value,

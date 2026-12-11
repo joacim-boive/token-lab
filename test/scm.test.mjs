@@ -423,3 +423,295 @@ test('detectRepoScripts supports package.json workspaces and nested standalone p
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('inspectTarget prefers fresher origin/<base> over stale local base branch', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-scm-stale-base-'));
+  const repo = path.join(tmp, 'repo');
+  try {
+    await execFileAsync('git', ['init', '-b', 'master', repo]);
+    await execFileAsync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+    await execFileAsync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+
+    await writeFile(path.join(repo, 'app.js'), 'export const a = 1;\n', 'utf8');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, 'commit', '-m', 'initial']);
+    const staleMasterSha = (
+      await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])
+    ).stdout.trim();
+
+    // Advance commits on an unrelated branch and point refs/remotes/origin/master there
+    await writeFile(path.join(repo, 'unrelated.test.js'), 'export const u = 1;\n', 'utf8');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, 'commit', '-m', 'unrelated master PR']);
+    const freshOriginMasterSha = (
+      await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])
+    ).stdout.trim();
+    await execFileAsync('git', [
+      '-C',
+      repo,
+      'update-ref',
+      'refs/remotes/origin/master',
+      freshOriginMasterSha
+    ]);
+
+    // Branch feature off the fresh origin/master commit with subject + body
+    await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feature/dp-label']);
+    await writeFile(path.join(repo, 'dp.js'), 'export const DP = "Direktpension";\n', 'utf8');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', [
+      '-C',
+      repo,
+      'commit',
+      '-m',
+      'Add DP label',
+      '-m',
+      '- Added DP to AccountType\n- Updated en/sv translations'
+    ]);
+
+    // Reset local master back to the stale commit
+    await execFileAsync('git', ['-C', repo, 'branch', '-f', 'master', staleMasterSha]);
+
+    const { branches } = await listLocalBranches(repo);
+    const feat = branches.find((b) => b.name === 'feature/dp-label');
+    assert.equal(feat?.aheadCount, 1);
+
+    const inspected = await inspectTarget(repo, { kind: 'branch', branch: 'feature/dp-label' });
+    assert.equal(inspected.baseSha, freshOriginMasterSha);
+    assert.deepEqual(inspected.changedFiles, ['dp.js']);
+    assert.deepEqual(inspected.testFiles, []);
+    assert.equal(inspected.commitCount, 1);
+    assert.equal(inspected.commits.length, 1);
+    assert.equal(inspected.commits[0].subject, 'Add DP label');
+    assert.match(inspected.commits[0].body, /Added DP to AccountType/);
+    assert.match(inspected.suggestedPrompt, /Add DP label/);
+    assert.match(inspected.suggestedPrompt, /Added DP to AccountType/);
+    assert.match(inspected.suggestedPrompt, /Updated en\/sv translations/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('inspectTarget pulls PR commits from GitHub and fetches remote base/head regardless of stale local main', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-scm-gh-pr-'));
+  const remoteRepo = path.join(tmp, 'remote.git');
+  const workRepo = path.join(tmp, 'work');
+  const staleRepo = path.join(tmp, 'stale');
+  try {
+    await execFileAsync('git', ['init', '--bare', remoteRepo]);
+    await execFileAsync('git', ['init', '-b', 'main', workRepo]);
+    await execFileAsync('git', ['-C', workRepo, 'config', 'user.email', 'dev@example.com']);
+    await execFileAsync('git', ['-C', workRepo, 'config', 'user.name', 'Dev']);
+    await execFileAsync('git', ['-C', workRepo, 'remote', 'add', 'origin', remoteRepo]);
+
+    await writeFile(path.join(workRepo, 'app.js'), 'export const v = 1;\n', 'utf8');
+    await execFileAsync('git', ['-C', workRepo, 'add', '.']);
+    await execFileAsync('git', ['-C', workRepo, 'commit', '-m', 'initial']);
+    await execFileAsync('git', ['-C', workRepo, 'push', '-u', 'origin', 'main']);
+
+    // Clone a stale local checkout before newer main & PR commits exist on remote
+    await execFileAsync('git', ['clone', remoteRepo, staleRepo]);
+    await execFileAsync('git', [
+      '-C',
+      staleRepo,
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/acme/portal.git'
+    ]);
+    await execFileAsync('git', [
+      '-C',
+      staleRepo,
+      'config',
+      'remote.origin.fetch',
+      '+refs/heads/*:refs/remotes/origin/*'
+    ]);
+
+    // Advance remote main so staleRepo's local main & origin/main are behind
+    await writeFile(path.join(workRepo, 'other.js'), 'export const other = true;\n', 'utf8');
+    await execFileAsync('git', ['-C', workRepo, 'add', '.']);
+    await execFileAsync('git', ['-C', workRepo, 'commit', '-m', 'Advance remote main']);
+    await execFileAsync('git', ['-C', workRepo, 'push', 'origin', 'main']);
+    const baseOid = (
+      await execFileAsync('git', ['-C', workRepo, 'rev-parse', 'HEAD'])
+    ).stdout.trim();
+
+    // Create 2 feature commits on PR branch and push to remote
+    await execFileAsync('git', ['-C', workRepo, 'checkout', '-b', 'feat/dp']);
+    await writeFile(path.join(workRepo, 'dp.js'), 'export const DP = "DP";\n', 'utf8');
+    await execFileAsync('git', ['-C', workRepo, 'add', '.']);
+    await execFileAsync('git', [
+      '-C',
+      workRepo,
+      'commit',
+      '-m',
+      'Add DP account type',
+      '-m',
+      'Register DP in enum and validators.'
+    ]);
+    const c1 = (await execFileAsync('git', ['-C', workRepo, 'rev-parse', 'HEAD'])).stdout.trim();
+
+    await writeFile(path.join(workRepo, 'dp.js'), 'export const DP = "Direktpension";\n', 'utf8');
+    await execFileAsync('git', ['-C', workRepo, 'add', '.']);
+    await execFileAsync('git', [
+      '-C',
+      workRepo,
+      'commit',
+      '-m',
+      'Add Swedish translation for DP',
+      '-m',
+      'Show Direktpension in UI labels.'
+    ]);
+    const headOid = (
+      await execFileAsync('git', ['-C', workRepo, 'rev-parse', 'HEAD'])
+    ).stdout.trim();
+    await execFileAsync('git', ['-C', workRepo, 'push', 'origin', 'feat/dp']);
+
+    // Delegate git fetch to local bare remote while keeping GitHub origin URL for detectScm
+    const fakeGit = await writeStub(
+      tmp,
+      'fake-git',
+      `
+      const { execFileSync } = require('node:child_process');
+      const args = process.argv.slice(2);
+      const fetchIdx = args.indexOf('fetch');
+      if (fetchIdx !== -1) {
+        const originIdx = args.indexOf('origin', fetchIdx);
+        if (originIdx !== -1) args[originIdx] = ${JSON.stringify(remoteRepo)};
+      }
+      try {
+        const out = execFileSync('git', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        process.stdout.write(out);
+      } catch (e) {
+        if (e.stderr) process.stderr.write(e.stderr);
+        process.exit(e.status || 1);
+      }
+      `
+    );
+
+    const fakeGh = await writeStub(
+      tmp,
+      'fake-gh',
+      `
+      console.log(JSON.stringify({
+        number: 77,
+        title: 'Direct pension label',
+        body: 'Support DP account type.',
+        state: 'OPEN',
+        author: { login: 'joacim' },
+        headRefName: 'feat/dp',
+        baseRefName: 'main',
+        headRefOid: ${JSON.stringify(headOid)},
+        baseRefOid: ${JSON.stringify(baseOid)},
+        createdAt: '2026-12-11T09:00:00Z',
+        isDraft: false,
+        url: 'https://github.com/acme/portal/pull/77',
+        commits: [
+          { oid: ${JSON.stringify(c1)}, messageHeadline: 'Add DP account type', messageBody: 'Register DP in enum and validators.' },
+          { oid: 'deadbeef0000', messageHeadline: "Merge branch 'main' into feat/dp", messageBody: '' },
+          { oid: ${JSON.stringify(headOid)}, messageHeadline: 'Add Swedish translation for DP', messageBody: 'Show Direktpension in UI labels.' }
+        ]
+      }));
+      `
+    );
+
+    const inspected = await inspectTarget(staleRepo, {
+      kind: 'pr',
+      prId: '77',
+      bins: { git: fakeGit, gh: fakeGh }
+    });
+    assert.equal(inspected.baseSha, baseOid);
+    assert.equal(inspected.targetSha, headOid);
+    assert.deepEqual(inspected.changedFiles, ['dp.js']);
+    assert.equal(inspected.commitCount, 2);
+    assert.deepEqual(
+      inspected.commits.map((c) => c.subject),
+      ['Add DP account type', 'Add Swedish translation for DP']
+    );
+    assert.match(inspected.suggestedPrompt, /Register DP in enum and validators\./);
+    assert.match(inspected.suggestedPrompt, /Show Direktpension in UI labels\./);
+    assert.doesNotMatch(inspected.suggestedPrompt, /Merge branch 'main'/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('inspectTarget pulls Azure DevOps PR commits in chronological order and enriches truncated comments', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-scm-azdo-commits-'));
+  try {
+    const repo = await initFeatureRepo(tmp, 'https://dev.azure.com/carnegie/Portal/_git/portal');
+    await execFileAsync('git', ['-C', repo, 'checkout', 'feat/multiply']);
+    await writeFile(path.join(repo, 'src/div.js'), 'export const div = (a, b) => a / b;\n', 'utf8');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', [
+      '-C',
+      repo,
+      'commit',
+      '-m',
+      'Add divide helper',
+      '-m',
+      'Full body stored in git for divide edge cases.'
+    ]);
+    const headSha = (await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD'])).stdout.trim();
+    const firstSha = (
+      await execFileAsync('git', ['-C', repo, 'rev-parse', 'HEAD~1'])
+    ).stdout.trim();
+    const baseSha = (await execFileAsync('git', ['-C', repo, 'rev-parse', 'main'])).stdout.trim();
+    await execFileAsync('git', ['-C', repo, 'checkout', 'main']);
+
+    const fakeAz = await writeStub(
+      tmp,
+      'fake-az-commits',
+      `
+      const args = process.argv.slice(2);
+      if (args.includes('show')) {
+        console.log(JSON.stringify({
+          pullRequestId: 501,
+          title: 'Math helpers',
+          description: '',
+          status: 'active',
+          createdBy: { displayName: 'Joacim' },
+          sourceRefName: 'refs/heads/feat/multiply',
+          targetRefName: 'refs/heads/main',
+          lastMergeSourceCommit: { commitId: ${JSON.stringify(headSha)} },
+          lastMergeTargetCommit: { commitId: ${JSON.stringify(baseSha)} },
+          repository: { id: 'repo-guid-1', project: { name: 'Portal' } },
+          creationDate: '2026-12-11T10:00:00Z',
+          isDraft: false
+        }));
+        process.exit(0);
+      }
+      if (args.includes('invoke') && args.includes('pullRequestCommits')) {
+        // AzDO returns commits newest-first
+        console.log(JSON.stringify({
+          value: [
+            { commitId: ${JSON.stringify(headSha)}, comment: 'Add divide helper', commentTruncated: true },
+            { commitId: '0000000000', comment: "Merge branch 'main' into feat/multiply", commentTruncated: false },
+            { commitId: ${JSON.stringify(firstSha)}, comment: 'Add multiply helper and e2e spec\\n\\nCovers WM flow.', commentTruncated: false }
+          ]
+        }));
+        process.exit(0);
+      }
+      process.exit(1);
+      `
+    );
+
+    const inspected = await inspectTarget(repo, {
+      kind: 'pr',
+      prId: '501',
+      bins: { az: fakeAz }
+    });
+    assert.equal(inspected.commitCount, 2);
+    assert.deepEqual(
+      inspected.commits.map((c) => c.subject),
+      ['Add multiply helper and e2e spec', 'Add divide helper']
+    );
+    assert.match(inspected.commits[0].body, /Covers WM flow\./);
+    assert.match(inspected.commits[1].body, /Full body stored in git for divide edge cases\./);
+    assert.match(inspected.suggestedPrompt, /Commits:/);
+    assert.match(inspected.suggestedPrompt, /Covers WM flow\./);
+    assert.match(inspected.suggestedPrompt, /Full body stored in git for divide edge cases\./);
+    assert.doesNotMatch(inspected.suggestedPrompt, /Merge branch 'main'/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

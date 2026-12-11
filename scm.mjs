@@ -793,19 +793,44 @@ export async function listLocalBranches(repoPath, { bins: binOverrides = {}, lim
       };
     });
 
+  const hasDefault = Boolean(scm.defaultBranch && scm.defaultBranch !== 'HEAD');
+  let sharedDefaultSha = null;
+  if (hasDefault) {
+    const clean = safeRef(scm.defaultBranch);
+    const [localSha, originSha] = await Promise.all([
+      resolveCommitRef(scm.repo, [clean], bins.git),
+      clean.startsWith('origin/') || clean.startsWith('refs/')
+        ? null
+        : resolveCommitRef(scm.repo, [`origin/${clean}`], bins.git)
+    ]);
+    if (!originSha || localSha === originSha) {
+      sharedDefaultSha = localSha;
+    } else if (!localSha || (await isCommitAncestor(scm.repo, localSha, originSha, bins.git))) {
+      sharedDefaultSha = originSha;
+    } else if (await isCommitAncestor(scm.repo, originSha, localSha, bins.git)) {
+      sharedDefaultSha = localSha;
+    }
+  }
+
   const branches = await Promise.all(
     rawRows.map(async (b) => {
       let aheadCount = 0;
-      if (!b.isDefault && scm.defaultBranch && scm.defaultBranch !== 'HEAD') {
+      if (!b.isDefault && hasDefault) {
         try {
-          const { stdout: cnt } = await runCmd(bins.git, [
-            '-C',
-            scm.repo,
-            'rev-list',
-            '--count',
-            `${scm.defaultBranch}..${b.name}`
-          ]);
-          aheadCount = Number(cnt.trim()) || 0;
+          const baseRef =
+            sharedDefaultSha ||
+            (await resolveFreshestTargetRef(scm.repo, scm.defaultBranch, b.name, bins.git));
+          if (baseRef) {
+            const { stdout: cnt } = await runCmd(bins.git, [
+              '-C',
+              scm.repo,
+              'rev-list',
+              '--count',
+              '--no-merges',
+              `${baseRef}..${b.name}`
+            ]);
+            aheadCount = Number(cnt.trim()) || 0;
+          }
         } catch {}
       }
       return { ...b, aheadCount };
@@ -815,6 +840,25 @@ export async function listLocalBranches(repoPath, { bins: binOverrides = {}, lim
   return {
     ...scm,
     branches
+  };
+}
+
+function isMergeCommitSubject(subject) {
+  return /^Merge (?:remote-tracking )?branch\b|^Merge pull request\b|^Merged PR \d+:/i.test(
+    String(subject ?? '').trim()
+  );
+}
+
+function splitCommitMessage(message) {
+  const text = String(message ?? '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+  if (!text) return { subject: '', body: '' };
+  const nl = text.indexOf('\n');
+  if (nl === -1) return { subject: text, body: '' };
+  return {
+    subject: text.slice(0, nl).trim(),
+    body: text.slice(nl + 1).trim()
   };
 }
 
@@ -834,6 +878,8 @@ function normalizeAzdoPr(pr, remote) {
     targetBranch: stripRefsHeads(pr.targetRefName),
     sourceSha: pr.lastMergeSourceCommit?.commitId || '',
     targetSha: pr.lastMergeTargetCommit?.commitId || '',
+    repoId: pr.repository?.id || '',
+    projectName: pr.repository?.project?.name || remote?.project || '',
     createdAt: pr.creationDate || '',
     isDraft: Boolean(pr.isDraft),
     url: webUrl
@@ -841,6 +887,18 @@ function normalizeAzdoPr(pr, remote) {
 }
 
 function normalizeGithubPr(pr) {
+  const commits = Array.isArray(pr.commits)
+    ? pr.commits
+        .map((c) => {
+          const oid = String(c?.oid ?? '').trim();
+          const subject = String(c?.messageHeadline ?? '').trim();
+          const body = String(c?.messageBody ?? '')
+            .replace(/\r\n/g, '\n')
+            .trim();
+          return { sha: oid.slice(0, 9), fullSha: oid, subject, body };
+        })
+        .filter((c) => c.subject && !isMergeCommitSubject(c.subject))
+    : null;
   return {
     id: String(pr.number ?? pr.id ?? ''),
     title: String(pr.title ?? '').trim(),
@@ -853,7 +911,8 @@ function normalizeGithubPr(pr) {
     targetSha: pr.baseRefOid || '',
     createdAt: pr.createdAt || '',
     isDraft: Boolean(pr.isDraft),
-    url: pr.url || ''
+    url: pr.url || '',
+    ...(commits ? { commits } : {})
   };
 }
 
@@ -966,22 +1025,119 @@ async function resolveCommitRef(repo, candidates, gitBin) {
   return null;
 }
 
+async function isCommitAncestor(repo, ancestor, descendant, gitBin) {
+  if (!ancestor || !descendant || ancestor === descendant) return false;
+  try {
+    await runCmd(gitBin, ['-C', repo, 'merge-base', '--is-ancestor', ancestor, descendant]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveMergeBase(repo, a, b, gitBin) {
+  if (!a || !b) return null;
+  try {
+    const { stdout } = await runCmd(gitBin, ['-C', repo, 'merge-base', a, b]);
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+// Prefer whichever of local `<branch>` vs `origin/<branch>` yields the newer merge-base with
+// `sourceSha` (or is strictly newer when equal) so a stale local master/main never drags
+// hundreds of unrelated commits into a replay diff or TDD test overlay.
+async function resolveFreshestTargetRef(repo, targetBranch, sourceSha, gitBin) {
+  if (!targetBranch) return null;
+  const clean = safeRef(targetBranch);
+  const refs =
+    clean.startsWith('origin/') || clean.startsWith('refs/') ? [clean] : [clean, `origin/${clean}`];
+  const resolved = [];
+  for (const ref of refs) {
+    const sha = await resolveCommitRef(repo, [ref], gitBin);
+    if (sha && !resolved.includes(sha)) resolved.push(sha);
+  }
+  if (resolved.length <= 1) return resolved[0] || null;
+  const [localSha, originSha] = resolved;
+  if (sourceSha) {
+    const [mbLocal, mbOrigin] = await Promise.all([
+      resolveMergeBase(repo, localSha, sourceSha, gitBin),
+      resolveMergeBase(repo, originSha, sourceSha, gitBin)
+    ]);
+    if (mbLocal && mbOrigin && mbLocal !== mbOrigin) {
+      if (await isCommitAncestor(repo, mbLocal, mbOrigin, gitBin)) return originSha;
+      if (await isCommitAncestor(repo, mbOrigin, mbLocal, gitBin)) return localSha;
+    }
+  }
+  if (await isCommitAncestor(repo, localSha, originSha, gitBin)) return originSha;
+  return localSha;
+}
+
+async function fetchAzdoPrCommits(scm, pr, azBin) {
+  if (!scm.remote?.orgUrl || !pr?.id) return null;
+  const project = pr.projectName || scm.remote.project;
+  const repoId = pr.repoId || scm.remote.repo;
+  if (!project || !repoId) return null;
+  try {
+    const { stdout } = await runCmd(
+      azBin,
+      [
+        'devops',
+        'invoke',
+        '--area',
+        'git',
+        '--resource',
+        'pullRequestCommits',
+        '--org',
+        scm.remote.orgUrl,
+        '--route-parameters',
+        `project=${project}`,
+        `repositoryId=${repoId}`,
+        `pullRequestId=${pr.id}`,
+        '--query-parameters',
+        'top=100',
+        '--only-show-errors',
+        '--output',
+        'json'
+      ],
+      { cwd: scm.repo, timeoutMs: 25000 }
+    );
+    const parsed = JSON.parse(stdout || '{}');
+    const items = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.value)
+        ? parsed.value
+        : null;
+    if (!items) return null;
+    return items
+      .toReversed()
+      .map((c) => {
+        const oid = String(c?.commitId ?? '').trim();
+        const { subject, body } = splitCommitMessage(c?.comment);
+        return {
+          sha: oid.slice(0, 9),
+          fullSha: oid,
+          subject,
+          body,
+          truncated: Boolean(c?.commentTruncated)
+        };
+      })
+      .filter((c) => c.subject && !isMergeCommitSubject(c.subject));
+  } catch {
+    return null;
+  }
+}
+
 async function fetchPrRefIfNeeded(repo, provider, pr, gitBin) {
-  const sourceCandidates = [
-    pr.sourceSha,
-    pr.sourceBranch,
-    pr.sourceBranch ? `origin/${pr.sourceBranch}` : ''
-  ];
-  let sourceSha = await resolveCommitRef(repo, sourceCandidates, gitBin);
-  const targetCandidates = [
-    pr.targetSha,
-    pr.targetBranch,
-    pr.targetBranch ? `origin/${pr.targetBranch}` : ''
-  ];
-  let targetRefSha = await resolveCommitRef(repo, targetCandidates, gitBin);
+  const sourceFallback = [pr.sourceBranch, pr.sourceBranch ? `origin/${pr.sourceBranch}` : ''];
+  let sourceSha = pr.sourceSha
+    ? await resolveCommitRef(repo, [pr.sourceSha], gitBin)
+    : await resolveCommitRef(repo, sourceFallback, gitBin);
 
   if (!sourceSha) {
     const fetchSpecs = [];
+    if (pr.sourceSha && /^[0-9a-f]{7,40}$/i.test(pr.sourceSha)) fetchSpecs.push(pr.sourceSha);
     if (pr.sourceBranch) fetchSpecs.push(`refs/heads/${safeRef(pr.sourceBranch)}`);
     if (provider === 'github' && pr.id) fetchSpecs.push(`refs/pull/${pr.id}/head`);
     for (const spec of fetchSpecs) {
@@ -989,10 +1145,39 @@ async function fetchPrRefIfNeeded(repo, provider, pr, gitBin) {
         await runCmd(gitBin, ['-C', repo, 'fetch', '--no-tags', 'origin', spec], {
           timeoutMs: 30000
         });
-        sourceSha = await resolveCommitRef(repo, ['FETCH_HEAD', ...sourceCandidates], gitBin);
+        sourceSha = await resolveCommitRef(
+          repo,
+          [pr.sourceSha, 'FETCH_HEAD', ...sourceFallback],
+          gitBin
+        );
         if (sourceSha) break;
       } catch {}
     }
+    if (!sourceSha) {
+      sourceSha = await resolveCommitRef(repo, sourceFallback, gitBin);
+    }
+  }
+
+  const targetFallback = [pr.targetBranch, pr.targetBranch ? `origin/${pr.targetBranch}` : ''];
+  let targetRefSha = pr.targetSha ? await resolveCommitRef(repo, [pr.targetSha], gitBin) : null;
+
+  if (!targetRefSha && pr.targetSha) {
+    const fetchSpecs = [];
+    if (/^[0-9a-f]{7,40}$/i.test(pr.targetSha)) fetchSpecs.push(pr.targetSha);
+    if (pr.targetBranch) fetchSpecs.push(`refs/heads/${safeRef(pr.targetBranch)}`);
+    for (const spec of fetchSpecs) {
+      try {
+        await runCmd(gitBin, ['-C', repo, 'fetch', '--no-tags', 'origin', spec], {
+          timeoutMs: 30000
+        });
+        targetRefSha = await resolveCommitRef(repo, [pr.targetSha, 'FETCH_HEAD'], gitBin);
+        if (targetRefSha) break;
+      } catch {}
+    }
+  }
+
+  if (!targetRefSha) {
+    targetRefSha = await resolveFreshestTargetRef(repo, pr.targetBranch, sourceSha, gitBin);
   }
 
   if (!targetRefSha && pr.targetBranch) {
@@ -1002,18 +1187,69 @@ async function fetchPrRefIfNeeded(repo, provider, pr, gitBin) {
         ['-C', repo, 'fetch', '--no-tags', 'origin', `refs/heads/${safeRef(pr.targetBranch)}`],
         { timeoutMs: 30000 }
       );
-      targetRefSha = await resolveCommitRef(repo, ['FETCH_HEAD', ...targetCandidates], gitBin);
+      targetRefSha = await resolveCommitRef(repo, ['FETCH_HEAD', ...targetFallback], gitBin);
     } catch {}
   }
 
   return { sourceSha, targetRefSha };
 }
 
-function buildSuggestedPrompt({ kind, pr, commitMessages }) {
+function formatCommitForPrompt(commit) {
+  if (typeof commit === 'string') {
+    const { subject, body } = splitCommitMessage(commit);
+    if (!subject) return '';
+    if (!body) return `- ${subject}`;
+    const indented = body
+      .slice(0, 1000)
+      .split('\n')
+      .map((line) => (line.trim() ? `  ${line}` : ''))
+      .join('\n')
+      .trimEnd();
+    return `- ${subject}\n${indented}`;
+  }
+  const subject = String(commit?.subject ?? '').trim();
+  if (!subject) return '';
+  const body = String(commit?.body ?? '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+  if (!body) return `- ${subject}`;
+  const indented = body
+    .slice(0, 1000)
+    .split('\n')
+    .map((line) => (line.trim() ? `  ${line}` : ''))
+    .join('\n')
+    .trimEnd();
+  return `- ${subject}\n${indented}`;
+}
+
+function isRedundantSinglePrCommit(pr, commits) {
+  if (!pr || !commits || commits.length !== 1) return false;
+  const only = commits[0];
+  if (typeof only === 'string') {
+    const { subject, body } = splitCommitMessage(only);
+    return !body && subject.toLowerCase() === pr.title.trim().toLowerCase();
+  }
+  return !only.body && only.subject.trim().toLowerCase() === pr.title.trim().toLowerCase();
+}
+
+function buildSuggestedPrompt({ kind, pr, commits, commitMessages }) {
+  const sourceCommits = commits?.length ? commits : commitMessages || [];
+  const rawLines = sourceCommits.slice(0, 25).map(formatCommitForPrompt).filter(Boolean);
+  const commitLines = [];
+  let charBudget = 8000;
+  for (const line of rawLines) {
+    if (commitLines.length && charBudget - line.length < 0) break;
+    commitLines.push(line);
+    charBudget -= line.length + 1;
+  }
+
   if (kind === 'pr' && pr) {
     const parts = [`Implement the following change: ${pr.title}`];
     if (pr.description) {
       parts.push('', 'Requirements / PR description:', pr.description.slice(0, 6000));
+    }
+    if (commitLines.length && !isRedundantSinglePrCommit(pr, sourceCommits)) {
+      parts.push('', 'Commits:', ...commitLines);
     }
     parts.push(
       '',
@@ -1021,15 +1257,29 @@ function buildSuggestedPrompt({ kind, pr, commitMessages }) {
     );
     return parts.join('\n');
   }
-  const cleanCommits = (commitMessages || []).filter(Boolean).slice(0, 15);
-  const parts = cleanCommits.length
-    ? ['Implement the following changes:', '', ...cleanCommits.map((c) => `- ${c}`)]
+  const parts = commitLines.length
+    ? ['Implement the following changes:', '', ...commitLines]
     : ['Implement the requested feature/fix.'];
   parts.push(
     '',
     'Follow the repository conventions and ensure all tests and checks pass. Do not skip or weaken existing tests.'
   );
   return parts.join('\n');
+}
+
+function parseGitLogRecords(logOut) {
+  return String(logOut ?? '')
+    .split('\x1e')
+    .map((rec) => {
+      const [sha = '', fullSha = '', subject = '', ...bodyParts] = rec.split('\x1f');
+      return {
+        sha: sha.trim(),
+        fullSha: fullSha.trim(),
+        subject: subject.trim(),
+        body: bodyParts.join('\x1f').replace(/\r\n/g, '\n').trim()
+      };
+    })
+    .filter((c) => c.subject);
 }
 
 export async function inspectTarget(
@@ -1041,6 +1291,7 @@ export async function inspectTarget(
   const scriptsInfo = await detectRepoScripts(scm.repo);
 
   let pr = null;
+  let prCommits = null;
   let sourceBranch = '';
   let targetBranch = baseBranch || scm.defaultBranch;
   let sourceSha = null;
@@ -1064,18 +1315,23 @@ export async function inspectTarget(
           'view',
           cleanId,
           '--json',
-          'number,title,body,state,author,headRefName,baseRefName,headRefOid,baseRefOid,createdAt,url,isDraft'
+          'number,title,body,state,author,headRefName,baseRefName,headRefOid,baseRefOid,createdAt,url,isDraft,commits'
         ],
         { cwd: scm.repo, timeoutMs: 25000 }
       );
       pr = normalizeGithubPr(JSON.parse(stdout));
+      if (Array.isArray(pr.commits)) prCommits = pr.commits;
     } else {
       throw new Error('PR inspection requires a GitHub or Azure DevOps remote');
     }
 
     sourceBranch = pr.sourceBranch;
     targetBranch = baseBranch || pr.targetBranch || scm.defaultBranch;
-    const fetched = await fetchPrRefIfNeeded(scm.repo, scm.provider, pr, bins.git);
+    const [azCommits, fetched] = await Promise.all([
+      scm.provider === 'azdo' ? fetchAzdoPrCommits(scm, pr, bins.az) : null,
+      fetchPrRefIfNeeded(scm.repo, scm.provider, pr, bins.git)
+    ]);
+    if (azCommits) prCommits = azCommits;
     sourceSha = fetched.sourceSha;
     targetRefSha = fetched.targetRefSha;
     if (!sourceSha) {
@@ -1095,11 +1351,7 @@ export async function inspectTarget(
       bins.git
     );
     if (!sourceSha) throw new Error(`Cannot resolve branch "${sourceBranch}"`);
-    targetRefSha = await resolveCommitRef(
-      scm.repo,
-      [targetBranch, `origin/${targetBranch}`],
-      bins.git
-    );
+    targetRefSha = await resolveFreshestTargetRef(scm.repo, targetBranch, sourceSha, bins.git);
     if (!targetRefSha) throw new Error(`Cannot resolve base branch "${targetBranch}"`);
   }
 
@@ -1117,40 +1369,55 @@ export async function inspectTarget(
     baseSha = targetRefSha;
   }
 
-  const [{ stdout: numstat }, { stdout: deletedOut }, { stdout: patch }, { stdout: logOut }] =
-    await Promise.all([
-      runCmd(bins.git, [
-        '-C',
-        scm.repo,
-        'diff',
-        '--numstat',
-        '--no-renames',
-        '-z',
-        baseSha,
-        sourceSha
-      ]),
-      runCmd(bins.git, [
-        '-C',
-        scm.repo,
-        'diff',
-        '--diff-filter=D',
-        '--name-only',
-        '--no-renames',
-        '-z',
-        baseSha,
-        sourceSha
-      ]),
-      runCmd(bins.git, ['-C', scm.repo, 'diff', baseSha, sourceSha]),
-      runCmd(bins.git, [
-        '-C',
-        scm.repo,
-        'log',
-        '--format=%s',
-        `${baseSha}..${sourceSha}`,
-        '-n',
-        '25'
-      ]).catch(() => ({ stdout: '' }))
-    ]);
+  const [
+    { stdout: numstat },
+    { stdout: deletedOut },
+    { stdout: patch },
+    { stdout: logOut },
+    { stdout: countOut }
+  ] = await Promise.all([
+    runCmd(bins.git, [
+      '-C',
+      scm.repo,
+      'diff',
+      '--numstat',
+      '--no-renames',
+      '-z',
+      baseSha,
+      sourceSha
+    ]),
+    runCmd(bins.git, [
+      '-C',
+      scm.repo,
+      'diff',
+      '--diff-filter=D',
+      '--name-only',
+      '--no-renames',
+      '-z',
+      baseSha,
+      sourceSha
+    ]),
+    runCmd(bins.git, ['-C', scm.repo, 'diff', baseSha, sourceSha]),
+    runCmd(bins.git, [
+      '-C',
+      scm.repo,
+      'log',
+      '--no-merges',
+      '--reverse',
+      '--format=%h%x1f%H%x1f%s%x1f%b%x1e',
+      `${baseSha}..${sourceSha}`,
+      '-n',
+      '25'
+    ]).catch(() => ({ stdout: '' })),
+    runCmd(bins.git, [
+      '-C',
+      scm.repo,
+      'rev-list',
+      '--count',
+      '--no-merges',
+      `${baseSha}..${sourceSha}`
+    ]).catch(() => ({ stdout: '' }))
+  ]);
 
   const changedFiles = [];
   let diffAdded = 0;
@@ -1170,21 +1437,75 @@ export async function inspectTarget(
   const testFiles = changedFiles.filter((f) => isTestFile(f) && !deletedSet.has(f));
   const deletedTestFiles = changedFiles.filter((f) => isTestFile(f) && deletedSet.has(f));
   const sourceFiles = changedFiles.filter((f) => !isTestFile(f));
-  const commitMessages = logOut
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+
+  let gitCommits = parseGitLogRecords(logOut);
+  let gitCount = Number(countOut.trim()) || gitCommits.length;
+  if (!gitCommits.length && changedFiles.length) {
+    const { stdout: mergeLogOut } = await runCmd(bins.git, [
+      '-C',
+      scm.repo,
+      'log',
+      '--reverse',
+      '--format=%h%x1f%H%x1f%s%x1f%b%x1e',
+      `${baseSha}..${sourceSha}`,
+      '-n',
+      '25'
+    ]).catch(() => ({ stdout: '' }));
+    gitCommits = parseGitLogRecords(mergeLogOut);
+    gitCount = gitCommits.length;
+  }
+
+  const gitBySha = new Map();
+  for (const c of gitCommits) {
+    if (c.fullSha) gitBySha.set(c.fullSha, c);
+    if (c.sha) gitBySha.set(c.sha, c);
+  }
+
+  let commits;
+  let commitCount;
+  if (prCommits?.length) {
+    commits = prCommits.map((c) => {
+      const local =
+        (c.fullSha && gitBySha.get(c.fullSha)) || (c.sha && gitBySha.get(c.sha)) || null;
+      if (local && (c.truncated || (!c.body && local.body))) {
+        return { sha: local.sha || c.sha, subject: local.subject, body: local.body };
+      }
+      return { sha: c.sha, subject: c.subject, body: c.body };
+    });
+    commitCount = commits.length;
+  } else {
+    commits = gitCommits.map(({ sha, subject, body }) => ({ sha, subject, body }));
+    commitCount = gitCount;
+  }
+
+  const commitMessages = commits.map((c) => (c.body ? `${c.subject}\n${c.body}` : c.subject));
 
   return {
     provider: scm.provider,
     repo: scm.repo,
     kind,
-    pr,
+    pr: pr
+      ? {
+          id: pr.id,
+          title: pr.title,
+          description: pr.description,
+          status: pr.status,
+          author: pr.author,
+          sourceBranch: pr.sourceBranch,
+          targetBranch: pr.targetBranch,
+          sourceSha: pr.sourceSha,
+          targetSha: pr.targetSha,
+          createdAt: pr.createdAt,
+          isDraft: pr.isDraft,
+          url: pr.url
+        }
+      : null,
     sourceBranch,
     targetBranch,
     baseSha,
     targetSha: sourceSha,
-    commitCount: commitMessages.length,
+    commitCount,
+    commits,
     commitMessages,
     changedFiles,
     testFiles,
@@ -1201,6 +1522,7 @@ export async function inspectTarget(
     suggestedPrompt: buildSuggestedPrompt({
       kind,
       pr,
+      commits,
       commitMessages
     }),
     packageManager: scriptsInfo.packageManager,

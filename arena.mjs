@@ -55,6 +55,39 @@ function parseJsonSafe(raw) {
   }
 }
 
+export function extractNdjsonAssistantCandidate(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  if (
+    obj.type === 'user.message' ||
+    obj.type === 'instruction.update' ||
+    obj.type === 'assistant.reasoning' ||
+    obj.type === 'user'
+  ) {
+    return null;
+  }
+  if (
+    obj.structured_output &&
+    typeof obj.structured_output === 'object' &&
+    !Array.isArray(obj.structured_output)
+  ) {
+    return obj.structured_output;
+  }
+  if (typeof obj.result === 'string' && obj.result && !obj.is_error) {
+    return obj.result;
+  }
+  if (obj.data?.content && (obj.type === 'assistant.message' || !obj.type)) {
+    return obj.data.content;
+  }
+  if (obj.item?.text && obj.item?.type !== 'reasoning') {
+    return obj.item.text;
+  }
+  if (Array.isArray(obj.message?.content)) {
+    const joined = obj.message.content.map((c) => c?.text || '').join('\n');
+    return joined || null;
+  }
+  return null;
+}
+
 export function extractJsonObject(rawText) {
   const text = String(rawText ?? '').trim();
   if (!text) return null;
@@ -81,15 +114,7 @@ export function extractJsonObject(rawText) {
   const lines = text.split(/\r?\n/).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
     const obj = parseJsonSafe(lines[i]);
-    if (!obj || typeof obj !== 'object') continue;
-    const candidate =
-      obj.structured_output ||
-      obj.result ||
-      obj.data?.content ||
-      obj.item?.text ||
-      (Array.isArray(obj.message?.content)
-        ? obj.message.content.map((c) => c?.text || '').join('\n')
-        : null);
+    const candidate = extractNdjsonAssistantCandidate(obj);
     if (candidate) {
       if (typeof candidate === 'object' && !Array.isArray(candidate)) return candidate;
       const found = extractJsonObject(String(candidate));
@@ -107,7 +132,14 @@ export function extractJsonObject(rawText) {
   const last = text.lastIndexOf('}');
   if (first !== -1 && last > first) {
     const parsed = parseJsonSafe(text.slice(first, last + 1));
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      !('type' in parsed && 'data' in parsed)
+    ) {
+      return parsed;
+    }
   }
   return null;
 }
@@ -288,7 +320,9 @@ export function buildSpecSynthesisPrompt({
     '',
     `Title: ${title || '(none)'}`,
     `Description: ${description || '(none)'}`,
-    commitMessages.length ? `Commits:\n${commitMessages.map((c) => `- ${c}`).join('\n')}` : '',
+    commitMessages.length
+      ? `Commits:\n${commitMessages.map((c) => `- ${String(c).replace(/\r?\n/g, '\n  ')}`).join('\n')}`
+      : '',
     '',
     'Reference diff (for extracting behavioral requirements only — do NOT leak implementation details):',
     capText(stripLockfileHunks(diffPatch), 24 * 1024)

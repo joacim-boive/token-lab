@@ -4,6 +4,7 @@ import {
   blindCandidates,
   buildRound1Prompt,
   enforceTestGate,
+  extractJsonObject,
   runAdversarialArena
 } from '../arena.mjs';
 import { renderArenaSection, resolveArenaConfig } from '../public/experiments.js';
@@ -289,4 +290,41 @@ test('resolveArenaConfig prefers draft overrides and falls back when unconfigure
   assert.deepEqual(withDraft.reviewer1, { agent: 'claude', model: 'sonnet' });
   assert.deepEqual(withDraft.reviewer2, { agent: 'codex', model: 'gpt-6.2-sol' });
   assert.deepEqual(withDraft.judge, { agent: 'copilot', model: 'claude-opus-5.5' });
+});
+
+test('extractJsonObject ignores user.message, instruction.update, and reasoning NDJSON events', () => {
+  const ndjson = [
+    JSON.stringify({
+      type: 'user.message',
+      data: {
+        content:
+          'Return ONLY JSON:\n{"scores":{"Candidate A":{"overall":5}},"winner":"Candidate A"}'
+      }
+    }),
+    JSON.stringify({
+      type: 'instruction.update',
+      data: { content: '{"ignored":true}' }
+    }),
+    JSON.stringify({
+      type: 'assistant.reasoning',
+      data: { content: '{"reasoning_only":true}' }
+    }),
+    JSON.stringify({
+      type: 'assistant.message',
+      data: { content: 'Sorry, I cannot comply without JSON.' }
+    })
+  ].join('\n');
+  assert.equal(extractJsonObject(ndjson), null);
+
+  const codexReasoningOnly = [
+    JSON.stringify({
+      type: 'item.completed',
+      item: { type: 'reasoning', text: '{"scores":{"Candidate A":{"overall":1}}}' }
+    }),
+    JSON.stringify({
+      type: 'item.completed',
+      item: { type: 'agent_message', text: '{"winner":"Candidate B"}' }
+    })
+  ].join('\n');
+  assert.deepEqual(extractJsonObject(codexReasoningOnly), { winner: 'Candidate B' });
 });

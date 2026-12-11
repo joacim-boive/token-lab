@@ -23,11 +23,16 @@ import {
   eventCost,
   sumEvents
 } from './public/analytics.js';
-import { buildSpecSynthesisPrompt, runAdversarialArena } from './arena.mjs';
+import {
+  buildSpecSynthesisPrompt,
+  extractNdjsonAssistantCandidate,
+  runAdversarialArena
+} from './arena.mjs';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_STORE_BYTES = 256 * 1024;
+const MAX_READONLY_STDOUT_BYTES = 16 * 1024 * 1024;
 const MAX_JUDGE_DIFF_BYTES = 48 * 1024;
 const MAX_JUDGE_VERIFY_BYTES = 8 * 1024;
 const HARNESS_START = '<!-- token-lab-harness:start -->';
@@ -195,6 +200,9 @@ CREATE TABLE IF NOT EXISTS repo_prefs(
   if (!expCols.has('concurrency')) {
     db.exec('ALTER TABLE experiments ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 3');
   }
+  if (!expCols.has('verify_retries')) {
+    db.exec('ALTER TABLE experiments ADD COLUMN verify_retries INTEGER NOT NULL DEFAULT 3');
+  }
 
   const runCols = new Set(
     db
@@ -215,6 +223,9 @@ CREATE TABLE IF NOT EXISTS repo_prefs(
   }
   if (!runCols.has('trace_json')) {
     db.exec('ALTER TABLE experiment_runs ADD COLUMN trace_json TEXT');
+  }
+  if (!runCols.has('verify_attempts')) {
+    db.exec('ALTER TABLE experiment_runs ADD COLUMN verify_attempts INTEGER NOT NULL DEFAULT 0');
   }
 }
 
@@ -304,12 +315,19 @@ export function lookupBranchHistory(db, repo, branch) {
   }
 }
 
+function clampVerifyRetries(value, fallback = 3) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(10, Math.max(0, Math.round(n))) : fallback;
+}
+
 function hydrateExperimentRow(row) {
   if (!row) return null;
   return {
     ...row,
     mode: row.mode || 'ab',
     concurrency: Math.min(8, Math.max(1, Math.round(Number(row.concurrency ?? 3) || 3))),
+    verify_retries: clampVerifyRetries(row.verify_retries, 3),
     keep_worktrees: Boolean(row.keep_worktrees),
     variants: parseJsonSafe(row.variants_json, []),
     judge: parseJsonSafe(row.judge_json, { enabled: false }),
@@ -352,7 +370,7 @@ function hydrateRunFull(row) {
   };
 }
 
-const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,human_score,human_notes,session_id,worktree_path,error,(length(diff_patch)>0) AS has_diff,(length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace`;
+const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,verify_attempts,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,human_score,human_notes,session_id,worktree_path,error,(length(diff_patch)>0) AS has_diff,(length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace`;
 
 export function listExperiments(db) {
   const exps = db
@@ -474,6 +492,7 @@ export function normalizeExperimentSpec(raw) {
 
   const repeats = Math.min(10, Math.max(1, Math.round(Number(raw.repeats ?? 1) || 1)));
   const concurrency = Math.min(8, Math.max(1, Math.round(Number(raw.concurrency ?? 3) || 3)));
+  const verifyRetries = clampVerifyRetries(raw.verifyRetries, 3);
   const timeoutSec = Math.min(
     3600,
     Math.max(15, Math.round(Number(raw.timeoutSec ?? 3600) || 3600))
@@ -559,6 +578,7 @@ export function normalizeExperimentSpec(raw) {
       .slice(0, 2000),
     repeats,
     concurrency,
+    verifyRetries,
     timeoutSec,
     keepWorktrees: Boolean(raw.keepWorktrees),
     variants,
@@ -898,8 +918,8 @@ export function createExperimentRecord(db, spec, baseSha) {
   delete storedSource.diffPatch;
 
   db.prepare(
-    `INSERT INTO experiments(id,name,mode,repo,base_ref,base_sha,prompt,setup_cmd,verify_cmd,repeats,concurrency,timeout_sec,keep_worktrees,variants_json,judge_json,source_json,arena_config_json,status,error,created_at,finished_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`
+    `INSERT INTO experiments(id,name,mode,repo,base_ref,base_sha,prompt,setup_cmd,verify_cmd,repeats,concurrency,verify_retries,timeout_sec,keep_worktrees,variants_json,judge_json,source_json,arena_config_json,status,error,created_at,finished_at)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`
   ).run(
     id,
     spec.name,
@@ -912,6 +932,7 @@ export function createExperimentRecord(db, spec, baseSha) {
     spec.verifyCmd,
     spec.repeats,
     spec.concurrency ?? 3,
+    clampVerifyRetries(spec.verifyRetries, 3),
     spec.timeoutSec,
     spec.keepWorktrees ? 1 : 0,
     JSON.stringify(spec.variants),
@@ -960,6 +981,7 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
     spec.verifyCmd,
     spec.repeats,
     spec.concurrency ?? 3,
+    clampVerifyRetries(spec.verifyRetries, 3),
     spec.timeoutSec,
     spec.keepWorktrees ? 1 : 0,
     JSON.stringify(spec.variants),
@@ -975,7 +997,7 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
       db.prepare(
         `UPDATE experiments
          SET name=?, mode=?, repo=?, base_ref=?, base_sha=?, prompt=?, setup_cmd=?, verify_cmd=?,
-             repeats=?, concurrency=?, timeout_sec=?, keep_worktrees=?,
+             repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, keep_worktrees=?,
              variants_json=?, judge_json=?, source_json=?, arena_config_json=?,
              arena_result_json=NULL, status='queued', error='', finished_at=NULL
          WHERE id=?`
@@ -986,7 +1008,7 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
       db.prepare(
         `UPDATE experiments
          SET name=?, mode=?, repo=?, base_ref=?, base_sha=?, prompt=?, setup_cmd=?, verify_cmd=?,
-             repeats=?, concurrency=?, timeout_sec=?, keep_worktrees=?,
+             repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, keep_worktrees=?,
              variants_json=?, judge_json=?, source_json=?, arena_config_json=?
          WHERE id=?`
       ).run(...cols);
@@ -1047,7 +1069,16 @@ export function appendRepeatRound(db, experimentId) {
 export function spawnManaged(
   cmd,
   args,
-  { cwd, env, timeoutMs = 600000, signal, onLine, killGraceMs = 4000 } = {}
+  {
+    cwd,
+    env,
+    timeoutMs = 600000,
+    signal,
+    onLine,
+    killGraceMs = 4000,
+    maxStdoutBytes = MAX_STORE_BYTES,
+    maxStderrBytes = MAX_STORE_BYTES
+  } = {}
 ) {
   return new Promise((resolve, reject) => {
     const useGroup = process.platform !== 'win32';
@@ -1115,7 +1146,7 @@ export function spawnManaged(
     const feed = (chunk, stream) => {
       const text = chunk.toString('utf8');
       if (stream === 'stdout') {
-        if (stdoutBytes < MAX_STORE_BYTES) {
+        if (stdoutBytes < maxStdoutBytes) {
           stdout += text;
           stdoutBytes += chunk.length;
         }
@@ -1126,7 +1157,7 @@ export function spawnManaged(
           if (l && onLine) onLine(l, 'stdout');
         }
       } else {
-        if (stderrBytes < MAX_STORE_BYTES) {
+        if (stderrBytes < maxStderrBytes) {
           stderr += text;
           stderrBytes += chunk.length;
         }
@@ -1398,8 +1429,7 @@ export async function buildAgentInvocation(
       env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS = customInstrDir;
     }
     const args = [
-      '-p',
-      prompt,
+      `--prompt=${prompt}`,
       '--output-format',
       'json',
       '--usage-output-file',
@@ -1430,7 +1460,6 @@ export async function buildAgentInvocation(
     }
     const args = [
       '-p',
-      prompt,
       '--output-format',
       'stream-json',
       '--verbose',
@@ -1457,6 +1486,7 @@ export async function buildAgentInvocation(
     } else {
       args.push('--settings', '{"enableAllProjectMcpServers":true}');
     }
+    args.push('--', prompt);
     return { bin: bins.claude, args, env, usageFile: null, isolatedHome: null };
   }
 
@@ -1470,7 +1500,7 @@ export async function buildAgentInvocation(
   }
   if (variant.instructions === 'none') args.push('-c', 'project_doc_max_bytes=0');
   if (variant.mcp === 'off') args.push('-c', 'mcp_servers={}');
-  args.push(prompt);
+  args.push('--', prompt);
   return { bin: bins.codex, args, env, usageFile: null, isolatedHome: codexHome };
 }
 
@@ -1697,22 +1727,37 @@ async function listUntracked(wtDir, gitBin = 'git') {
   }
 }
 
-async function captureWorktreeDiff(wtDir, gitBin = 'git', ignoreUntracked = new Set()) {
+async function captureWorktreeDiff(
+  wtDir,
+  gitBin = 'git',
+  ignoreUntracked = new Set(),
+  excludePaths = null
+) {
   try {
     // Mark only agent-created untracked files with intent-to-add so setup_cmd artifacts stay out of the diff.
     const untracked = await listUntracked(wtDir, gitBin);
-    const agentNew = [...untracked].filter((f) => !ignoreUntracked.has(f));
+    const agentNew = [...untracked].filter(
+      (f) => !ignoreUntracked.has(f) && !(excludePaths && excludePaths.has(f))
+    );
     if (agentNew.length) {
       await execFileAsync(gitBin, ['-C', wtDir, 'add', '-N', '--', ...agentNew], {
         timeout: 10000
       });
     }
+    const pathspecArgs =
+      excludePaths && excludePaths.size
+        ? ['--', '.', ...[...excludePaths].map((p) => `:(exclude,literal)${p}`)]
+        : [];
     const [{ stdout: numstat }, { stdout: patch }] = await Promise.all([
-      execFileAsync(gitBin, ['-C', wtDir, 'diff', '--numstat', '--no-renames', '-z', 'HEAD'], {
-        timeout: 15000,
-        maxBuffer: 4 * 1024 * 1024
-      }),
-      execFileAsync(gitBin, ['-C', wtDir, 'diff', 'HEAD'], {
+      execFileAsync(
+        gitBin,
+        ['-C', wtDir, 'diff', '--numstat', '--no-renames', '-z', 'HEAD', ...pathspecArgs],
+        {
+          timeout: 15000,
+          maxBuffer: 4 * 1024 * 1024
+        }
+      ),
+      execFileAsync(gitBin, ['-C', wtDir, 'diff', 'HEAD', ...pathspecArgs], {
         timeout: 15000,
         maxBuffer: 8 * 1024 * 1024
       }).catch((e) => ({ stdout: typeof e?.stdout === 'string' ? e.stdout : '' }))
@@ -2422,15 +2467,7 @@ export function parseJudgeResponse(rawText) {
     const lines = text.split(/\r?\n/).filter(Boolean);
     for (let i = lines.length - 1; i >= 0; i--) {
       const obj = parseJsonSafe(lines[i], null);
-      if (!obj) continue;
-      const candidate =
-        obj.structured_output ||
-        obj.result ||
-        obj.data?.content ||
-        obj.item?.text ||
-        (Array.isArray(obj.message?.content)
-          ? obj.message.content.map((c) => c?.text || '').join('\n')
-          : null);
+      const candidate = extractNdjsonAssistantCandidate(obj);
       if (candidate) {
         parsed =
           typeof candidate === 'object' ? tryParse(JSON.stringify(candidate)) : tryParse(candidate);
@@ -2518,7 +2555,6 @@ export async function runReadOnlyPrompt(
       bin = resolvedBins.claude;
       args = [
         '-p',
-        prompt,
         '--output-format',
         'json',
         '--tools',
@@ -2531,6 +2567,7 @@ export async function runReadOnlyPrompt(
       ];
       if (jsonSchema) args.push('--json-schema', jsonSchema);
       if (effectiveModel) args.push('--model', effectiveModel);
+      args.push('--', prompt);
     } else if (agent === 'codex') {
       bin = resolvedBins.codex;
       env.CODEX_HOME = await prepareIsolatedCodexHome(tmp);
@@ -2545,17 +2582,20 @@ export async function runReadOnlyPrompt(
         'mcp_servers={}'
       ];
       if (effectiveModel) args.push('-m', effectiveModel);
-      args.push(prompt);
+      args.push('--', prompt);
     } else {
       bin = resolvedBins.copilot;
       env.COPILOT_HOME = await prepareIsolatedCopilotHome(tmp, 'off');
       env.COPILOT_AUTO_UPDATE = 'false';
       usageFile = path.join(tmp, 'ro-usage.json');
       args = [
-        '-p',
-        prompt,
+        `--prompt=${prompt}`,
         '--output-format',
         'json',
+        '--stream',
+        'off',
+        '--available-tools',
+        '',
         '--usage-output-file',
         usageFile,
         '--no-custom-instructions',
@@ -2572,7 +2612,8 @@ export async function runReadOnlyPrompt(
       env,
       timeoutMs,
       signal,
-      killGraceMs
+      killGraceMs,
+      maxStdoutBytes: MAX_READONLY_STDOUT_BYTES
     });
     if (res.aborted) throw new Error('Cancelled');
     if (res.timedOut) throw new Error('Timed out');
@@ -2621,15 +2662,8 @@ export async function synthesizeBlindSpec(
   const lines = text.split(/\r?\n/).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
     const obj = parseJsonSafe(lines[i], null);
-    if (!obj || typeof obj !== 'object') continue;
-    const candidate =
-      (typeof obj.result === 'string' && obj.result) ||
-      obj.data?.content ||
-      obj.item?.text ||
-      (Array.isArray(obj.message?.content)
-        ? obj.message.content.map((c) => c?.text || '').join('\n')
-        : '');
-    if (candidate) {
+    const candidate = extractNdjsonAssistantCandidate(obj);
+    if (typeof candidate === 'string' && candidate.trim()) {
       text = candidate.trim();
       break;
     }
@@ -2775,6 +2809,41 @@ function buildTddPrompt(basePrompt, { testFiles = [], verifyCmd = '' } = {}) {
   lines.push(
     'Implement the production code so all tests pass. Do NOT modify, weaken, or delete the target test files (they will be restored before final verification).'
   );
+  return lines.join('\n');
+}
+
+function buildVerifyRetryPrompt(
+  basePrompt,
+  {
+    verifyCmd = '',
+    verifyExitCode = 1,
+    verifyOutput = '',
+    attempt = 2,
+    maxRetries = 3,
+    tddTestFiles = []
+  } = {}
+) {
+  const retryNum = Math.max(1, attempt - 1);
+  const lines = [
+    `The previous attempt in this worktree failed verification (retry ${retryNum}/${maxRetries}).`,
+    '',
+    `Verification command: ${verifyCmd}`,
+    `Exit code: ${verifyExitCode}`,
+    'Failure output (tail):',
+    '```',
+    capTail(verifyOutput || '(empty)', 12000),
+    '```',
+    '',
+    'Your previous edits are already in the working tree. Diagnose the failing tests/errors above and fix the implementation so the verification command passes.'
+  ];
+  if (tddTestFiles.length) {
+    const shown = tddTestFiles.slice(0, 20).join(', ');
+    const more = tddTestFiles.length > 20 ? ` (+${tddTestFiles.length - 20} more)` : '';
+    lines.push(
+      `Do NOT modify, weaken, or delete the target PR test files (they are restored before verification): ${shown}${more}`
+    );
+  }
+  lines.push('', 'Original task:', basePrompt);
   return lines.join('\n');
 }
 
@@ -2942,6 +3011,16 @@ export function createExperimentRunner(
       setupUntracked: new Set(),
       harnessRecords: [],
       counters: {
+        turns: 0,
+        toolCalls: 0,
+        input: 0,
+        cached: 0,
+        output: 0,
+        reasoning: 0,
+        total: 0,
+        estCostUsd: 0
+      },
+      priorCounters: {
         turns: 0,
         toolCalls: 0,
         input: 0,
@@ -3154,12 +3233,13 @@ export function createExperimentRunner(
         }
 
         if (updated && !live.destroyed && !live.sawStdoutUsage) {
-          live.counters.input = live.usageTail.input;
-          live.counters.cached = live.usageTail.cached;
-          live.counters.output = live.usageTail.output;
-          live.counters.reasoning = live.usageTail.reasoning;
-          live.counters.total = live.usageTail.input + live.usageTail.output;
-          live.counters.estCostUsd = live.usageTail.cost;
+          const base = live.priorCounters;
+          live.counters.input = base.input + live.usageTail.input;
+          live.counters.cached = base.cached + live.usageTail.cached;
+          live.counters.output = base.output + live.usageTail.output;
+          live.counters.reasoning = base.reasoning + live.usageTail.reasoning;
+          live.counters.total = live.counters.input + live.counters.output;
+          live.counters.estCostUsd = base.estCostUsd + live.usageTail.cost;
           if (live.usageTail.model) live.model = live.usageTail.model;
           scheduleFlush();
         }
@@ -3231,15 +3311,17 @@ export function createExperimentRunner(
       }
       if (parsed.usageTotal) {
         const u = parsed.usageTotal;
+        const base = live.priorCounters;
         live.sawStdoutUsage = true;
-        live.counters.input = u.input;
-        live.counters.cached = u.cached;
-        live.counters.output = u.output;
-        live.counters.reasoning = u.reasoning;
-        live.counters.total = u.input + u.output;
-        if (u.turns) live.counters.turns = u.turns;
+        live.counters.input = base.input + u.input;
+        live.counters.cached = base.cached + u.cached;
+        live.counters.output = base.output + u.output;
+        live.counters.reasoning = base.reasoning + u.reasoning;
+        live.counters.total = live.counters.input + live.counters.output;
+        if (u.turns) live.counters.turns = base.turns + u.turns;
         live.counters.estCostUsd =
-          u.nativeCost !== null && u.nativeCost !== undefined
+          base.estCostUsd +
+          (u.nativeCost !== null && u.nativeCost !== undefined
             ? u.nativeCost
             : eventCost({
                 model: live.model || u.model || 'unknown',
@@ -3247,7 +3329,7 @@ export function createExperimentRunner(
                 cached: u.cached,
                 output: u.output,
                 reasoning: u.reasoning
-              }).cost;
+              }).cost);
       }
 
       let sawFileMutation = false;
@@ -3342,11 +3424,36 @@ export function createExperimentRunner(
       liveRuns.delete(runRow.id);
     };
 
+    const beginAttempt = (baseCounters) => {
+      live.priorCounters = {
+        turns: baseCounters.turns || 0,
+        toolCalls: baseCounters.toolCalls || 0,
+        input: baseCounters.input || 0,
+        cached: baseCounters.cached || 0,
+        output: baseCounters.output || 0,
+        reasoning: baseCounters.reasoning || 0,
+        total: baseCounters.total || 0,
+        estCostUsd: baseCounters.estCostUsd || 0
+      };
+      live.sawStdoutUsage = false;
+      live.sessionId = null;
+      live.usageTail = {
+        files: new Map(),
+        input: 0,
+        cached: 0,
+        output: 0,
+        reasoning: 0,
+        cost: 0,
+        model: ''
+      };
+    };
+
     return {
       live,
       pushEvent,
       setPhase,
       ingestAgentLine,
+      beginAttempt,
       flush,
       refreshFileStatsNow,
       refreshUsageNow,
@@ -3464,19 +3571,8 @@ export function createExperimentRunner(
         : new Set();
       tracker.live.setupUntracked = setupUntracked;
 
-      const applied = await applyVariantHarness(
-        wtDir,
-        runTmp,
-        variant,
-        bins,
-        abortController.signal
-      );
-      harnessRecords = applied.harnessRecords;
-      tracker.live.harnessRecords = harnessRecords;
-      tracker.live.worktreeReady = true;
-
       const preOverlayApplied = preOverlayRes.checkedOut > 0 || preOverlayRes.removed > 0;
-      const agentPrompt =
+      const initialPrompt =
         prTestsMode === 'tdd' && preOverlayApplied
           ? buildTddPrompt(experiment.prompt, {
               testFiles: preOverlayRes.checkedOutFiles,
@@ -3484,161 +3580,231 @@ export function createExperimentRunner(
             })
           : experiment.prompt;
 
-      const inv = await buildAgentInvocation(variant, agentPrompt, {
-        wtDir,
-        runTmp,
-        customInstrDir: applied.customInstrDir,
-        bins
-      });
+      const maxVerifyRetries = experiment.verify_cmd
+        ? clampVerifyRetries(experiment.verify_retries, 3)
+        : 0;
+      const maxAttempts = 1 + maxVerifyRetries;
+      const deadlineMs = Date.now() + experiment.timeout_sec * 1000;
+      const afterOverlayExcludes = new Set([...overlayTests, ...overlayDeleted]);
 
-      const stdoutLines = [];
+      let durationMs = 0;
       let firstTokenMs = null;
-      const t0 = performance.now();
-      tracker.startUsagePolling(inv.isolatedHome);
-      tracker.setPhase(
-        'agent',
-        `Started ${variant.agent}${variant.model ? ` (${variant.model})` : ''}`
-      );
-
-      const agentRes = await spawnManaged(inv.bin, inv.args, {
-        cwd: wtDir,
-        env: inv.env,
-        timeoutMs: experiment.timeout_sec * 1000,
-        signal: abortController.signal,
-        killGraceMs,
-        onLine: (line, stream) => {
-          if (stream === 'stdout') {
-            stdoutLines.push(line);
-            if (firstTokenMs === null && isFirstAssistantEvent(variant.agent, line)) {
-              firstTokenMs = Math.round(performance.now() - t0);
-            }
-          }
-          tracker.ingestAgentLine(line, stream);
-          const now = Date.now();
-          if (now - lastEmit >= 750) {
-            lastEmit = now;
-            emit({
-              kind: 'run_progress',
-              experimentId: experiment.id,
-              runId: runRow.id,
-              phase: 'agent',
-              elapsedMs: Math.round(performance.now() - t0),
-              tail: tracker.live.latestSummary || line.slice(0, 180)
-            });
-          }
-        }
-      });
-
-      const durationMs = Math.round(performance.now() - t0);
-      tracker.stopUsagePolling();
-      await tracker.refreshUsageNow();
-
-      let telemetry = extractTelemetryFromLines(variant.agent, stdoutLines, variant.model);
-      if (!telemetry.total) {
-        const fb = await readUsageFallback(variant.agent, {
-          usageFile: inv.usageFile,
-          isolatedHome: inv.isolatedHome,
-          modelHint: variant.model
-        });
-        if (fb) {
-          telemetry = {
-            ...fb,
-            turns: fb.turns || telemetry.turns,
-            toolCalls: fb.toolCalls || telemetry.toolCalls,
-            sessionId: fb.sessionId || telemetry.sessionId
-          };
-        }
-      }
-      if (telemetry.total > 0) {
-        tracker.live.counters.input = telemetry.input;
-        tracker.live.counters.cached = telemetry.cached;
-        tracker.live.counters.output = telemetry.output;
-        tracker.live.counters.reasoning = telemetry.reasoning;
-        tracker.live.counters.total = telemetry.total;
-        tracker.live.counters.estCostUsd = telemetry.estCostUsd;
-        if (telemetry.turns) tracker.live.counters.turns = telemetry.turns;
-        if (telemetry.toolCalls) tracker.live.counters.toolCalls = telemetry.toolCalls;
-        tracker.flush(false);
-      }
-
-      const rtkStats = variant.rtk !== 'off' ? await captureRtkStats(wtDir, bins.rtk) : null;
-
-      await restoreHarnessFiles(wtDir, harnessRecords);
-      tracker.live.harnessRecords = [];
-      const diff = await captureWorktreeDiff(wtDir, bins.git, setupUntracked);
-      tracker.live.diffStats = { files: diff.files, added: diff.added, deleted: diff.deleted };
-      let refChangedFiles = experiment.source?.changedFiles || [];
-      if (prTestsMode === 'tdd' && preOverlayApplied && refChangedFiles.length) {
-        const preloadedSet = new Set([...overlayTests, ...overlayDeleted]);
-        const nonTestRef = refChangedFiles.filter((f) => !preloadedSet.has(f));
-        if (nonTestRef.length) refChangedFiles = nonTestRef;
-      }
-      const diffOverlapPct =
-        experiment.mode === 'replay' && refChangedFiles.length
-          ? computeFileOverlapPct(diff.changedFiles, refChangedFiles)
-          : null;
-
+      const telemetry = {
+        input: 0,
+        cached: 0,
+        output: 0,
+        reasoning: 0,
+        total: 0,
+        estCostUsd: 0,
+        turns: 0,
+        toolCalls: 0,
+        sessionId: null
+      };
+      let rtkStats = null;
+      let diff = { files: 0, added: 0, deleted: 0, changedFiles: [], patch: '' };
       let testOverlayApplied = preOverlayApplied ? 1 : 0;
-      if (
-        (prTestsMode === 'tdd' || prTestsMode === 'after') &&
-        !agentRes.aborted &&
-        !agentRes.timedOut &&
-        agentRes.exitCode === 0
-      ) {
-        const verb = prTestsMode === 'tdd' ? 'Restoring' : 'Overlaying';
-        tracker.setPhase(
-          'verify',
-          `${verb} ${overlayTests.length + overlayDeleted.length} PR test file(s)…`
-        );
-        emit({
-          kind: 'run_progress',
-          experimentId: experiment.id,
-          runId: runRow.id,
-          phase: 'verify',
-          elapsedMs: durationMs,
-          tail: `${verb} ${overlayTests.length + overlayDeleted.length} PR test file(s) before verify…`
-        });
-        const overlayRes = await overlayPrTestFiles(wtDir, {
-          repoDir: experiment.repo,
-          baseSha: experiment.base_sha,
-          targetSha: experiment.source.targetSha,
-          testFiles: overlayTests,
-          deletedTestFiles: overlayDeleted,
-          gitBin: bins.git
-        });
-        if (overlayRes.checkedOut > 0 || overlayRes.removed > 0) testOverlayApplied = 1;
-      }
-
+      let afterOverlayApplied = false;
       let verifyExitCode = null;
       let verifyDurationMs = null;
       let verifyOutput = '';
-      if (
-        experiment.verify_cmd &&
-        !agentRes.aborted &&
-        !agentRes.timedOut &&
-        agentRes.exitCode === 0
-      ) {
-        const runVerify = async () => {
-          if (abortController.signal.aborted) return;
-          tracker.setPhase('verify', `Verifying: ${experiment.verify_cmd}`);
+      let verifyAttempts = 0;
+      let agentRes = { exitCode: 0, stdout: '', stderr: '', timedOut: false, aborted: false };
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          agentRes = { exitCode: null, stdout: '', stderr: '', timedOut: true, aborted: false };
+          break;
+        }
+
+        const attemptTmp = attempt === 1 ? runTmp : path.join(runTmp, `retry-${attempt - 1}`);
+        if (attempt > 1) {
+          await mkdir(attemptTmp, { recursive: true });
+          tracker.beginAttempt(telemetry);
+        }
+
+        const applied = await applyVariantHarness(
+          wtDir,
+          attemptTmp,
+          variant,
+          bins,
+          abortController.signal
+        );
+        harnessRecords = applied.harnessRecords;
+        tracker.live.harnessRecords = harnessRecords;
+        tracker.live.worktreeReady = true;
+
+        const agentPrompt =
+          attempt === 1
+            ? initialPrompt
+            : buildVerifyRetryPrompt(experiment.prompt, {
+                verifyCmd: experiment.verify_cmd,
+                verifyExitCode,
+                verifyOutput,
+                attempt,
+                maxRetries: maxVerifyRetries,
+                tddTestFiles:
+                  prTestsMode === 'tdd' && preOverlayApplied ? preOverlayRes.checkedOutFiles : []
+              });
+
+        const inv = await buildAgentInvocation(variant, agentPrompt, {
+          wtDir,
+          runTmp: attemptTmp,
+          customInstrDir: applied.customInstrDir,
+          bins
+        });
+
+        const stdoutLines = [];
+        const t0 = performance.now();
+        tracker.startUsagePolling(inv.isolatedHome);
+        tracker.setPhase(
+          'agent',
+          attempt === 1
+            ? `Started ${variant.agent}${variant.model ? ` (${variant.model})` : ''}`
+            : `Retry ${attempt - 1}/${maxVerifyRetries}: fixing failing tests (${variant.agent}${variant.model ? ` · ${variant.model}` : ''})`
+        );
+
+        agentRes = await spawnManaged(inv.bin, inv.args, {
+          cwd: wtDir,
+          env: inv.env,
+          timeoutMs: remainingMs,
+          signal: abortController.signal,
+          killGraceMs,
+          onLine: (line, stream) => {
+            if (stream === 'stdout') {
+              stdoutLines.push(line);
+              if (firstTokenMs === null && isFirstAssistantEvent(variant.agent, line)) {
+                firstTokenMs = Math.round(performance.now() - t0);
+              }
+            }
+            tracker.ingestAgentLine(line, stream);
+            const now = Date.now();
+            if (now - lastEmit >= 750) {
+              lastEmit = now;
+              emit({
+                kind: 'run_progress',
+                experimentId: experiment.id,
+                runId: runRow.id,
+                phase: 'agent',
+                elapsedMs: durationMs + Math.round(performance.now() - t0),
+                tail: tracker.live.latestSummary || line.slice(0, 180)
+              });
+            }
+          }
+        });
+
+        durationMs += Math.round(performance.now() - t0);
+        tracker.stopUsagePolling();
+        await tracker.refreshUsageNow();
+
+        let attemptTel = extractTelemetryFromLines(variant.agent, stdoutLines, variant.model);
+        if (!attemptTel.total) {
+          const fb = await readUsageFallback(variant.agent, {
+            usageFile: inv.usageFile,
+            isolatedHome: inv.isolatedHome,
+            modelHint: variant.model
+          });
+          if (fb) {
+            attemptTel = {
+              ...fb,
+              turns: fb.turns || attemptTel.turns,
+              toolCalls: fb.toolCalls || attemptTel.toolCalls,
+              sessionId: fb.sessionId || attemptTel.sessionId
+            };
+          }
+        }
+        telemetry.input += attemptTel.input;
+        telemetry.cached += attemptTel.cached;
+        telemetry.output += attemptTel.output;
+        telemetry.reasoning += attemptTel.reasoning;
+        telemetry.total += attemptTel.total;
+        telemetry.estCostUsd += attemptTel.estCostUsd;
+        telemetry.turns += attemptTel.turns;
+        telemetry.toolCalls += attemptTel.toolCalls;
+        if (attemptTel.sessionId) telemetry.sessionId = attemptTel.sessionId;
+
+        if (telemetry.total > 0) {
+          tracker.live.counters.input = telemetry.input;
+          tracker.live.counters.cached = telemetry.cached;
+          tracker.live.counters.output = telemetry.output;
+          tracker.live.counters.reasoning = telemetry.reasoning;
+          tracker.live.counters.total = telemetry.total;
+          tracker.live.counters.estCostUsd = telemetry.estCostUsd;
+          if (telemetry.turns) tracker.live.counters.turns = telemetry.turns;
+          if (telemetry.toolCalls) tracker.live.counters.toolCalls = telemetry.toolCalls;
+          tracker.flush(false);
+        }
+
+        if (variant.rtk !== 'off') {
+          rtkStats = await captureRtkStats(wtDir, bins.rtk);
+        }
+
+        await restoreHarnessFiles(wtDir, harnessRecords);
+        harnessRecords = [];
+        tracker.live.harnessRecords = [];
+        diff = await captureWorktreeDiff(
+          wtDir,
+          bins.git,
+          setupUntracked,
+          afterOverlayApplied ? afterOverlayExcludes : null
+        );
+        tracker.live.diffStats = { files: diff.files, added: diff.added, deleted: diff.deleted };
+
+        if (agentRes.aborted || agentRes.timedOut || agentRes.exitCode !== 0) break;
+
+        if (prTestsMode === 'tdd' || prTestsMode === 'after') {
+          const verb = prTestsMode === 'tdd' || afterOverlayApplied ? 'Restoring' : 'Overlaying';
+          tracker.setPhase(
+            'verify',
+            `${verb} ${overlayTests.length + overlayDeleted.length} PR test file(s)…`
+          );
           emit({
             kind: 'run_progress',
             experimentId: experiment.id,
             runId: runRow.id,
             phase: 'verify',
             elapsedMs: durationMs,
-            tail: `Verifying: ${experiment.verify_cmd}`
+            tail: `${verb} ${overlayTests.length + overlayDeleted.length} PR test file(s) before verify…`
+          });
+          const overlayRes = await overlayPrTestFiles(wtDir, {
+            repoDir: experiment.repo,
+            baseSha: experiment.base_sha,
+            targetSha: experiment.source.targetSha,
+            testFiles: overlayTests,
+            deletedTestFiles: overlayDeleted,
+            gitBin: bins.git
+          });
+          if (overlayRes.checkedOut > 0 || overlayRes.removed > 0) {
+            testOverlayApplied = 1;
+            if (prTestsMode === 'after') afterOverlayApplied = true;
+          }
+        }
+
+        if (!experiment.verify_cmd) break;
+
+        const attemptTag = maxAttempts > 1 ? ` (attempt ${attempt}/${maxAttempts})` : '';
+        const runVerify = async () => {
+          if (abortController.signal.aborted) return;
+          tracker.setPhase('verify', `Verifying${attemptTag}: ${experiment.verify_cmd}`);
+          emit({
+            kind: 'run_progress',
+            experimentId: experiment.id,
+            runId: runRow.id,
+            phase: 'verify',
+            elapsedMs: durationMs,
+            tail: `Verifying${attemptTag}: ${experiment.verify_cmd}`
           });
           const vt0 = performance.now();
           const vRes = await spawnManaged('sh', ['-c', experiment.verify_cmd], {
             cwd: wtDir,
             env: process.env,
-            timeoutMs: Math.min(experiment.timeout_sec * 1000, 300000),
+            timeoutMs: Math.min(Math.max(1000, deadlineMs - Date.now()), 300000),
             signal: abortController.signal,
             killGraceMs
           });
           verifyDurationMs = Math.round(performance.now() - vt0);
           verifyExitCode = vRes.timedOut ? 124 : (vRes.exitCode ?? 1);
+          verifyAttempts++;
           verifyOutput = capTail(
             [vRes.stdout, vRes.stderr].filter(Boolean).join('\n').trim(),
             MAX_STORE_BYTES
@@ -3648,8 +3814,8 @@ export function createExperimentRunner(
             tool: 'verify',
             summary:
               verifyExitCode === 0
-                ? `Verify passed (${verifyDurationMs}ms)`
-                : `Verify failed (exit ${verifyExitCode})`,
+                ? `Verify passed${attemptTag} (${verifyDurationMs}ms)`
+                : `Verify failed${attemptTag} (exit ${verifyExitCode})`,
             output: verifyOutput.slice(-1500),
             status: verifyExitCode === 0 ? 'ok' : 'error',
             durationMs: verifyDurationMs
@@ -3670,7 +3836,20 @@ export function createExperimentRunner(
         } else {
           await runVerify();
         }
+
+        if (verifyExitCode === 0 || abortController.signal.aborted) break;
       }
+
+      let refChangedFiles = experiment.source?.changedFiles || [];
+      if (prTestsMode === 'tdd' && preOverlayApplied && refChangedFiles.length) {
+        const preloadedSet = new Set([...overlayTests, ...overlayDeleted]);
+        const nonTestRef = refChangedFiles.filter((f) => !preloadedSet.has(f));
+        if (nonTestRef.length) refChangedFiles = nonTestRef;
+      }
+      const diffOverlapPct =
+        experiment.mode === 'replay' && refChangedFiles.length
+          ? computeFileOverlapPct(diff.changedFiles, refChangedFiles)
+          : null;
 
       const status = agentRes.aborted
         ? 'cancelled'
@@ -3698,7 +3877,7 @@ export function createExperimentRunner(
           status=?, finished_at=?, duration_ms=?, first_token_ms=?,
           input_tokens=?, cached_tokens=?, output_tokens=?, reasoning_tokens=?, total_tokens=?,
           est_cost_usd=?, turns=?, tool_calls=?, rtk_stats_json=?,
-          verify_exit_code=?, verify_duration_ms=?, verify_output=?,
+          verify_exit_code=?, verify_duration_ms=?, verify_attempts=?, verify_output=?,
           diff_files=?, diff_added=?, diff_deleted=?, diff_overlap_pct=?, test_overlay_applied=?, diff_patch=?,
           trace_json=?, session_id=?, worktree_path=?, error=?
          WHERE id=?`
@@ -3718,6 +3897,7 @@ export function createExperimentRunner(
         rtkStats ? JSON.stringify(rtkStats) : null,
         verifyExitCode,
         verifyDurationMs,
+        verifyAttempts,
         verifyOutput,
         diff.files,
         diff.added,

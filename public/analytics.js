@@ -1644,6 +1644,12 @@ export function assessArenaEligibility(runs, experiment = null) {
   };
 }
 
+export function calcTokPerSec(outputTokens, durationMs) {
+  if (!Number.isFinite(outputTokens) || outputTokens <= 0) return null;
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return null;
+  return outputTokens / (durationMs / 1000);
+}
+
 export function computeExperimentSummary(experiment, runs = []) {
   const configuredVariants = Array.isArray(experiment?.variants)
     ? experiment.variants
@@ -1729,8 +1735,8 @@ export function computeExperimentSummary(experiment, runs = []) {
         .map((r) => r.tool_calls)
         .filter((x) => Number.isFinite(x) && x >= 0);
       const tokPerSecs = completed
-        .filter((r) => Number.isFinite(r.duration_ms) && r.duration_ms > 0 && r.output_tokens > 0)
-        .map((r) => r.output_tokens / (r.duration_ms / 1000));
+        .map((r) => calcTokPerSec(r.output_tokens, r.duration_ms))
+        .filter((x) => x !== null);
       const diffFiles = completed
         .map((r) => r.diff_files)
         .filter((x) => Number.isFinite(x) && x >= 0);
@@ -1838,6 +1844,7 @@ export function computeExperimentSummary(experiment, runs = []) {
     const isRef = baseline && v.variantId === baseline.variantId;
     v.isEffectiveBaseline = Boolean(isRef);
     v.deltaDurationPct = isRef ? 0 : ratioDelta(v.medianDurationMs, baseline?.medianDurationMs);
+    v.deltaTokPerSecPct = isRef ? 0 : ratioDelta(v.medianTokPerSec, baseline?.medianTokPerSec);
     v.deltaTokensPct = isRef ? 0 : ratioDelta(v.medianTokens, baseline?.medianTokens);
     v.deltaTokensPerSuccessPct = isRef
       ? 0

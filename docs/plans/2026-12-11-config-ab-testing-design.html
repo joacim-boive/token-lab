@@ -1,0 +1,2734 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Token Lab — Config A/B Testing Interactive Spec</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0e11;
+        --bg-deep: #07090b;
+        --panel: #13181c;
+        --panel-2: #181f24;
+        --border: #252f36;
+        --border-hi: #34434e;
+        --muted: #8b9da6;
+        --text: #ebf1f2;
+        --accent: #8fe8ad;
+        --accent-dim: rgba(143, 232, 173, 0.12);
+        --accent-line: rgba(143, 232, 173, 0.38);
+        --blue: #7ab0e4;
+        --blue-dim: rgba(122, 176, 228, 0.13);
+        --cached: #49657b;
+        --purple: #bda2ea;
+        --purple-dim: rgba(189, 162, 234, 0.13);
+        --amber: #e7c079;
+        --amber-dim: rgba(231, 192, 121, 0.13);
+        --coral: #f39a85;
+        --coral-dim: rgba(243, 154, 133, 0.13);
+        --font-display: 'Avenir Next', 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+        --font-mono: 'SF Mono', 'JetBrains Mono', ui-monospace, 'Cascadia Mono', Menlo, monospace;
+        --radius-sm: 4px;
+        --radius-md: 7px;
+        --radius-lg: 10px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        color: var(--text);
+        font: 14px/1.55 var(--font-display);
+        background-color: var(--bg);
+        background-image:
+          radial-gradient(960px 440px at 12% -6%, rgba(143, 232, 173, 0.085), transparent 60%),
+          radial-gradient(780px 400px at 90% -4%, rgba(122, 176, 228, 0.075), transparent 58%),
+          radial-gradient(rgba(235, 241, 242, 0.045) 1px, transparent 1px);
+        background-size:
+          100% 100%,
+          100% 100%,
+          24px 24px;
+        min-height: 100vh;
+      }
+
+      /* Top Instrument Bar */
+      .topbar {
+        position: sticky;
+        top: 0;
+        z-index: 40;
+        backdrop-filter: blur(12px);
+        background: rgba(11, 14, 17, 0.86);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .topbar-inner {
+        max-width: 1360px;
+        margin: 0 auto;
+        padding: 10px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font: 600 12px/1 var(--font-mono);
+        letter-spacing: 0.9px;
+        text-transform: uppercase;
+        color: var(--text);
+      }
+
+      .brand-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--accent);
+        box-shadow: 0 0 10px rgba(143, 232, 173, 0.7);
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+
+      .nav-link {
+        text-decoration: none;
+        font: 500 11px/1 var(--font-mono);
+        color: var(--muted);
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        transition: all 0.16s ease;
+      }
+
+      .nav-link:hover {
+        color: var(--text);
+        background: var(--panel);
+        border-color: var(--border);
+      }
+
+      .nav-link.active {
+        color: var(--accent);
+        background: rgba(143, 232, 173, 0.09);
+        border-color: var(--accent-line);
+      }
+
+      .status-pill {
+        font: 600 10.5px/1 var(--font-mono);
+        letter-spacing: 0.7px;
+        text-transform: uppercase;
+        color: var(--accent);
+        background: rgba(143, 232, 173, 0.09);
+        border: 1px solid var(--accent-line);
+        padding: 6px 10px;
+        border-radius: 999px;
+      }
+
+      main {
+        max-width: 1360px;
+        margin: 0 auto;
+        padding: 32px 24px 80px;
+      }
+
+      /* Hero */
+      .hero {
+        display: grid;
+        grid-template-columns: 1.35fr 0.65fr;
+        gap: 24px;
+        align-items: end;
+        margin-bottom: 34px;
+        padding-bottom: 26px;
+        border-bottom: 1px solid var(--border);
+        animation: fadeUp 0.45s ease both;
+      }
+
+      .eyebrow {
+        font: 600 10.5px/1 var(--font-mono);
+        letter-spacing: 2.2px;
+        text-transform: uppercase;
+        color: var(--accent);
+        margin-bottom: 10px;
+      }
+
+      h1 {
+        font: 700 40px/1.04 var(--font-display);
+        letter-spacing: -1.6px;
+        margin: 0 0 12px;
+      }
+
+      h1 span {
+        color: var(--accent);
+      }
+
+      .hero-sub {
+        color: var(--muted);
+        font-size: 15px;
+        max-width: 68ch;
+        margin: 0;
+      }
+
+      .scope-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 10px;
+      }
+
+      .scope-kpi {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        padding: 12px 14px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+      }
+
+      .scope-kpi .k {
+        font: 500 10px/1.2 var(--font-mono);
+        text-transform: uppercase;
+        letter-spacing: 0.7px;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+
+      .scope-kpi .v {
+        font: 600 13.5px/1.25 var(--font-mono);
+        color: var(--text);
+      }
+
+      .scope-kpi .v.mint {
+        color: var(--accent);
+      }
+
+      /* Sections */
+      section {
+        margin-bottom: 42px;
+        scroll-margin-top: 72px;
+        animation: fadeUp 0.45s ease both;
+      }
+
+      .sec-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 14px;
+        flex-wrap: wrap;
+      }
+
+      .sec-title-group {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+      }
+
+      .sec-num {
+        font: 600 11px/1 var(--font-mono);
+        color: var(--accent);
+        letter-spacing: 1px;
+      }
+
+      h2 {
+        font: 600 20px/1.2 var(--font-display);
+        letter-spacing: -0.4px;
+        margin: 0;
+      }
+
+      .sec-note {
+        font: 500 11.5px/1.3 var(--font-mono);
+        color: var(--muted);
+      }
+
+      /* Panels & Wells */
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        padding: 18px 20px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+      }
+
+      .well {
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 14px 16px;
+      }
+
+      .grid-2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 16px;
+      }
+
+      .grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 14px;
+      }
+
+      .grid-arch {
+        display: grid;
+        grid-template-columns: 1.15fr 0.85fr;
+        gap: 16px;
+      }
+
+      /* Buttons & Controls */
+      .btn-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .mini-btn {
+        appearance: none;
+        font: 500 11px/1 var(--font-mono);
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--border-hi);
+        border-radius: 6px;
+        padding: 7px 11px;
+        cursor: pointer;
+        transition: all 0.14s ease;
+      }
+
+      .mini-btn:hover {
+        background: var(--panel-2);
+        border-color: #4a5e6d;
+      }
+
+      .mini-btn.active,
+      .mini-btn.accent {
+        background: rgba(143, 232, 173, 0.1);
+        border-color: var(--accent-line);
+        color: var(--accent);
+      }
+
+      .mini-btn.accent:hover {
+        background: rgba(143, 232, 173, 0.16);
+        border-color: var(--accent);
+      }
+
+      .seg {
+        display: inline-flex;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 3px;
+        gap: 2px;
+      }
+
+      .seg button {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        font: 500 11px/1 var(--font-mono);
+        padding: 6px 10px;
+        border-radius: 5px;
+        cursor: pointer;
+        transition: all 0.14s ease;
+      }
+
+      .seg button:hover {
+        color: var(--text);
+      }
+
+      .seg button.active {
+        background: var(--panel-2);
+        color: var(--accent);
+        border-color: rgba(143, 232, 173, 0.32);
+      }
+
+      /* Pills & Chips */
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font: 500 10.5px/1 var(--font-mono);
+        padding: 4px 8px;
+        border-radius: var(--radius-sm);
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--muted);
+        white-space: nowrap;
+      }
+
+      .pill.mint {
+        background: var(--accent-dim);
+        border-color: var(--accent-line);
+        color: var(--accent);
+      }
+      .pill.blue {
+        background: var(--blue-dim);
+        border-color: rgba(122, 176, 228, 0.35);
+        color: var(--blue);
+      }
+      .pill.amber {
+        background: var(--amber-dim);
+        border-color: rgba(231, 192, 121, 0.35);
+        color: var(--amber);
+      }
+      .pill.coral {
+        background: var(--coral-dim);
+        border-color: rgba(243, 154, 133, 0.35);
+        color: var(--coral);
+      }
+      .pill.purple {
+        background: var(--purple-dim);
+        border-color: rgba(189, 162, 234, 0.35);
+        color: var(--purple);
+      }
+
+      .mono {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .muted {
+        color: var(--muted);
+      }
+
+      .label-cap {
+        font: 600 10.5px/1.2 var(--font-mono);
+        text-transform: uppercase;
+        letter-spacing: 0.7px;
+        color: var(--muted);
+        margin-bottom: 8px;
+      }
+
+      pre.code {
+        margin: 0;
+        padding: 13px 15px;
+        background: var(--bg-deep);
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        font: 12px/1.55 var(--font-mono);
+        color: #d6e2e6;
+        overflow-x: auto;
+        white-space: pre;
+      }
+
+      .tok-k {
+        color: var(--blue);
+      }
+      .tok-s {
+        color: var(--accent);
+      }
+      .tok-n {
+        color: var(--amber);
+      }
+      .tok-c {
+        color: var(--muted);
+      }
+      .tok-w {
+        color: var(--coral);
+      }
+
+      /* Section 1: Architecture Map */
+      .arch-nodes {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 10px;
+      }
+
+      .arch-node {
+        text-align: left;
+        appearance: none;
+        width: 100%;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px 14px;
+        color: var(--text);
+        cursor: pointer;
+        transition: all 0.16s ease;
+        position: relative;
+      }
+
+      .arch-node:hover {
+        border-color: var(--border-hi);
+        background: var(--panel-2);
+      }
+
+      .arch-node.selected {
+        border-color: var(--accent-line);
+        background: rgba(143, 232, 173, 0.06);
+        box-shadow: 0 0 0 1px rgba(143, 232, 173, 0.18);
+      }
+
+      .arch-node.connected {
+        border-color: rgba(122, 176, 228, 0.45);
+        background: rgba(122, 176, 228, 0.05);
+      }
+
+      .arch-node-top {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 5px;
+      }
+
+      .arch-node-name {
+        font: 600 12.5px/1.2 var(--font-mono);
+        color: var(--text);
+      }
+
+      .arch-node-desc {
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.4;
+      }
+
+      .arch-detail-list {
+        margin: 10px 0 0;
+        padding-left: 16px;
+        color: var(--text);
+        font-size: 13px;
+      }
+
+      .arch-detail-list li {
+        margin-bottom: 6px;
+      }
+
+      .arch-detail-list code {
+        font: 11.5px/1 var(--font-mono);
+        color: var(--accent);
+        background: rgba(143, 232, 173, 0.08);
+        padding: 2px 5px;
+        border-radius: 4px;
+      }
+
+      /* Section 3: Isolation Pipeline */
+      .pipeline-steps {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 8px;
+        margin-bottom: 16px;
+      }
+
+      .pipe-step {
+        appearance: none;
+        text-align: left;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 10px 12px;
+        cursor: pointer;
+        color: var(--text);
+        transition: all 0.14s ease;
+      }
+
+      .pipe-step:hover {
+        border-color: var(--border-hi);
+      }
+
+      .pipe-step.active {
+        background: rgba(143, 232, 173, 0.09);
+        border-color: var(--accent-line);
+      }
+
+      .pipe-step .idx {
+        font: 600 10px/1 var(--font-mono);
+        color: var(--accent);
+        margin-bottom: 4px;
+      }
+
+      .pipe-step .ttl {
+        font: 600 12px/1.25 var(--font-display);
+        margin-bottom: 3px;
+      }
+
+      .pipe-step .sub {
+        font: 11px/1.3 var(--font-mono);
+        color: var(--muted);
+      }
+
+      .control-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+
+      .ctrl-box label {
+        display: block;
+        font: 500 10.5px/1.2 var(--font-mono);
+        text-transform: uppercase;
+        letter-spacing: 0.6px;
+        color: var(--muted);
+        margin-bottom: 5px;
+      }
+
+      .ctrl-box select,
+      .ctrl-box input[type='text'] {
+        width: 100%;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border-hi);
+        border-radius: 6px;
+        padding: 7px 10px;
+        font: 12px/1.2 var(--font-mono);
+      }
+
+      .check-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font: 12px/1.2 var(--font-mono);
+        color: var(--text);
+        cursor: pointer;
+        margin-top: 8px;
+      }
+
+      .check-row input {
+        accent-color: var(--accent);
+      }
+
+      /* Section 4: Tool Analytics & Judge */
+      .bar-stack {
+        display: flex;
+        height: 12px;
+        border-radius: 999px;
+        overflow: hidden;
+        background: var(--bg-deep);
+        border: 1px solid var(--border);
+        margin: 8px 0 10px;
+      }
+
+      .bar-seg {
+        height: 100%;
+        transition: width 0.25s ease;
+      }
+      .seg-read {
+        background: var(--blue);
+      }
+      .seg-search {
+        background: var(--cached);
+      }
+      .seg-edit {
+        background: var(--accent);
+      }
+      .seg-shell {
+        background: var(--amber);
+      }
+      .seg-skill {
+        background: var(--purple);
+      }
+      .seg-mcp {
+        background: #5bd0c8;
+      }
+
+      .legend-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        font: 11px/1 var(--font-mono);
+        color: var(--muted);
+      }
+
+      .legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .swatch {
+        width: 8px;
+        height: 8px;
+        border-radius: 2px;
+      }
+
+      .judge-bars {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+      }
+
+      .j-row {
+        display: grid;
+        grid-template-columns: 100px 1fr 38px;
+        align-items: center;
+        gap: 10px;
+        font: 11.5px/1 var(--font-mono);
+      }
+
+      .j-track {
+        height: 7px;
+        border-radius: 999px;
+        background: var(--bg-deep);
+        border: 1px solid var(--border);
+        overflow: hidden;
+      }
+
+      .j-fill {
+        height: 100%;
+        background: var(--accent);
+        border-radius: 999px;
+        transition: width 0.28s ease;
+      }
+
+      .blind-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font: 600 10.5px/1 var(--font-mono);
+        padding: 5px 9px;
+        border-radius: 5px;
+        background: rgba(143, 232, 173, 0.1);
+        border: 1px solid var(--accent-line);
+        color: var(--accent);
+      }
+
+      /* Section 5: Interactive UI Prototype */
+      .proto-shell {
+        background: var(--bg-deep);
+        border: 1px solid var(--border-hi);
+        border-radius: 12px;
+        overflow: hidden;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+      }
+
+      .proto-chrome {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 16px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--border);
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .chrome-dots {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .chrome-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 999px;
+        background: var(--border-hi);
+      }
+
+      .proto-body {
+        padding: 18px 20px;
+      }
+
+      .dirty-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+        padding: 11px 14px;
+        border-radius: 8px;
+        background: rgba(143, 232, 173, 0.08);
+        border: 1px solid var(--accent-line);
+        margin-bottom: 14px;
+      }
+
+      .dirty-banner-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        font-size: 12.5px;
+      }
+
+      .variant-card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px 14px;
+        margin-bottom: 10px;
+      }
+
+      .variant-card-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+      }
+
+      .variant-controls {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(110px, 1fr));
+        gap: 8px;
+      }
+
+      .variant-controls select {
+        width: 100%;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 8px;
+        font: 11px/1.2 var(--font-mono);
+      }
+
+      .details-drawer {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px dashed var(--border);
+      }
+
+      .chip-picker {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 6px;
+      }
+
+      .pick-chip {
+        appearance: none;
+        font: 500 11px/1 var(--font-mono);
+        padding: 6px 9px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--muted);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition: all 0.14s ease;
+      }
+
+      .pick-chip:hover {
+        border-color: var(--border-hi);
+        color: var(--text);
+      }
+
+      .pick-chip.on {
+        background: var(--accent-dim);
+        border-color: var(--accent-line);
+        color: var(--accent);
+      }
+
+      .pick-chip .tag {
+        font-size: 9.5px;
+        text-transform: uppercase;
+        opacity: 0.8;
+      }
+
+      /* Comparison Table */
+      table.cmp {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+      }
+
+      table.cmp th {
+        text-align: left;
+        font: 500 10px/1.2 var(--font-mono);
+        text-transform: uppercase;
+        letter-spacing: 0.6px;
+        color: var(--muted);
+        padding: 9px 10px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      table.cmp td {
+        padding: 11px 10px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }
+
+      table.cmp tbody tr {
+        cursor: pointer;
+        transition: background 0.14s ease;
+      }
+
+      table.cmp tbody tr:hover {
+        background: var(--panel-2);
+      }
+      table.cmp tbody tr.selected-row {
+        background: rgba(143, 232, 173, 0.06);
+      }
+
+      .num {
+        text-align: right;
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+      .subline {
+        display: block;
+        font: 10.5px/1.35 var(--font-mono);
+        color: var(--muted);
+        margin-top: 2px;
+      }
+      .pos {
+        color: var(--accent);
+      }
+      .neg {
+        color: var(--coral);
+      }
+
+      /* X-Ray Drawer Preview */
+      .xray-box {
+        margin-top: 14px;
+        background: var(--panel);
+        border: 1px solid var(--border-hi);
+        border-radius: 9px;
+        padding: 14px 16px;
+      }
+
+      /* Section 6: Checklist */
+      .test-item {
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        padding: 10px 12px;
+        border-radius: 7px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        margin-bottom: 8px;
+        cursor: pointer;
+        transition: border-color 0.14s ease;
+      }
+
+      .test-item:hover {
+        border-color: var(--border-hi);
+      }
+
+      .test-item input {
+        margin-top: 3px;
+        accent-color: var(--accent);
+      }
+
+      .test-item.done {
+        opacity: 0.65;
+      }
+      .test-item.done .test-title {
+        text-decoration: line-through;
+      }
+
+      .test-title {
+        font: 500 13px/1.35 var(--font-display);
+        color: var(--text);
+      }
+
+      .test-meta {
+        font: 11px/1.35 var(--font-mono);
+        color: var(--muted);
+        margin-top: 3px;
+      }
+
+      .progress-wrap {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 220px;
+      }
+
+      .progress-track {
+        flex: 1;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        overflow: hidden;
+      }
+
+      .progress-fill {
+        height: 100%;
+        background: var(--accent);
+        transition: width 0.22s ease;
+      }
+
+      @keyframes fadeUp {
+        from {
+          opacity: 0;
+          transform: translateY(10px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      @media (max-width: 980px) {
+        .hero,
+        .grid-2,
+        .grid-3,
+        .grid-arch,
+        .control-grid,
+        .pipeline-steps {
+          grid-template-columns: 1fr;
+        }
+        .variant-controls {
+          grid-template-columns: repeat(2, 1fr);
+        }
+        .arch-nodes {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <nav class="topbar" aria-label="Specification sections">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span>Token Lab / Design Spec</span>
+        </div>
+        <div class="nav-links" id="nav-links">
+          <a class="nav-link active" href="#overview">01 Overview</a>
+          <a class="nav-link" href="#discovery">02 Discovery</a>
+          <a class="nav-link" href="#isolation">03 Isolation</a>
+          <a class="nav-link" href="#evaluation">04 Evaluation</a>
+          <a class="nav-link" href="#prototype">05 UI Prototype</a>
+          <a class="nav-link" href="#tests">06 Test Plan</a>
+        </div>
+        <span class="status-pill">Approved v1 · 2026-12-11</span>
+      </div>
+    </nav>
+
+    <main>
+      <!-- HERO -->
+      <header class="hero">
+        <div>
+          <div class="eyebrow">Design Specification · Approach A · Local-First</div>
+          <h1>Config A/B Testing for <span>Instructions, Skills &amp; MCP</span></h1>
+          <p class="hero-sub">
+            Verify whether editing <code>AGENTS.md</code>, adding a skill, or enabling an MCP server
+            actually improves output quality, speed, and tool-call efficiency — using 1-click
+            dirty-config detection, native Copilot CLI isolation, deterministic trace analytics, and
+            blind judging.
+          </p>
+        </div>
+        <div class="scope-grid">
+          <div class="scope-kpi">
+            <div class="k">Trigger Flow</div>
+            <div class="v mint">Local edits vs HEAD</div>
+          </div>
+          <div class="scope-kpi">
+            <div class="k">Artifacts (v1)</div>
+            <div class="v">Rules · Skills · MCP</div>
+          </div>
+          <div class="scope-kpi">
+            <div class="k">Surface &amp; CLI</div>
+            <div class="v">A/B Modal · Copilot</div>
+          </div>
+          <div class="scope-kpi">
+            <div class="k">Schema Overhead</div>
+            <div class="v mint">0 new tables · +2 cols</div>
+          </div>
+        </div>
+      </header>
+
+      <!-- SECTION 01: ARCHITECTURE OVERVIEW -->
+      <section id="overview">
+        <div class="sec-head">
+          <div class="sec-title-group">
+            <span class="sec-num">01</span>
+            <h2>Architecture &amp; Module Map</h2>
+          </div>
+          <span class="sec-note"
+            >Click any module to inspect responsibilities, dataflow links, and invariants</span
+          >
+        </div>
+
+        <div class="panel grid-arch">
+          <div>
+            <div class="label-cap">Files Touched (Zero New Runtime Dependencies)</div>
+            <div class="arch-nodes" id="arch-nodes"></div>
+          </div>
+          <div class="well" id="arch-detail"></div>
+        </div>
+      </section>
+
+      <!-- SECTION 02: DISCOVERY & VARIANT SCHEMA -->
+      <section id="discovery">
+        <div class="sec-head">
+          <div class="sec-title-group">
+            <span class="sec-num">02</span>
+            <h2>Discovery API &amp; Backward-Compatible Variant Schema</h2>
+          </div>
+          <div class="seg" id="disc-scenario" role="tablist" aria-label="Discovery state simulator">
+            <button type="button" class="active" data-disc="dirty">Dirty AGENTS.md + Skill</button>
+            <button type="button" data-disc="clean">Clean HEAD + Personal Skills</button>
+            <button type="button" data-disc="mcp">User + Repo MCPs (Redacted)</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div
+              style="
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: 8px;
+                flex-wrap: wrap;
+              "
+            >
+              <div class="label-cap" style="margin: 0">
+                GET /api/experiments/config-context?repo=...
+              </div>
+              <span class="pill mint" id="disc-badge">2 dirty config files</span>
+            </div>
+            <pre class="code" id="disc-response"></pre>
+            <div
+              style="margin-top: 10px; font-size: 12px; color: var(--muted)"
+              id="disc-note"
+            ></div>
+          </div>
+
+          <div class="panel">
+            <div
+              style="
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: 8px;
+                flex-wrap: wrap;
+              "
+            >
+              <div class="label-cap" style="margin: 0">
+                Extended Variant Payload (variants_json)
+              </div>
+              <span class="pill blue">Additive · Zero Breaking Changes</span>
+            </div>
+            <pre class="code" id="disc-variant"></pre>
+            <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap">
+              <span class="pill">experiment_runs.final_response TEXT</span>
+              <span class="pill">experiment_runs.config_snapshot_json TEXT</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 03: ISOLATION & ROLLBACK SIMULATOR -->
+      <section id="isolation">
+        <div class="sec-head">
+          <div class="sec-title-group">
+            <span class="sec-num">03</span>
+            <h2>Execution Isolation &amp; Rollback Simulator</h2>
+          </div>
+          <span class="sec-note"
+            >Toggle variant settings to inspect generated COPILOT_HOME, CLI flags, and rollback
+            behavior</span
+          >
+        </div>
+
+        <div class="panel">
+          <div class="label-cap">Run Lifecycle (Click Step to Inspect Guarantee)</div>
+          <div class="pipeline-steps" id="pipe-steps"></div>
+          <div class="well" id="pipe-detail" style="margin-bottom: 16px; font-size: 13px"></div>
+
+          <div class="label-cap">Interactive Copilot CLI Isolation Playground</div>
+          <div class="control-grid">
+            <div class="ctrl-box">
+              <label for="sim-instr">Instructions Mode</label>
+              <select id="sim-instr">
+                <option value="project">project (HEAD committed)</option>
+                <option value="working-tree" selected>working-tree (overlay dirty edits)</option>
+                <option value="none">none (--no-custom-instructions)</option>
+                <option value="custom">custom (appended temp dir)</option>
+              </select>
+              <label class="check-row">
+                <input type="checkbox" id="sim-personal-instr" />
+                <span>Include ~/.copilot instructions</span>
+              </label>
+            </div>
+            <div class="ctrl-box">
+              <label for="sim-skills">Skills Mode</label>
+              <select id="sim-skills">
+                <option value="none">none (clean baseline)</option>
+                <option value="default">default (repo skills only)</option>
+                <option value="select" selected>select (exact allowlist)</option>
+              </select>
+              <label class="check-row">
+                <input type="checkbox" id="sim-wt-skills" checked />
+                <span>Overlay dirty repo skills</span>
+              </label>
+            </div>
+            <div class="ctrl-box">
+              <label for="sim-mcp">MCP Mode</label>
+              <select id="sim-mcp">
+                <option value="off">off (no MCPs, built-ins off)</option>
+                <option value="default">default (all user MCPs)</option>
+                <option value="select" selected>select (per-server allowlist)</option>
+              </select>
+              <label class="check-row">
+                <input type="checkbox" id="sim-gh-mcp" />
+                <span>Include github-mcp-server</span>
+              </label>
+            </div>
+            <div class="ctrl-box">
+              <label for="sim-rtk">RTK Mode</label>
+              <select id="sim-rtk">
+                <option value="off" selected>off (disableAllHooks: true)</option>
+                <option value="on">on (RTK hook allowed)</option>
+                <option value="ultra">ultra (ultra-compact)</option>
+              </select>
+              <div
+                style="margin-top: 9px; font: 11px/1.3 var(--font-mono); color: var(--muted)"
+                id="sim-guard-summary"
+              ></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <div class="label-cap">Generated runTmp/copilot-home/config.json</div>
+              <pre class="code" id="sim-config-json"></pre>
+            </div>
+            <div>
+              <div class="label-cap">CLI Invocation + Worktree Overlay &amp; Rollback Plan</div>
+              <pre class="code" id="sim-cli-plan"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 04: EVALUATION, ACTIVATION & BLIND JUDGE -->
+      <section id="evaluation">
+        <div class="sec-head">
+          <div class="sec-title-group">
+            <span class="sec-num">04</span>
+            <h2>Activation Check, Tool Analytics &amp; Upgraded Blind Judge</h2>
+          </div>
+          <div class="seg" id="eval-scenario" role="tablist" aria-label="Evaluation scenario">
+            <button type="button" class="active" data-eval="agents">
+              AGENTS.md Edit (Code Diff)
+            </button>
+            <button type="button" data-eval="skill-miss">Skill Enabled · Silent Miss</button>
+            <button type="button" data-eval="output-only">Output-Only Review (0 Diff)</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div
+              style="
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 8px;
+                flex-wrap: wrap;
+              "
+            >
+              <div class="label-cap" style="margin: 0">
+                Deterministic analyzeRunTrace() Output (0 LLM Cost)
+              </div>
+              <div id="eval-activation-pills" class="btn-row"></div>
+            </div>
+
+            <div class="grid-3" style="margin-top: 12px" id="eval-kpis"></div>
+
+            <div style="margin-top: 14px">
+              <div class="label-cap">Tool Category Distribution</div>
+              <div class="bar-stack" id="eval-bar"></div>
+              <div class="legend-row" id="eval-legend"></div>
+            </div>
+
+            <div style="margin-top: 16px">
+              <div class="label-cap">Judge Breakdown (4 Dimensions, 1–5)</div>
+              <div class="judge-bars" id="eval-judge-bars"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div
+              style="
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: 10px;
+                flex-wrap: wrap;
+              "
+            >
+              <div class="label-cap" style="margin: 0">Exact Blind Judge Prompt Preview</div>
+              <span class="blind-badge" id="blind-check">BLIND VERIFIED · 0 CONFIG LEAKS</span>
+            </div>
+            <pre
+              class="code"
+              id="eval-judge-prompt"
+              style="max-height: 380px; overflow-y: auto"
+            ></pre>
+            <div
+              style="margin-top: 10px; font-size: 12px; color: var(--muted)"
+              id="eval-judge-note"
+            ></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 05: INTERACTIVE UI PROTOTYPE -->
+      <section id="prototype">
+        <div class="sec-head">
+          <div class="sec-title-group">
+            <span class="sec-num">05</span>
+            <h2>Interactive UI Prototype (A/B Modal, Table &amp; X-Ray)</h2>
+          </div>
+          <div class="seg" id="proto-tab" role="tablist" aria-label="Prototype view">
+            <button type="button" class="active" data-proto="modal">A/B Setup Modal</button>
+            <button type="button" data-proto="results">Comparison Table &amp; X-Ray</button>
+          </div>
+        </div>
+
+        <div class="proto-shell">
+          <div class="proto-chrome">
+            <div class="chrome-dots" aria-hidden="true">
+              <span class="chrome-dot"></span>
+              <span class="chrome-dot"></span>
+              <span class="chrome-dot"></span>
+              <span class="mono muted" style="font-size: 11px; margin-left: 8px" id="proto-url"
+                >127.0.0.1:4317 · Experiments · New A/B Experiment</span
+              >
+            </div>
+            <span class="pill blue">Interactive Mockup · Click presets, chips &amp; rows</span>
+          </div>
+
+          <!-- Modal View -->
+          <div class="proto-body" id="proto-modal-view">
+            <div class="dirty-banner" id="proto-dirty-banner">
+              <div class="dirty-banner-left">
+                <span class="pill mint">LOCAL CONFIG CHANGES</span>
+                <span class="pill amber">AGENTS.md (M)</span>
+                <span class="pill mint">.github/skills/tdd-check/SKILL.md (+)</span>
+                <span class="muted">Uncommitted in selected repo</span>
+              </div>
+              <button type="button" class="mini-btn accent" id="btn-test-local">
+                Test local edits vs HEAD
+              </button>
+            </div>
+
+            <div
+              style="
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 10px;
+                margin-bottom: 12px;
+                flex-wrap: wrap;
+              "
+            >
+              <div class="btn-row">
+                <span class="label-cap" style="margin: 0 6px 0 0">Presets:</span>
+                <button type="button" class="mini-btn" data-preset="local">
+                  Local Edits vs HEAD
+                </button>
+                <button type="button" class="mini-btn" data-preset="skill">Skill Off vs On</button>
+                <button type="button" class="mini-btn" data-preset="mcp">
+                  MCP Off vs Selected
+                </button>
+                <button type="button" class="mini-btn" data-preset="rtk">RTK Off / On</button>
+              </div>
+              <span class="mono muted" style="font-size: 11px" id="proto-preset-status"
+                >Active: Custom</span
+              >
+            </div>
+
+            <div id="proto-variants"></div>
+          </div>
+
+          <!-- Results & X-Ray View -->
+          <div class="proto-body" id="proto-results-view" style="display: none">
+            <div
+              style="
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 10px;
+                margin-bottom: 10px;
+                flex-wrap: wrap;
+              "
+            >
+              <div>
+                <div class="label-cap" style="margin: 0 0 3px">
+                  Experiment · Local AGENTS.md + Skill Check (3 repeats)
+                </div>
+                <div class="muted" style="font-size: 12px">
+                  Click any variant row to inspect its X-Ray Drawer below.
+                </div>
+              </div>
+              <div class="seg" id="proto-prompt-kind">
+                <button type="button" class="active" data-pkind="code">Code Task</button>
+                <button type="button" data-pkind="qa">Output-Only Review</button>
+              </div>
+            </div>
+
+            <div style="overflow-x: auto">
+              <table class="cmp" id="proto-cmp-table">
+                <thead>
+                  <tr>
+                    <th>Variant &amp; Config</th>
+                    <th class="num">Pass</th>
+                    <th class="num">Duration</th>
+                    <th class="num">Tokens / Cost</th>
+                    <th class="num">Tool Calls &amp; Efficiency</th>
+                    <th class="num">Blind Judge</th>
+                  </tr>
+                </thead>
+                <tbody id="proto-cmp-body"></tbody>
+              </table>
+            </div>
+
+            <div class="xray-box" id="proto-xray"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 06: TEST & IMPLEMENTATION CHECKLIST -->
+      <section id="tests">
+        <div class="sec-head">
+          <div class="sec-title-group">
+            <span class="sec-num">06</span>
+            <h2>Verification &amp; Test Matrix</h2>
+          </div>
+          <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap">
+            <div class="seg" id="test-filter">
+              <button type="button" class="active" data-tf="all">All</button>
+              <button type="button" data-tf="config-context.test.mjs">config-context</button>
+              <button type="button" data-tf="runner.test.mjs">runner</button>
+              <button type="button" data-tf="analytics.test.mjs">analytics</button>
+            </div>
+            <div class="progress-wrap">
+              <div class="progress-track">
+                <div class="progress-fill" id="test-progress-fill" style="width: 0%"></div>
+              </div>
+              <span class="mono muted" style="font-size: 11px" id="test-progress-label"
+                >0 / 12</span
+              >
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div
+            style="
+              display: flex;
+              justify-content: space-between;
+              align-items: center;
+              gap: 12px;
+              margin-bottom: 12px;
+              flex-wrap: wrap;
+            "
+          >
+            <span class="mono muted" style="font-size: 11.5px"
+              >Commands: <code>pnpm test</code> · <code>pnpm run lint</code> ·
+              <code>pnpm run fmt:check</code> (Playwright skipped per repo rule)</span
+            >
+            <button type="button" class="mini-btn" id="reset-checks">Reset Checklist</button>
+          </div>
+          <div id="test-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      const esc = (s) =>
+        String(s ?? '').replace(
+          /[&<>"']/g,
+          (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]
+        );
+
+      /* ---------------- 01 ARCHITECTURE MAP ---------------- */
+      const ARCH_MODULES = [
+        {
+          id: 'config-context',
+          file: 'config-context.mjs',
+          badge: 'NEW',
+          badgeTone: 'mint',
+          short:
+            'Dirty repo config scanner, SKILL.md frontmatter reader, redacted MCP inventory, and repeat snapshotter.',
+          connects: ['server', 'runner', 'tests'],
+          details: [
+            'Exports <code>inspectConfigContext(repo, opts)</code> using <code>git status --porcelain -uall</code> scoped to instruction, skill, and MCP paths.',
+            'Scans repo (<code>.github/skills</code>, <code>.agents/skills</code>, <code>.claude/skills</code>) and personal (<code>~/.copilot/skills</code>, <code>~/.agents/skills</code>, <code>~/.claude/skills</code>) dirs for <code>*/SKILL.md</code>.',
+            'Parses MCP server names from <code>~/.copilot/mcp-config.json</code>, <code>.mcp.json</code>, <code>.vscode/mcp.json</code> — strips <code>env</code>, tokens, and headers before returning.',
+            'Exports <code>snapshotWorkingTreeConfig(repo, dirtyFiles)</code> so repeat runs reuse identical bytes even if user keeps editing.'
+          ]
+        },
+        {
+          id: 'runner',
+          file: 'runner.mjs',
+          badge: 'CORE',
+          badgeTone: 'blue',
+          short:
+            'Variant normalization, Copilot isolation, worktree overlay/rollback, final_response capture, upgraded Blind Judge.',
+          connects: ['config-context', 'server', 'analytics', 'tests'],
+          details: [
+            'Extends <code>normalizeExperimentSpec()</code> with <code>instructions: "working-tree"</code>, <code>includePersonalInstructions</code>, <code>skills</code>, and <code>mcp: "select"</code> + <code>mcpServers</code>.',
+            'Adds additive columns <code>final_response</code> and <code>config_snapshot_json</code> via <code>PRAGMA table_info</code> migration.',
+            'Upgrades <code>prepareIsolatedCopilotHome()</code> with <code>trustedFolders</code>, <code>disableAllHooks</code>, <code>ignoredSkillsLocations</code>, staged <code>skillDirectories</code>, <code>disabledSkills</code>, and filtered <code>mcp-config.json</code>.',
+            'Generalizes <code>applyVariantHarness()</code> + <code>restoreHarnessFiles()</code> to overlay and strip dirty config files cleanly before diff &amp; verify.',
+            'Tags <code>skillName</code> / <code>mcpServer</code> in <code>parseAgentStreamLine()</code> and upgrades <code>buildBlindJudgePrompt()</code> for output-only prompts + neutral tool telemetry.'
+          ]
+        },
+        {
+          id: 'server',
+          file: 'server.mjs',
+          badge: 'API',
+          badgeTone: 'purple',
+          short:
+            'Exposes GET /api/experiments/config-context and returns final_response & config_snapshot on run details.',
+          connects: ['config-context', 'runner', 'ui'],
+          details: [
+            'Adds <code>GET /api/experiments/config-context?repo=&lt;path&gt;&amp;baseRef=HEAD</code> calling <code>inspectConfigContext()</code>.',
+            'Returns 400 if <code>repo</code> is missing or not a valid git repository.',
+            'Includes <code>final_response</code> and parsed <code>config_snapshot</code> in <code>GET /api/experiments/runs/:id</code>.'
+          ]
+        },
+        {
+          id: 'analytics',
+          file: 'public/analytics.js',
+          badge: 'EVAL',
+          badgeTone: 'mint',
+          short:
+            'Deterministic analyzeRunTrace(), skill/MCP activation checks, summary deltas, and Highscore key separation.',
+          connects: ['runner', 'ui', 'tests'],
+          details: [
+            'Pure <code>analyzeRunTrace(trace, variantConfig)</code> computes <code>errorCount</code>, <code>errorRatePct</code>, <code>duplicateCalls</code>, category counts, <code>firstEditMs</code>, and activation statuses.',
+            'Extends <code>computeExperimentSummary()</code> with <code>medianToolErrors</code>, <code>medianDuplicateCalls</code>, <code>medianFirstEditMs</code>, and baseline deltas.',
+            'Updates <code>buildHighscoreKey()</code> to include instruction mode, sorted skill allowlist, and MCP allowlist so config runs never collide with clean baselines.'
+          ]
+        },
+        {
+          id: 'ui',
+          file: 'public/index.html · app.js · style.css',
+          badge: 'UI',
+          badgeTone: 'amber',
+          short:
+            'Smart Dirty-Config Banner, Skill & MCP presets, collapsible Config details picker, Activation pills, X-Ray Response tab.',
+          connects: ['server', 'analytics'],
+          details: [
+            'A/B modal fetches <code>/api/experiments/config-context</code> on repo change and renders 1-click <code>Test local edits vs HEAD</code> banner only when dirty config exists.',
+            'Adds <code>Skill Off vs On</code> and upgraded <code>MCP Off vs Selected</code> presets.',
+            'Keeps variant cards compact with a collapsible <code>Config details</code> drawer (auto-opened only for <code>select</code> or <code>custom</code> modes).',
+            'Comparison table displays activation pills + tool-efficiency sub-lines; X-Ray drawer adds <code>Response</code> tab (default when diff=0) + Tool Analytics strip.'
+          ]
+        },
+        {
+          id: 'tests',
+          file: 'test/config-context · runner · analytics',
+          badge: 'TEST',
+          badgeTone: 'blue',
+          short:
+            'Pure node:test coverage for discovery, secret redaction, isolation, rollback, trace analytics, and blind judge.',
+          connects: ['config-context', 'runner', 'analytics'],
+          details: [
+            'New <code>test/config-context.test.mjs</code> validates temp git repo dirty states, frontmatter parsing, and MCP secret stripping.',
+            '<code>test/runner.test.mjs</code> validates repeat snapshot stability, pure-diff rollback, isolated <code>COPILOT_HOME</code> files, and output-only Blind Judge.',
+            '<code>test/analytics.test.mjs</code> validates tool-call metrics, activation vs non-trigger detection, and Highscore key isolation.'
+          ]
+        }
+      ];
+
+      let selectedArch = 'config-context';
+      function renderArch() {
+        const active = ARCH_MODULES.find((m) => m.id === selectedArch) || ARCH_MODULES[0];
+        const nodesEl = document.getElementById('arch-nodes');
+        nodesEl.innerHTML = ARCH_MODULES.map((m) => {
+          const isSel = m.id === active.id;
+          const isConn = !isSel && active.connects.includes(m.id);
+          return `<button type="button" class="arch-node${isSel ? ' selected' : isConn ? ' connected' : ''}" data-arch="${m.id}">
+          <div class="arch-node-top">
+            <span class="arch-node-name">${esc(m.file)}</span>
+            <span class="pill ${m.badgeTone}">${esc(m.badge)}</span>
+          </div>
+          <div class="arch-node-desc">${esc(m.short)}</div>
+        </button>`;
+        }).join('');
+
+        const detailEl = document.getElementById('arch-detail');
+        const connectedNames = active.connects
+          .map((id) => ARCH_MODULES.find((x) => x.id === id)?.file)
+          .filter(Boolean);
+        detailEl.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="mono" style="font-size:14px;font-weight:600;color:var(--accent)">${esc(active.file)}</div>
+          <span class="pill ${active.badgeTone}">${esc(active.badge)}</span>
+        </div>
+        <p style="margin:8px 0 10px;color:var(--muted);font-size:13px">${esc(active.short)}</p>
+        <div class="label-cap">Connected Modules</div>
+        <div class="btn-row" style="margin-bottom:12px">
+          ${connectedNames.map((n) => `<span class="pill blue">${esc(n)}</span>`).join('')}
+        </div>
+        <div class="label-cap">Key Responsibilities &amp; Invariants</div>
+        <ul class="arch-detail-list">${active.details.map((d) => `<li>${d}</li>`).join('')}</ul>
+      `;
+
+        nodesEl.querySelectorAll('[data-arch]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            selectedArch = btn.dataset.arch;
+            renderArch();
+          });
+        });
+      }
+
+      /* ---------------- 02 DISCOVERY & SCHEMA ---------------- */
+      const DISC_DATA = {
+        dirty: {
+          badge: '2 dirty config files',
+          note: 'Dirty files trigger the 1-click "Test local edits vs HEAD" banner in the A/B modal. Original bytes are snapshotted once before repeat runs start.',
+          response: {
+            repo: '/Users/dev/repos/my-app',
+            baseRef: 'HEAD',
+            dirtyFiles: [
+              { relPath: 'AGENTS.md', kind: 'instruction', status: 'M' },
+              {
+                relPath: '.github/skills/tdd-check/SKILL.md',
+                kind: 'skill',
+                status: '?',
+                skillName: 'tdd-check'
+              }
+            ],
+            skills: [
+              {
+                name: 'tdd-check',
+                source: 'repo',
+                dir: '.github/skills/tdd-check',
+                description: 'Run targeted unit tests before finishing edits',
+                dirty: true
+              },
+              {
+                name: 'caveman',
+                source: 'personal',
+                dir: '~/.agents/skills/caveman',
+                description: 'Terse technical output style',
+                dirty: false
+              }
+            ],
+            mcpServers: [
+              { name: 'context7', source: 'user', type: 'stdio' },
+              { name: 'github-mcp-server', source: 'builtin', type: 'builtin' }
+            ],
+            hasPersonalInstructions: true
+          },
+          variant: {
+            id: 'v-2',
+            label: 'Local edits (AGENTS.md + tdd-check)',
+            isBaseline: false,
+            agent: 'copilot',
+            model: 'claude-sonnet-4.5',
+            effort: 'default',
+            rtk: 'off',
+            instructions: 'working-tree',
+            includePersonalInstructions: false,
+            skills: { mode: 'default', enable: [], disable: [], useWorkingTree: true },
+            mcp: 'off',
+            mcpServers: []
+          }
+        },
+        clean: {
+          badge: 'Clean HEAD · 3 personal skills',
+          note: 'When repo working tree is clean, the dirty banner stays hidden. Users can still pick any repo or personal skill via "Skill Off vs On".',
+          response: {
+            repo: '/Users/dev/repos/my-app',
+            baseRef: 'HEAD',
+            dirtyFiles: [],
+            skills: [
+              {
+                name: 'caveman',
+                source: 'personal',
+                dir: '~/.agents/skills/caveman',
+                description: 'Ultra-terse responses',
+                dirty: false
+              },
+              {
+                name: 'systematic-debugging',
+                source: 'personal',
+                dir: '~/.agents/skills/systematic-debugging',
+                description: 'Root-cause first bug workflow',
+                dirty: false
+              },
+              {
+                name: 'repo-conventions',
+                source: 'repo',
+                dir: '.github/skills/repo-conventions',
+                description: 'API and error handling patterns',
+                dirty: false
+              }
+            ],
+            mcpServers: [
+              { name: 'context7', source: 'user', type: 'stdio' },
+              { name: 'github-mcp-server', source: 'builtin', type: 'builtin' }
+            ],
+            hasPersonalInstructions: false
+          },
+          variant: {
+            id: 'v-2',
+            label: '+ skill: systematic-debugging',
+            isBaseline: false,
+            agent: 'copilot',
+            model: 'claude-sonnet-4.5',
+            effort: 'default',
+            rtk: 'off',
+            instructions: 'project',
+            includePersonalInstructions: false,
+            skills: {
+              mode: 'select',
+              enable: ['systematic-debugging'],
+              disable: [],
+              useWorkingTree: false
+            },
+            mcp: 'off',
+            mcpServers: []
+          }
+        },
+        mcp: {
+          badge: '4 MCP servers · secrets stripped',
+          note: 'Security invariant: env vars, Authorization headers, and tokens in mcp-config.json / .mcp.json are never returned by /api/experiments/config-context.',
+          response: {
+            repo: '/Users/dev/repos/my-app',
+            baseRef: 'HEAD',
+            dirtyFiles: [{ relPath: '.mcp.json', kind: 'mcp', status: 'M' }],
+            skills: [],
+            mcpServers: [
+              { name: 'context7', source: 'user', type: 'stdio' },
+              { name: 'sentry', source: 'user', type: 'http' },
+              { name: 'postgres-local', source: 'repo', type: 'stdio' },
+              { name: 'github-mcp-server', source: 'builtin', type: 'builtin' }
+            ],
+            hasPersonalInstructions: false
+          },
+          variant: {
+            id: 'v-2',
+            label: '+ mcp: context7',
+            isBaseline: false,
+            agent: 'copilot',
+            model: 'claude-sonnet-4.5',
+            effort: 'default',
+            rtk: 'off',
+            instructions: 'project',
+            includePersonalInstructions: false,
+            skills: { mode: 'none', enable: [], disable: [], useWorkingTree: false },
+            mcp: 'select',
+            mcpServers: ['context7']
+          }
+        }
+      };
+
+      function renderDiscovery(key) {
+        const d = DISC_DATA[key];
+        document.getElementById('disc-badge').textContent = d.badge;
+        document.getElementById('disc-response').textContent = JSON.stringify(d.response, null, 2);
+        document.getElementById('disc-variant').textContent = JSON.stringify(d.variant, null, 2);
+        document.getElementById('disc-note').textContent = d.note;
+      }
+
+      document.getElementById('disc-scenario').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-disc]');
+        if (!btn) return;
+        document
+          .querySelectorAll('#disc-scenario button')
+          .forEach((b) => b.classList.toggle('active', b === btn));
+        renderDiscovery(btn.dataset.disc);
+      });
+
+      /* ---------------- 03 ISOLATION SIMULATOR ---------------- */
+      const PIPE_STEPS = [
+        {
+          idx: 'STEP 01',
+          ttl: 'Snapshot Once',
+          sub: 'Repeat consistency',
+          desc: 'Before queueing workers, dirty instruction/skill file bytes (and deletion markers) are snapshotted once in memory. Repeats 1..N test identical bytes even if you keep editing in VS Code.'
+        },
+        {
+          idx: 'STEP 02',
+          ttl: 'Overlay Worktree',
+          sub: 'Detached HEAD',
+          desc: 'applyVariantHarness() records pre-overlay hashes in wtDir, writes snapshotted files, deletes removed config files, and stages allowlisted skills into runTmp/skills/.'
+        },
+        {
+          idx: 'STEP 03',
+          ttl: 'Isolated CLI',
+          sub: 'COPILOT_HOME',
+          desc: 'Copilot launches with isolated COPILOT_HOME/config.json (trustedFolders, ignoredSkillsLocations, skillDirectories, disableAllHooks) and filtered mcp-config.json.'
+        },
+        {
+          idx: 'STEP 04',
+          ttl: 'Clean Rollback',
+          sub: 'Hash-guarded',
+          desc: 'Right after CLI exits, restoreHarnessFiles() restores original HEAD bytes (or deletes injected files) whenever curHash === postSetupHash — preserving any edit the agent itself intentionally made.'
+        },
+        {
+          idx: 'STEP 05',
+          ttl: 'Pure Diff & Verify',
+          sub: 'Zero pollution',
+          desc: 'captureWorktreeDiff() and verify_cmd run against the clean worktree. Live X-Ray diff uses the same exclusion set so overlays never pollute agent metrics.'
+        }
+      ];
+
+      let activePipe = 0;
+      function renderPipeline() {
+        const el = document.getElementById('pipe-steps');
+        el.innerHTML = PIPE_STEPS.map(
+          (s, i) => `
+        <button type="button" class="pipe-step${i === activePipe ? ' active' : ''}" data-pipe="${i}">
+          <div class="idx">${s.idx}</div>
+          <div class="ttl">${s.ttl}</div>
+          <div class="sub">${s.sub}</div>
+        </button>
+      `
+        ).join('');
+        document.getElementById('pipe-detail').innerHTML =
+          `<strong class="mono" style="color:var(--accent)">${PIPE_STEPS[activePipe].idx} · ${PIPE_STEPS[activePipe].ttl}:</strong> ${esc(PIPE_STEPS[activePipe].desc)}`;
+
+        el.querySelectorAll('[data-pipe]').forEach((b) => {
+          b.addEventListener('click', () => {
+            activePipe = Number(b.dataset.pipe);
+            renderPipeline();
+          });
+        });
+      }
+
+      function updateIsolationSim() {
+        const instr = document.getElementById('sim-instr').value;
+        const personalInstr = document.getElementById('sim-personal-instr').checked;
+        const skills = document.getElementById('sim-skills').value;
+        const wtSkills = document.getElementById('sim-wt-skills').checked;
+        const mcp = document.getElementById('sim-mcp').value;
+        const ghMcp = document.getElementById('sim-gh-mcp').checked;
+        const rtk = document.getElementById('sim-rtk').value;
+
+        const ignored = ['~/.copilot/skills', '~/.agents/skills', '~/.claude/skills'];
+        if (skills === 'none' || skills === 'select') {
+          ignored.push(
+            '<wtDir>/.github/skills',
+            '<wtDir>/.agents/skills',
+            '<wtDir>/.claude/skills'
+          );
+        }
+
+        const cfg = {
+          trustedFolders: ['<wtDir>'],
+          disableAllHooks: rtk === 'off',
+          ignoredSkillsLocations: ignored
+        };
+        if (skills === 'select') {
+          cfg.skillDirectories = ['<runTmp>/skills'];
+        }
+        if (mcp === 'select') {
+          const list = ['context7'];
+          if (ghMcp) list.push('github-mcp-server');
+          cfg._filteredMcpConfig = {
+            mcpServers: Object.fromEntries(
+              list
+                .filter((x) => x !== 'github-mcp-server')
+                .map((x) => [x, '<copied from user/repo config>'])
+            )
+          };
+        }
+
+        document.getElementById('sim-config-json').textContent = JSON.stringify(cfg, null, 2);
+
+        const args = [
+          'copilot --prompt=<task> --output-format json --usage-output-file <runTmp>/usage.json',
+          '  --no-ask-user --no-auto-update --no-remote --allow-all-tools',
+          '  --deny-tool "shell(git push:*)" --model claude-sonnet-4.5'
+        ];
+        if (instr === 'none') args.push('  --no-custom-instructions');
+        if (mcp === 'off' || (mcp === 'select' && !ghMcp)) args.push('  --disable-builtin-mcps');
+
+        const overlayLines = [];
+        if (instr === 'working-tree')
+          overlayLines.push('OVERLAY  AGENTS.md (working-tree snapshot) -> <wtDir>/AGENTS.md');
+        if (instr === 'custom')
+          overlayLines.push(
+            'ENV      COPILOT_CUSTOM_INSTRUCTIONS_DIRS=<runTmp>/custom-instructions'
+          );
+        if (personalInstr)
+          overlayLines.push('COPY     ~/.copilot/copilot-instructions.md -> <COPILOT_HOME>/');
+        if (skills === 'select')
+          overlayLines.push('STAGE    selected SKILL.md folders -> <runTmp>/skills/<name>');
+        if (wtSkills && skills !== 'none')
+          overlayLines.push('OVERLAY  .github/skills/tdd-check/SKILL.md -> <wtDir>/...');
+        if (rtk !== 'off')
+          overlayLines.push(
+            `RTK      rtk init --copilot${rtk === 'ultra' ? ' --ultra-compact' : ''} + COPILOT_ALLOW_ALL=true`
+          );
+        if (!overlayLines.length) overlayLines.push('OVERLAY  (none — pure HEAD worktree)');
+
+        overlayLines.push(
+          'ROLLBACK restoreHarnessFiles() restores untouched overlays before git diff & verify'
+        );
+
+        document.getElementById('sim-cli-plan').textContent =
+          `# Env: COPILOT_HOME=<runTmp>/copilot-home\n${args.join(' \\\n')}\n\n# Harness Actions\n${overlayLines.join('\n')}`;
+
+        document.getElementById('sim-guard-summary').textContent =
+          `Isolation: ${skills === 'none' ? '0 skills' : skills === 'select' ? 'staged allowlist' : 'repo skills'} · MCP ${mcp}`;
+      }
+
+      [
+        'sim-instr',
+        'sim-personal-instr',
+        'sim-skills',
+        'sim-wt-skills',
+        'sim-mcp',
+        'sim-gh-mcp',
+        'sim-rtk'
+      ].forEach((id) => document.getElementById(id).addEventListener('change', updateIsolationSim));
+
+      /* ---------------- 04 EVALUATION & BLIND JUDGE ---------------- */
+      const EVAL_SCENARIOS = {
+        agents: {
+          pills: [
+            { text: 'INSTR: WORKING-TREE', tone: 'mint' },
+            { text: 'SKILL: tdd-check (1x)', tone: 'mint' },
+            { text: 'DIFF: 2 FILES +48/-11', tone: 'blue' }
+          ],
+          kpis: [
+            { k: 'Tool Calls / Errors', v: '11 · 0 err', s: '-42% vs baseline', cls: 'pos' },
+            { k: 'Duplicate Calls', v: '0 dup', s: '-3 redundant reads', cls: 'pos' },
+            { k: 'Time to 1st Edit', v: '5.8s', s: '-7.4s faster', cls: 'pos' }
+          ],
+          mix: { read: 3, search: 2, edit: 3, shell: 2, skill: 1, mcp: 0 },
+          judge: { correctness: 4.8, completeness: 4.7, cleanliness: 4.9, efficiency: 4.6 },
+          prompt: `You are an impartial senior code reviewer grading an automated coding attempt.
+Return ONLY valid JSON:
+{"correctness":1-5,"completeness":1-5,"cleanliness":1-5,"efficiency":1-5,"overall":1-5,"summary":"...","issues":[...]}
+
+=== TASK PROMPT ===
+Fix cache key invalidation when branch filters change and add a regression test.
+
+=== EXECUTION TELEMETRY (NEUTRAL) ===
+Turns: 4 | Tool calls: 11 | Tool errors: 0 | Duplicate calls: 0 | Duration: 24.1s
+
+=== VERIFICATION ===
+Command: pnpm test
+Exit code: 0 (all 68 tests passing)
+
+=== GIT DIFF (2 files, +48 / -11) ===
+diff --git a/public/analytics.js b/public/analytics.js
+...
+
+=== FINAL ASSISTANT RESPONSE (capped 4 KB) ===
+Updated buildCacheKey to include active branch filters and added unit coverage in test/analytics.test.mjs.`,
+          note: 'Judge receives neutral execution telemetry (counts only) — never sees variant label, AGENTS.md, or skill names.'
+        },
+        'skill-miss': {
+          pills: [
+            { text: 'SKILL: my-new-skill (0x UNUSED)', tone: 'amber' },
+            { text: 'MCP: context7 (0x UNUSED)', tone: 'amber' }
+          ],
+          kpis: [
+            { k: 'Tool Calls / Errors', v: '19 · 3 err', s: '+2 errors vs base', cls: 'neg' },
+            { k: 'Duplicate Calls', v: '4 dup', s: 'repeated grep/view', cls: 'neg' },
+            { k: 'Time to 1st Edit', v: '18.2s', s: '+6.1s slower', cls: 'neg' }
+          ],
+          mix: { read: 7, search: 6, edit: 2, shell: 4, skill: 0, mcp: 0 },
+          judge: { correctness: 3.5, completeness: 3.8, cleanliness: 3.4, efficiency: 2.3 },
+          prompt: `=== EXECUTION TELEMETRY (NEUTRAL) ===
+Turns: 7 | Tool calls: 19 | Tool errors: 3 | Duplicate calls: 4 | Duration: 51.4s
+
+(Notice: Variant B had "my-new-skill" enabled, but activation check caught 0 invocations!
+Instead of guessing whether the skill was weak, you immediately see its trigger description failed to fire.)`,
+          note: 'Activation check prevents false negatives: if a skill never fired, fix its SKILL.md description/triggers before blaming the skill body.'
+        },
+        'output-only': {
+          pills: [
+            { text: 'OUTPUT-ONLY MODE (0 DIFF)', tone: 'purple' },
+            { text: 'SKILL: caveman (1x)', tone: 'mint' }
+          ],
+          kpis: [
+            { k: 'Tool Calls / Errors', v: '6 · 0 err', s: 'read-only trace', cls: 'pos' },
+            { k: 'Output Tokens', v: '214 tok', s: '-68% vs baseline', cls: 'pos' },
+            { k: 'First Token / Total', v: '1.1s / 6.4s', s: '-4.9s faster', cls: 'pos' }
+          ],
+          mix: { read: 3, search: 2, edit: 0, shell: 0, skill: 1, mcp: 0 },
+          judge: { correctness: 4.7, completeness: 4.5, cleanliness: 4.9, efficiency: 4.8 },
+          prompt: `You are an impartial senior reviewer grading an assistant response to a non-editing prompt.
+No repository files were modified; grade strictly on FINAL ASSISTANT RESPONSE against TASK PROMPT.
+Return ONLY valid JSON:
+{"correctness":1-5,"completeness":1-5,"cleanliness":1-5,"efficiency":1-5,"overall":1-5,"summary":"...","issues":[...]}
+
+=== TASK PROMPT ===
+Review runner.mjs for race conditions during parallel worktree cleanup and list concrete fixes.
+
+=== EXECUTION TELEMETRY (NEUTRAL) ===
+Turns: 2 | Tool calls: 6 | Tool errors: 0 | Duplicate calls: 0 | Duration: 6.4s
+
+=== FINAL ASSISTANT RESPONSE ===
+1. runner.mjs:2740 — removeWorktree runs outside withWorktreeLock when timeout aborts...`,
+          note: 'When diff_files === 0 and final_response is present, Blind Judge grades the assistant response directly instead of penalizing "(no changes)".'
+        }
+      };
+
+      function renderEval(key) {
+        const s = EVAL_SCENARIOS[key];
+        document.getElementById('eval-activation-pills').innerHTML = s.pills
+          .map((p) => `<span class="pill ${p.tone}">${esc(p.text)}</span>`)
+          .join('');
+        document.getElementById('eval-kpis').innerHTML = s.kpis
+          .map(
+            (k) => `<div class="well" style="padding:10px 12px">
+          <div class="label-cap" style="margin-bottom:4px">${esc(k.k)}</div>
+          <div class="mono" style="font-size:15px;font-weight:700">${esc(k.v)}</div>
+          <div class="subline ${k.cls}">${esc(k.s)}</div>
+        </div>`
+          )
+          .join('');
+
+        const total = Object.values(s.mix).reduce((a, b) => a + b, 0) || 1;
+        const cats = [
+          ['read', 'Read', 'seg-read'],
+          ['search', 'Search', 'seg-search'],
+          ['edit', 'Edit', 'seg-edit'],
+          ['shell', 'Shell', 'seg-shell'],
+          ['skill', 'Skill', 'seg-skill'],
+          ['mcp', 'MCP', 'seg-mcp']
+        ];
+        document.getElementById('eval-bar').innerHTML = cats
+          .map(
+            ([id, , cls]) =>
+              `<div class="bar-seg ${cls}" style="width:${((s.mix[id] / total) * 100).toFixed(1)}%"></div>`
+          )
+          .join('');
+        document.getElementById('eval-legend').innerHTML = cats
+          .filter(([id]) => s.mix[id] > 0)
+          .map(
+            ([id, lbl, cls]) =>
+              `<span class="legend-item"><span class="swatch ${cls}"></span>${lbl} ${s.mix[id]}</span>`
+          )
+          .join('');
+
+        document.getElementById('eval-judge-bars').innerHTML = Object.entries(s.judge)
+          .map(
+            ([k, v]) => `<div class="j-row">
+          <span class="muted">${k}</span>
+          <div class="j-track"><div class="j-fill" style="width:${((v / 5) * 100).toFixed(0)}%"></div></div>
+          <span class="num">${v.toFixed(1)}</span>
+        </div>`
+          )
+          .join('');
+
+        document.getElementById('eval-judge-prompt').textContent = s.prompt;
+        document.getElementById('eval-judge-note').textContent = s.note;
+      }
+
+      document.getElementById('eval-scenario').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-eval]');
+        if (!btn) return;
+        document
+          .querySelectorAll('#eval-scenario button')
+          .forEach((b) => b.classList.toggle('active', b === btn));
+        renderEval(btn.dataset.eval);
+      });
+
+      /* ---------------- 05 INTERACTIVE UI PROTOTYPE ---------------- */
+      const AVAIL_SKILLS = [
+        { name: 'tdd-check', source: 'repo', dirty: true },
+        { name: 'repo-conventions', source: 'repo', dirty: false },
+        { name: 'caveman', source: 'personal', dirty: false },
+        { name: 'systematic-debugging', source: 'personal', dirty: false }
+      ];
+      const AVAIL_MCPS = [
+        { name: 'context7', source: 'user' },
+        { name: 'sentry', source: 'user' },
+        { name: 'github-mcp-server', source: 'builtin' }
+      ];
+
+      let protoVariants = [
+        {
+          id: 'A',
+          label: 'Baseline · HEAD',
+          isBaseline: true,
+          model: 'claude-sonnet-4.5',
+          effort: 'default',
+          rtk: 'off',
+          instructions: 'project',
+          skillsMode: 'default',
+          useWtSkills: false,
+          selectedSkills: [],
+          mcp: 'off',
+          selectedMcps: [],
+          open: false
+        },
+        {
+          id: 'B',
+          label: 'Local config edits',
+          isBaseline: false,
+          model: 'claude-sonnet-4.5',
+          effort: 'default',
+          rtk: 'off',
+          instructions: 'working-tree',
+          skillsMode: 'default',
+          useWtSkills: true,
+          selectedSkills: [],
+          mcp: 'off',
+          selectedMcps: [],
+          open: false
+        }
+      ];
+
+      function chipSummary(v) {
+        const out = [];
+        if (v.instructions === 'working-tree')
+          out.push('<span class="pill mint">instr:local</span>');
+        else if (v.instructions === 'none') out.push('<span class="pill">instr:none</span>');
+        else if (v.instructions === 'custom')
+          out.push('<span class="pill blue">instr:custom</span>');
+        if (v.skillsMode === 'none') out.push('<span class="pill">skills:off</span>');
+        else if (v.skillsMode === 'select') {
+          const s = v.selectedSkills.length ? `+${v.selectedSkills.join(',')}` : 'none picked';
+          out.push(`<span class="pill purple">skill:${esc(s)}</span>`);
+        } else if (v.useWtSkills) {
+          out.push('<span class="pill mint">skills:local</span>');
+        }
+        if (v.mcp === 'select') {
+          out.push(`<span class="pill blue">mcp:${esc(v.selectedMcps.join(',') || 'none')}</span>`);
+        } else if (v.mcp === 'default') {
+          out.push('<span class="pill blue">mcp:all</span>');
+        }
+        if (v.rtk !== 'off') out.push(`<span class="pill amber">rtk:${esc(v.rtk)}</span>`);
+        return out.join('') || '<span class="pill">clean HEAD defaults</span>';
+      }
+
+      function renderProtoModal() {
+        const container = document.getElementById('proto-variants');
+        container.innerHTML = protoVariants
+          .map(
+            (v, idx) => `
+        <div class="variant-card">
+          <div class="variant-card-top">
+            <div class="btn-row">
+              <span class="pill ${v.isBaseline ? 'blue' : 'mint'}">${v.isBaseline ? 'BASELINE' : 'VARIANT ' + v.id}</span>
+              <strong style="font-size:13px">${esc(v.label)}</strong>
+              ${chipSummary(v)}
+            </div>
+            <button type="button" class="mini-btn" data-toggle-details="${idx}">
+              ${v.open ? 'Hide Config details' : 'Config details'}
+            </button>
+          </div>
+          <div class="variant-controls">
+            <select data-vidx="${idx}" data-field="model" aria-label="Model">
+              <option value="claude-sonnet-4.5"${v.model === 'claude-sonnet-4.5' ? ' selected' : ''}>claude-sonnet-4.5</option>
+              <option value="gpt-5.3-codex"${v.model === 'gpt-5.3-codex' ? ' selected' : ''}>gpt-5.3-codex</option>
+            </select>
+            <select data-vidx="${idx}" data-field="effort" aria-label="Effort">
+              <option value="default"${v.effort === 'default' ? ' selected' : ''}>effort: default</option>
+              <option value="medium"${v.effort === 'medium' ? ' selected' : ''}>effort: medium</option>
+              <option value="high"${v.effort === 'high' ? ' selected' : ''}>effort: high</option>
+            </select>
+            <select data-vidx="${idx}" data-field="instructions" aria-label="Instructions">
+              <option value="project"${v.instructions === 'project' ? ' selected' : ''}>instr: HEAD</option>
+              <option value="working-tree"${v.instructions === 'working-tree' ? ' selected' : ''}>instr: local edits</option>
+              <option value="none"${v.instructions === 'none' ? ' selected' : ''}>instr: none</option>
+              <option value="custom"${v.instructions === 'custom' ? ' selected' : ''}>instr: custom</option>
+            </select>
+            <select data-vidx="${idx}" data-field="skillsMode" aria-label="Skills">
+              <option value="none"${v.skillsMode === 'none' ? ' selected' : ''}>skills: off</option>
+              <option value="default"${v.skillsMode === 'default' ? ' selected' : ''}>skills: repo default</option>
+              <option value="select"${v.skillsMode === 'select' ? ' selected' : ''}>skills: select…</option>
+            </select>
+            <select data-vidx="${idx}" data-field="mcp" aria-label="MCP">
+              <option value="off"${v.mcp === 'off' ? ' selected' : ''}>mcp: off</option>
+              <option value="default"${v.mcp === 'default' ? ' selected' : ''}>mcp: all</option>
+              <option value="select"${v.mcp === 'select' ? ' selected' : ''}>mcp: select…</option>
+            </select>
+          </div>
+          ${
+            v.open
+              ? `<div class="details-drawer">
+            <div class="grid-2">
+              <div>
+                <div class="label-cap">Skills Allowlist (Repo + Personal)</div>
+                <div class="chip-picker">
+                  ${AVAIL_SKILLS.map((sk) => {
+                    const on = v.selectedSkills.includes(sk.name);
+                    return `<button type="button" class="pick-chip${on ? ' on' : ''}" data-pick-skill="${idx}:${sk.name}">
+                      <span>${esc(sk.name)}</span>
+                      <span class="tag">${sk.source}${sk.dirty ? ' · edited' : ''}</span>
+                    </button>`;
+                  }).join('')}
+                </div>
+              </div>
+              <div>
+                <div class="label-cap">MCP Server Allowlist (Secrets Redacted)</div>
+                <div class="chip-picker">
+                  ${AVAIL_MCPS.map((m) => {
+                    const on = v.selectedMcps.includes(m.name);
+                    return `<button type="button" class="pick-chip${on ? ' on' : ''}" data-pick-mcp="${idx}:${m.name}">
+                      <span>${esc(m.name)}</span>
+                      <span class="tag">${m.source}</span>
+                    </button>`;
+                  }).join('')}
+                </div>
+              </div>
+            </div>
+          </div>`
+              : ''
+          }
+        </div>
+      `
+          )
+          .join('');
+
+        container.querySelectorAll('[data-toggle-details]').forEach((b) => {
+          b.addEventListener('click', () => {
+            const i = Number(b.dataset.toggleDetails);
+            protoVariants[i].open = !protoVariants[i].open;
+            renderProtoModal();
+          });
+        });
+        container.querySelectorAll('select[data-vidx]').forEach((sel) => {
+          sel.addEventListener('change', () => {
+            const i = Number(sel.dataset.vidx);
+            const f = sel.dataset.field;
+            protoVariants[i][f] = sel.value;
+            if (
+              (f === 'skillsMode' && sel.value === 'select') ||
+              (f === 'mcp' && sel.value === 'select')
+            ) {
+              protoVariants[i].open = true;
+            }
+            renderProtoModal();
+          });
+        });
+        container.querySelectorAll('[data-pick-skill]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const [iStr, name] = btn.dataset.pickSkill.split(':');
+            const v = protoVariants[Number(iStr)];
+            v.skillsMode = 'select';
+            v.selectedSkills = v.selectedSkills.includes(name)
+              ? v.selectedSkills.filter((x) => x !== name)
+              : [...v.selectedSkills, name];
+            renderProtoModal();
+          });
+        });
+        container.querySelectorAll('[data-pick-mcp]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const [iStr, name] = btn.dataset.pickMcp.split(':');
+            const v = protoVariants[Number(iStr)];
+            v.mcp = 'select';
+            v.selectedMcps = v.selectedMcps.includes(name)
+              ? v.selectedMcps.filter((x) => x !== name)
+              : [...v.selectedMcps, name];
+            renderProtoModal();
+          });
+        });
+      }
+
+      function applyProtoPreset(kind) {
+        const status = document.getElementById('proto-preset-status');
+        if (kind === 'local') {
+          status.textContent = 'Active: Local Edits vs HEAD';
+          protoVariants = [
+            {
+              id: 'A',
+              label: 'Baseline · HEAD',
+              isBaseline: true,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'project',
+              skillsMode: 'default',
+              useWtSkills: false,
+              selectedSkills: [],
+              mcp: 'off',
+              selectedMcps: [],
+              open: false
+            },
+            {
+              id: 'B',
+              label: 'Local config edits',
+              isBaseline: false,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'working-tree',
+              skillsMode: 'default',
+              useWtSkills: true,
+              selectedSkills: [],
+              mcp: 'off',
+              selectedMcps: [],
+              open: false
+            }
+          ];
+        } else if (kind === 'skill') {
+          status.textContent = 'Active: Skill Off vs On';
+          protoVariants = [
+            {
+              id: 'A',
+              label: 'Baseline · No Skills',
+              isBaseline: true,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'project',
+              skillsMode: 'none',
+              useWtSkills: false,
+              selectedSkills: [],
+              mcp: 'off',
+              selectedMcps: [],
+              open: false
+            },
+            {
+              id: 'B',
+              label: '+ Skill: tdd-check',
+              isBaseline: false,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'project',
+              skillsMode: 'select',
+              useWtSkills: true,
+              selectedSkills: ['tdd-check'],
+              mcp: 'off',
+              selectedMcps: [],
+              open: true
+            }
+          ];
+        } else if (kind === 'mcp') {
+          status.textContent = 'Active: MCP Off vs Selected';
+          protoVariants = [
+            {
+              id: 'A',
+              label: 'Baseline · MCP Off',
+              isBaseline: true,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'project',
+              skillsMode: 'none',
+              useWtSkills: false,
+              selectedSkills: [],
+              mcp: 'off',
+              selectedMcps: [],
+              open: false
+            },
+            {
+              id: 'B',
+              label: '+ MCP: context7',
+              isBaseline: false,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'project',
+              skillsMode: 'none',
+              useWtSkills: false,
+              selectedSkills: [],
+              mcp: 'select',
+              selectedMcps: ['context7'],
+              open: true
+            }
+          ];
+        } else {
+          status.textContent = 'Active: RTK Off / On';
+          protoVariants = [
+            {
+              id: 'A',
+              label: 'Baseline · RTK Off',
+              isBaseline: true,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'off',
+              instructions: 'project',
+              skillsMode: 'default',
+              useWtSkills: false,
+              selectedSkills: [],
+              mcp: 'off',
+              selectedMcps: [],
+              open: false
+            },
+            {
+              id: 'B',
+              label: 'RTK On',
+              isBaseline: false,
+              model: 'claude-sonnet-4.5',
+              effort: 'default',
+              rtk: 'on',
+              instructions: 'project',
+              skillsMode: 'default',
+              useWtSkills: false,
+              selectedSkills: [],
+              mcp: 'off',
+              selectedMcps: [],
+              open: false
+            }
+          ];
+        }
+        renderProtoModal();
+      }
+
+      document
+        .getElementById('btn-test-local')
+        .addEventListener('click', () => applyProtoPreset('local'));
+      document
+        .querySelectorAll('[data-preset]')
+        .forEach((b) => b.addEventListener('click', () => applyProtoPreset(b.dataset.preset)));
+
+      /* Comparison Table & X-Ray Mockup */
+      const PROTO_RESULTS = {
+        code: [
+          {
+            id: 'rA',
+            label: 'Baseline · HEAD',
+            chips: ['instr:HEAD', 'skills:off'],
+            activation: [],
+            pass: '2 / 3',
+            dur: '38.4s',
+            durSub: 'base',
+            tok: '44.2K',
+            cost: '$0.142',
+            tools: '19 calls',
+            toolSub: '2 err · 3 dup · 1st edit 13.2s',
+            toolCls: '',
+            judge: '3.7',
+            judgeSub: 'C:3.6 Co:3.8 Cl:3.8 E:3.4',
+            diffFiles: 2,
+            response: 'Fixed cache invalidation in analytics.js after retrying a failed grep.',
+            diff: '--- a/public/analytics.js\n+++ b/public/analytics.js\n@@ -2089,4 +2089,6 @@\n-  key: `${modelKey}|${agent}`\n+  key: `${modelKey}|${agent}|${branch}`',
+            snapshot: 'HEAD @ 8c7429a · skills: none · mcp: off'
+          },
+          {
+            id: 'rB',
+            label: 'Local edits (AGENTS.md + tdd-check)',
+            chips: ['instr:local', 'skill:+tdd-check'],
+            activation: [{ text: 'OK tdd-check 1x', tone: 'mint' }],
+            pass: '3 / 3',
+            dur: '24.1s',
+            durSub: '-37% faster',
+            tok: '31.6K',
+            cost: '$0.098 (-31%)',
+            tools: '11 calls',
+            toolSub: '0 err · 0 dup · 1st edit 5.8s',
+            toolCls: 'pos',
+            judge: '4.8',
+            judgeSub: 'C:4.8 Co:4.7 Cl:4.9 E:4.6',
+            diffFiles: 2,
+            response:
+              'Loaded tdd-check skill, added failing regression test first, updated buildCacheKey, all 68 tests pass.',
+            diff: '--- a/public/analytics.js\n+++ b/public/analytics.js\n@@ -2089,4 +2089,7 @@\n-  key: `${modelKey}|${agent}`\n+  key: `${modelKey}|${agent}|${configSig}`\n--- a/test/analytics.test.mjs\n+++ b/test/analytics.test.mjs\n+test("separates config variants", ...)',
+            snapshot: 'AGENTS.md (sha 9f3a1c) · tdd-check (sha 41b0e2) · mcp: off'
+          }
+        ],
+        qa: [
+          {
+            id: 'rA',
+            label: 'Baseline · Default Style',
+            chips: ['instr:HEAD', 'skills:off'],
+            activation: [],
+            pass: 'n/a',
+            dur: '11.3s',
+            durSub: 'base',
+            tok: '18.4K',
+            cost: '$0.061',
+            tools: '7 calls',
+            toolSub: '0 err · 1 dup · read-only',
+            toolCls: '',
+            judge: '4.1',
+            judgeSub: 'C:4.2 Co:4.3 Cl:3.8 E:4.0',
+            diffFiles: 0,
+            response:
+              'Sure! Let me walk you through the potential concurrency issues in runner.mjs. First, when a run times out while another worker is cleaning up...',
+            diff: '',
+            snapshot: 'HEAD @ 8c7429a · skills: none · mcp: off'
+          },
+          {
+            id: 'rB',
+            label: '+ Skill: caveman',
+            chips: ['instr:HEAD', 'skill:+caveman'],
+            activation: [{ text: 'OK caveman 1x', tone: 'mint' }],
+            pass: 'n/a',
+            dur: '6.4s',
+            durSub: '-43% faster',
+            tok: '14.1K',
+            cost: '$0.044 (-28%)',
+            tools: '6 calls',
+            toolSub: '0 err · 0 dup · read-only',
+            toolCls: 'pos',
+            judge: '4.7',
+            judgeSub: 'C:4.7 Co:4.5 Cl:4.9 E:4.8',
+            diffFiles: 0,
+            response:
+              '1. runner.mjs:2740 — removeWorktree runs outside withWorktreeLock on abort.\nFix: wrap cleanup in withWorktreeLock(repo).\n2. runner.mjs:2812 — overlay rollback skips untracked dirs if rm throws ENOTEMPTY.\nFix: rm(abs, { recursive: true, force: true }).',
+            diff: '',
+            snapshot: 'HEAD @ 8c7429a · skills: [caveman] · mcp: off'
+          }
+        ]
+      };
+
+      let protoPromptKind = 'code';
+      let selectedResultId = 'rB';
+      let xrayTab = 'response';
+
+      function renderProtoResults() {
+        const rows = PROTO_RESULTS[protoPromptKind];
+        const body = document.getElementById('proto-cmp-body');
+        body.innerHTML = rows
+          .map(
+            (r) => `
+        <tr class="${r.id === selectedResultId ? 'selected-row' : ''}" data-row="${r.id}">
+          <td>
+            <div style="font-weight:600;margin-bottom:4px">${esc(r.label)}</div>
+            <div class="btn-row">
+              ${r.chips.map((c) => `<span class="pill">${esc(c)}</span>`).join('')}
+              ${r.activation.map((a) => `<span class="pill ${a.tone}">${esc(a.text)}</span>`).join('')}
+            </div>
+          </td>
+          <td class="num">${esc(r.pass)}</td>
+          <td class="num">${esc(r.dur)}<span class="subline ${r.durSub.startsWith('-') ? 'pos' : ''}">${esc(r.durSub)}</span></td>
+          <td class="num">${esc(r.tok)}<span class="subline">${esc(r.cost)}</span></td>
+          <td class="num">${esc(r.tools)}<span class="subline ${r.toolCls}">${esc(r.toolSub)}</span></td>
+          <td class="num"><strong>${esc(r.judge)}</strong> / 5<span class="subline">${esc(r.judgeSub)}</span></td>
+        </tr>
+      `
+          )
+          .join('');
+
+        body.querySelectorAll('tr[data-row]').forEach((tr) => {
+          tr.addEventListener('click', () => {
+            selectedResultId = tr.dataset.row;
+            const picked = rows.find((x) => x.id === selectedResultId);
+            xrayTab = picked.diffFiles === 0 ? 'response' : 'diff';
+            renderProtoResults();
+          });
+        });
+
+        const cur = rows.find((x) => x.id === selectedResultId) || rows[0];
+        const xray = document.getElementById('proto-xray');
+        xray.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+          <div>
+            <div class="label-cap" style="margin:0 0 2px">Run X-Ray Drawer · ${esc(cur.label)}</div>
+            <div class="mono muted" style="font-size:11px">Snapshot: ${esc(cur.snapshot)}</div>
+          </div>
+          <div class="seg" id="xray-tabs">
+            <button type="button" class="${xrayTab === 'response' ? 'active' : ''}" data-xtab="response">Final Response${cur.diffFiles === 0 ? ' (Default)' : ''}</button>
+            <button type="button" class="${xrayTab === 'diff' ? 'active' : ''}" data-xtab="diff">Git Diff (${cur.diffFiles})</button>
+          </div>
+        </div>
+        <pre class="code">${esc(xrayTab === 'response' ? cur.response : cur.diff || '(no file changes — output-only prompt graded via Final Response tab)')}</pre>
+      `;
+
+        xray.querySelectorAll('[data-xtab]').forEach((b) => {
+          b.addEventListener('click', () => {
+            xrayTab = b.dataset.xtab;
+            renderProtoResults();
+          });
+        });
+      }
+
+      document.getElementById('proto-tab').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-proto]');
+        if (!btn) return;
+        document
+          .querySelectorAll('#proto-tab button')
+          .forEach((b) => b.classList.toggle('active', b === btn));
+        const isModal = btn.dataset.proto === 'modal';
+        document.getElementById('proto-modal-view').style.display = isModal ? '' : 'none';
+        document.getElementById('proto-results-view').style.display = isModal ? 'none' : '';
+        document.getElementById('proto-url').textContent = isModal
+          ? '127.0.0.1:4317 · Experiments · New A/B Experiment'
+          : '127.0.0.1:4317 · Experiments · Comparison & Run X-Ray';
+        if (!isModal) renderProtoResults();
+      });
+
+      document.getElementById('proto-prompt-kind').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-pkind]');
+        if (!btn) return;
+        document
+          .querySelectorAll('#proto-prompt-kind button')
+          .forEach((b) => b.classList.toggle('active', b === btn));
+        protoPromptKind = btn.dataset.pkind;
+        xrayTab = protoPromptKind === 'qa' ? 'response' : 'diff';
+        renderProtoResults();
+      });
+
+      /* ---------------- 06 TEST MATRIX ---------------- */
+      const TEST_CASES = [
+        {
+          id: 't1',
+          suite: 'config-context.test.mjs',
+          title:
+            'Classifies modified AGENTS.md, nested sub/AGENTS.md, untracked repo SKILL.md, and deleted copilot-instructions.md',
+          meta: 'Temp git repo fixture · verifies kind + status + skillName'
+        },
+        {
+          id: 't2',
+          suite: 'config-context.test.mjs',
+          title:
+            'Parses SKILL.md YAML frontmatter name & description across repo and mocked personal home dirs',
+          meta: 'Includes fallback to directory name when frontmatter omitted'
+        },
+        {
+          id: 't3',
+          suite: 'config-context.test.mjs',
+          title:
+            'Discovers user + repo MCP server names while stripping env, headers, and API tokens',
+          meta: 'Security invariant · asserts zero credential fields leak to API response'
+        },
+        {
+          id: 't4',
+          suite: 'config-context.test.mjs',
+          title:
+            'Snapshots dirty config bytes once before repeat loop so mid-run edits do not drift Repeats 1..N',
+          meta: 'Verifies identical hash across consecutive worker runs'
+        },
+        {
+          id: 't5',
+          suite: 'runner.test.mjs',
+          title:
+            'Applies working-tree overlay into detached worktree and restores HEAD cleanly before diff & verify',
+          meta: 'Asserts diff_patch excludes untouched overlaid AGENTS.md & skill files'
+        },
+        {
+          id: 't6',
+          suite: 'runner.test.mjs',
+          title:
+            'Preserves agent-authored edits when agent modifies an overlaid config file during task',
+          meta: 'curHash !== postSetupHash guard'
+        },
+        {
+          id: 't7',
+          suite: 'runner.test.mjs',
+          title:
+            'Generates exact isolated COPILOT_HOME/config.json for skills: none | default | select',
+          meta: 'Checks ignoredSkillsLocations, staged skillDirectories, disabledSkills, trustedFolders, disableAllHooks'
+        },
+        {
+          id: 't8',
+          suite: 'runner.test.mjs',
+          title:
+            'Synthesizes filtered mcp-config.json and toggles --disable-builtin-mcps for mcp: select',
+          meta: 'Validates per-server allowlist including optional github-mcp-server'
+        },
+        {
+          id: 't9',
+          suite: 'runner.test.mjs',
+          title:
+            'Extracts skillName, mcpServer, and capped final_response from Copilot NDJSON stream',
+          meta: 'parseAgentStreamLine() + createLiveTracker()'
+        },
+        {
+          id: 't10',
+          suite: 'runner.test.mjs',
+          title:
+            'Blind Judge omits all config/skill metadata, grades output-only runs (diff=0), and parses efficiency score',
+          meta: 'Backward-compatible with legacy judge_json rows lacking efficiency'
+        },
+        {
+          id: 't11',
+          suite: 'analytics.test.mjs',
+          title:
+            'analyzeRunTrace() computes errorCount, duplicateCalls, category buckets, firstEditMs, and activated vs unused badges',
+          meta: 'Covers triggered skill (1x) vs enabled-but-unused warning (0x)'
+        },
+        {
+          id: 't12',
+          suite: 'analytics.test.mjs',
+          title:
+            'computeExperimentSummary() aggregates tool-efficiency deltas and buildHighscoreKey() separates config variants',
+          meta: 'Ensures custom skill/AGENTS.md runs do not pollute baseline highscores'
+        }
+      ];
+
+      const STORE_KEY = 'token-lab-config-ab-spec-checks-v1';
+      let checked = {};
+      try {
+        checked = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+      } catch {}
+      let testFilter = 'all';
+
+      function renderTests() {
+        const visible = TEST_CASES.filter((t) => testFilter === 'all' || t.suite === testFilter);
+        const doneCount = TEST_CASES.filter((t) => checked[t.id]).length;
+        const pct = Math.round((doneCount / TEST_CASES.length) * 100);
+        document.getElementById('test-progress-fill').style.width = `${pct}%`;
+        document.getElementById('test-progress-label').textContent =
+          `${doneCount} / ${TEST_CASES.length}`;
+
+        const list = document.getElementById('test-list');
+        list.innerHTML = visible
+          .map(
+            (t) => `
+        <label class="test-item${checked[t.id] ? ' done' : ''}">
+          <input type="checkbox" data-tid="${t.id}"${checked[t.id] ? ' checked' : ''} />
+          <div>
+            <div class="btn-row" style="margin-bottom:3px">
+              <span class="pill blue">${esc(t.suite)}</span>
+              <span class="test-title">${esc(t.title)}</span>
+            </div>
+            <div class="test-meta">${esc(t.meta)}</div>
+          </div>
+        </label>
+      `
+          )
+          .join('');
+
+        list.querySelectorAll('input[data-tid]').forEach((cb) => {
+          cb.addEventListener('change', () => {
+            checked[cb.dataset.tid] = cb.checked;
+            try {
+              localStorage.setItem(STORE_KEY, JSON.stringify(checked));
+            } catch {}
+            renderTests();
+          });
+        });
+      }
+
+      document.getElementById('test-filter').addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-tf]');
+        if (!btn) return;
+        document
+          .querySelectorAll('#test-filter button')
+          .forEach((b) => b.classList.toggle('active', b === btn));
+        testFilter = btn.dataset.tf;
+        renderTests();
+      });
+
+      document.getElementById('reset-checks').addEventListener('click', () => {
+        checked = {};
+        try {
+          localStorage.removeItem(STORE_KEY);
+        } catch {}
+        renderTests();
+      });
+
+      /* Scroll-spy nav */
+      const navLinks = [...document.querySelectorAll('.nav-link')];
+      const sections = navLinks
+        .map((a) => document.querySelector(a.getAttribute('href')))
+        .filter(Boolean);
+      const obs = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (!entry.isIntersecting) return;
+            const id = '#' + entry.target.id;
+            navLinks.forEach((a) => a.classList.toggle('active', a.getAttribute('href') === id));
+          });
+        },
+        { rootMargin: '-25% 0px -65% 0px' }
+      );
+      sections.forEach((s) => obs.observe(s));
+
+      /* Init */
+      renderArch();
+      renderDiscovery('dirty');
+      renderPipeline();
+      updateIsolationSim();
+      renderEval('agents');
+      renderProtoModal();
+      renderTests();
+    </script>
+  </body>
+</html>

@@ -363,7 +363,7 @@
           ></textarea>
         </label>
 
-        <div class="exp-grid-2">
+        <div class="exp-grid-3">
           <label
             >Setup command (optional, excluded from timer)
             <input name="setupCmd" placeholder="e.g. pnpm i --prefer-offline" />
@@ -398,6 +398,10 @@
               </div>
             </div>
           </div>
+          <label
+            >Test retries on fail
+            <input name="verifyRetries" type="number" min="0" max="10" value="3" />
+          </label>
         </div>
 
         <div class="exp-section-head">
@@ -608,7 +612,7 @@
               placeholder="Auto-filled when you pick a PR or branch…"
             ></textarea>
           </label>
-          <div class="exp-grid-2">
+          <div class="exp-grid-3">
             <div class="filter-field">
               <span class="filter-label" id="replay-verify-label"
                 >Verification command (remembered per repo)</span
@@ -646,6 +650,10 @@
             <label
               >Setup command (optional, excluded from timer)
               <input name="setupCmd" placeholder="e.g. pnpm i --prefer-offline" />
+            </label>
+            <label
+              >Test retries on fail
+              <input name="verifyRetries" type="number" min="0" max="10" value="3" />
             </label>
           </div>
           <div class="filter-field" style="margin-top: 8px">

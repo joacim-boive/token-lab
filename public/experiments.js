@@ -473,13 +473,14 @@ export function renderArenaSection(exp, uiState, runDetailCache, options = {}) {
   const renderComparePane = (runSummary, detail) => {
     if (!runSummary) return '<div class="empty">Select a candidate.</div>';
     if (!detail) return '<div class="empty">Loading full diff &amp; test output…</div>';
+    const triesSuffix = detail.verify_attempts > 1 ? ` · ${detail.verify_attempts} tries` : '';
     const verifyBadge = !exp.verify_cmd
       ? '<span class="muted">No verify cmd</span>'
       : detail.verify_exit_code == null
         ? '<span class="muted">Not run</span>'
         : detail.verify_exit_code === 0
-          ? `<span class="pill-badge copilot">PASS (${fmtDur(detail.verify_duration_ms)})</span>`
-          : `<span class="pill-badge fail">FAIL exit ${detail.verify_exit_code}</span>`;
+          ? `<span class="pill-badge copilot">PASS (${fmtDur(detail.verify_duration_ms)}${triesSuffix})</span>`
+          : `<span class="pill-badge fail">FAIL exit ${detail.verify_exit_code}${triesSuffix}</span>`;
     return `<div class="arena-diff-pane">
       <div class="arena-diff-pane-head">
         <strong>${esc(runOptionLabel(runSummary))}</strong>
@@ -843,7 +844,7 @@ export function createReplayWizardController({
             <div class="replay-target-title"><span class="mono">${esc(b.name)}</span> ${b.isCurrent ? '<span class="pill-badge copilot">HEAD</span>' : ''}</div>
             <div class="replay-target-meta">
               <span>${esc(b.subject.slice(0, 80))}</span>
-              <span>+${b.aheadCount} commits · ${esc(b.author)}</span>
+              <span>+${b.aheadCount} commit${b.aheadCount === 1 ? '' : 's'} · ${esc(b.author)}</span>
             </div>
           </button>`;
         })
@@ -888,6 +889,33 @@ export function createReplayWizardController({
     const commitsBit = ins.commitCount
       ? ` · ${ins.commitCount} commit${ins.commitCount === 1 ? '' : 's'}`
       : '';
+    const commitItems =
+      Array.isArray(ins.commits) && ins.commits.length
+        ? ins.commits
+        : (ins.commitMessages || []).map((msg) => {
+            const [subject = '', ...rest] = String(msg).split(/\r?\n/);
+            return { sha: '', subject: subject.trim(), body: rest.join('\n').trim() };
+          });
+    const moreCommits =
+      ins.commitCount > commitItems.length
+        ? `<div class="muted replay-commits-more">…and ${ins.commitCount - commitItems.length} more commit${ins.commitCount - commitItems.length === 1 ? '' : 's'}</div>`
+        : '';
+    const commitsHtml = commitItems.length
+      ? `<div class="replay-commits">
+          <div class="replay-commits-head"><strong>Commits (${ins.commitCount || commitItems.length}):</strong></div>
+          <ul class="replay-commit-list">
+            ${commitItems
+              .map(
+                (c) => `<li>
+                  <div class="replay-commit-subject">${c.sha ? `<code class="mono">${esc(c.sha)}</code> ` : ''}${esc(c.subject)}</div>
+                  ${c.body ? `<div class="replay-commit-body">${esc(c.body)}</div>` : ''}
+                </li>`
+              )
+              .join('')}
+          </ul>
+          ${moreCommits}
+        </div>`
+      : '';
     box.innerHTML = `<div class="replay-summary-card">
       <div class="replay-summary-top">
         <div>
@@ -896,6 +924,7 @@ export function createReplayWizardController({
         </div>
         <div>${histBadge}</div>
       </div>
+      ${commitsHtml}
       ${testsHtml}
     </div>`;
   }
@@ -1102,6 +1131,9 @@ export function createReplayWizardController({
       lastAutoVerifyCmd = '';
       lastAutoSetupCmd = '';
       form.elements.setupCmd.value = sourceExp.setup_cmd || '';
+      if (form.elements.verifyRetries) {
+        form.elements.verifyRetries.value = sourceExp.verify_retries ?? 3;
+      }
       if (form.elements.concurrency) form.elements.concurrency.value = sourceExp.concurrency || 3;
       form.elements.timeoutMin.value = Math.min(
         60,
@@ -1131,6 +1163,7 @@ export function createReplayWizardController({
         diffDeleted: src.diffDeleted || 0,
         diffPatch: '',
         commitCount: 0,
+        commits: [],
         commitMessages: [],
         suggestedName: sourceExp.name || '',
         suggestedPrompt: sourceExp.prompt || '',
@@ -1153,6 +1186,7 @@ export function createReplayWizardController({
       setComboValue('replay-verify-combo', '');
       lastAutoVerifyCmd = '';
       lastAutoSetupCmd = '';
+      if (form.elements.verifyRetries) form.elements.verifyRetries.value = 3;
       form.elements.includeOriginal.checked = true;
       setComboValue('replay-pr-tests-combo', 'tdd');
       form.elements.verifyOriginal.checked = false;
@@ -1408,6 +1442,11 @@ export function createReplayWizardController({
         const baseAgent = defaultAgent();
         const pickAgent = (val) => (state.advancedHarness ? val || baseAgent : baseAgent);
         const usedIds = new Set();
+        const rawVerifyRetries = form.elements.verifyRetries?.value;
+        const verifyRetries =
+          rawVerifyRetries === '' || rawVerifyRetries == null
+            ? 3
+            : Math.min(10, Math.max(0, Math.round(Number(rawVerifyRetries))));
         const payload = {
           name: form.elements.name.value.trim() || state.inspected.suggestedName,
           mode: 'replay',
@@ -1416,6 +1455,7 @@ export function createReplayWizardController({
           prompt: form.elements.prompt.value.trim(),
           setupCmd: form.elements.setupCmd.value.trim(),
           verifyCmd: form.elements.verifyCmd.value.trim(),
+          verifyRetries: Number.isFinite(verifyRetries) ? verifyRetries : 3,
           repeats: isEdit && saveOnly ? state.editingRepeats || 1 : 1,
           concurrency: Math.min(8, Math.max(1, Number(form.elements.concurrency?.value) || 3)),
           timeoutSec: Math.round((Number(form.elements.timeoutMin.value) || 60) * 60),

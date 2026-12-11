@@ -698,6 +698,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           const raw = await readJsonBody(req, 512000);
           const rerun = Boolean(raw.rerun);
           raw.mode = raw.mode || existing.mode;
+          if (raw.verifyRetries === undefined) raw.verifyRetries = existing.verify_retries;
           let spec;
           let baseSha;
           try {

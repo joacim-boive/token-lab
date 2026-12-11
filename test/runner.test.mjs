@@ -29,6 +29,7 @@ import {
   resolveBaseCommit,
   runReadOnlyPrompt
 } from '../runner.mjs';
+import { extractJsonObject } from '../arena.mjs';
 import { createApp } from '../server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -102,8 +103,8 @@ test('full A/B runner isolates RTK/MCP/instructions, strips harness diff, verifi
       import path from 'node:path';
       const args = process.argv.slice(2);
       if (args.includes('--version')) { console.log('copilot 1.0-test'); process.exit(0); }
-      const pIdx = args.indexOf('-p');
-      const prompt = pIdx !== -1 ? args[pIdx + 1] : '';
+      const pArg = args.find((a) => a.startsWith('--prompt='));
+      const prompt = pArg ? pArg.slice('--prompt='.length) : '';
       const uIdx = args.indexOf('--usage-output-file');
       const usageFile = uIdx !== -1 ? args[uIdx + 1] : null;
       const isJudge = prompt.includes('impartial senior code reviewer');
@@ -453,7 +454,8 @@ test('server exposes /api/experiments REST endpoints, streams SSE progress, rate
     if (args.includes('--version')) { console.log('copilot 1.0-api'); process.exit(0); }
     const uIdx = args.indexOf('--usage-output-file');
     const uFile = uIdx !== -1 ? args[uIdx + 1] : null;
-    if (args.includes('-p') && args[args.indexOf('-p') + 1].includes('impartial senior')) {
+    const pArg = args.find((a) => a.startsWith('--prompt='));
+    if (pArg && pArg.slice('--prompt='.length).includes('impartial senior')) {
       console.log(JSON.stringify({ type: 'assistant.message', data: { content: JSON.stringify({ correctness: 5, completeness: 5, cleanliness: 5, overall: 5, summary: 'Great', issues: [] }) } }));
       process.exit(0);
     }
@@ -644,8 +646,8 @@ test('replay mode inspects branch, overlays PR test files, runs adversarial aren
     import path from 'node:path';
     const args = process.argv.slice(2);
     if (args.includes('--version')) { console.log('copilot 2.0-replay'); process.exit(0); }
-    const pIdx = args.indexOf('-p');
-    const prompt = pIdx !== -1 ? args[pIdx + 1] : '';
+    const pArg = args.find((a) => a.startsWith('--prompt='));
+    const prompt = pArg ? pArg.slice('--prompt='.length) : '';
     const uIdx = args.indexOf('--usage-output-file');
     const uFile = uIdx !== -1 ? args[uIdx + 1] : null;
     if (uFile) writeFileSync(uFile, JSON.stringify({ inputTokens: 2000, cacheReadTokens: 500, outputTokens: 300, model: 'gpt-5.4', turns: 1 }));
@@ -1572,8 +1574,8 @@ test('arena skips automatically when any run fails, rejects unapproved partial r
     import path from 'node:path';
     const args = process.argv.slice(2);
     if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
-    const pIdx = args.indexOf('-p');
-    const prompt = pIdx !== -1 ? args[pIdx + 1] : '';
+    const pArg = args.find((a) => a.startsWith('--prompt='));
+    const prompt = pArg ? pArg.slice('--prompt='.length) : '';
     const mIdx = args.indexOf('--model');
     const model = mIdx !== -1 ? args[mIdx + 1] : '';
 
@@ -1791,8 +1793,8 @@ test('PUT /api/experiments/:id edits A/B and replay experiments (save-only vs sa
     import path from 'node:path';
     const args = process.argv.slice(2);
     if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
-    const pIdx = args.indexOf('-p');
-    const prompt = pIdx !== -1 ? args[pIdx + 1] : '';
+    const pArg = args.find((a) => a.startsWith('--prompt='));
+    const prompt = pArg ? pArg.slice('--prompt='.length) : '';
     if (prompt.includes('SLOW_EDIT_GUARD')) {
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -2187,7 +2189,8 @@ test('replay prTests="tdd" pre-loads failing PR tests into base snapshot, inject
     import path from 'node:path';
     const args = process.argv.slice(2);
     if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
-    const prompt = args[args.indexOf('-p') + 1] || '';
+    const pArg = args.find((a) => a.startsWith('--prompt='));
+    const prompt = pArg ? pArg.slice('--prompt='.length) : '';
     const model = args[args.indexOf('--model') + 1] || '';
     const cwd = process.cwd();
     const testPath = path.join(cwd, 'tests', 'double.test.mjs');
@@ -2587,6 +2590,217 @@ test('buildAgentInvocation passes through MCP config/auth/allowlists for copilot
     else process.env.CODEX_HOME = prevCodex;
     if (prevClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevClaude;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('leading-hyphen prompts are passed safely to copilot, claude, and codex', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-hyphen-prompt-'));
+  const prompt = '- **New account type "DP":** add label\n-- also check unknown codes';
+  try {
+    const wtDir = path.join(tmp, 'wt');
+    await mkdir(wtDir, { recursive: true });
+    const bins = { copilot: 'copilot', claude: 'claude', codex: 'codex' };
+
+    const cop = await buildAgentInvocation(
+      { agent: 'copilot', model: '', rtk: 'off', instructions: 'project', mcp: 'off' },
+      prompt,
+      { wtDir, runTmp: path.join(tmp, 'cop'), customInstrDir: null, bins }
+    );
+    assert.ok(cop.args.includes(`--prompt=${prompt}`));
+    assert.ok(!cop.args.includes('-p'));
+
+    const cla = await buildAgentInvocation(
+      { agent: 'claude', model: '', rtk: 'off', instructions: 'project', mcp: 'off' },
+      prompt,
+      { wtDir, runTmp: path.join(tmp, 'cla'), customInstrDir: null, bins }
+    );
+    assert.ok(cla.args.includes('-p'));
+    assert.deepEqual(cla.args.slice(-2), ['--', prompt]);
+
+    const cdx = await buildAgentInvocation(
+      { agent: 'codex', model: '', rtk: 'off', instructions: 'project', mcp: 'off' },
+      prompt,
+      { wtDir, runTmp: path.join(tmp, 'cdx'), customInstrDir: null, bins }
+    );
+    assert.deepEqual(cdx.args.slice(-2), ['--', prompt]);
+
+    const echoStub = await writeStub(
+      tmp,
+      'echo-args',
+      `
+      console.log(JSON.stringify({ argv: process.argv.slice(2) }));
+      process.exit(0);
+      `
+    );
+    const stubBins = { copilot: echoStub, claude: echoStub, codex: echoStub };
+
+    const roCop = JSON.parse(
+      (await runReadOnlyPrompt(prompt, { agent: 'copilot', bins: stubBins })).stdout.trim()
+    ).argv;
+    assert.ok(roCop.includes(`--prompt=${prompt}`));
+    assert.ok(!roCop.includes('-p'));
+
+    const roCla = JSON.parse(
+      (await runReadOnlyPrompt(prompt, { agent: 'claude', bins: stubBins })).stdout.trim()
+    ).argv;
+    assert.ok(roCla.includes('-p'));
+    assert.deepEqual(roCla.slice(-2), ['--', prompt]);
+
+    const roCdx = JSON.parse(
+      (await runReadOnlyPrompt(prompt, { agent: 'codex', bins: stubBins })).stdout.trim()
+    ).argv;
+    assert.deepEqual(roCdx.slice(-2), ['--', prompt]);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('verify retry loop feeds failing verify output back to agent and respects verifyRetries cap', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-verify-retry-'));
+  const repo = await initTempRepo(tmp);
+  const db = new DatabaseSync(path.join(tmp, 'lab.sqlite'));
+  initExperimentSchema(db);
+  const promptsSeen = [];
+  const logFile = path.join(tmp, 'attempts.jsonl');
+  try {
+    const baseSha = await resolveBaseCommit(repo, 'HEAD');
+    const fakeCopilot = await writeStub(
+      tmp,
+      'retry-copilot',
+      `
+      import { appendFileSync, writeFileSync } from 'node:fs';
+      import path from 'node:path';
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      const pArg = args.find((a) => a.startsWith('--prompt='));
+      const prompt = pArg ? pArg.slice('--prompt='.length) : '';
+      const mIdx = args.indexOf('--model');
+      const model = mIdx !== -1 ? args[mIdx + 1] : '';
+      const uIdx = args.indexOf('--usage-output-file');
+      const uFile = uIdx !== -1 ? args[uIdx + 1] : null;
+      appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ model, prompt }) + '\\n');
+      if (model === 'fix-on-retry-2' && prompt.includes('retry 2/3')) {
+        writeFileSync(path.join(process.cwd(), 'app.js'), 'export const add = (a, b) => a + b;\\n');
+      } else {
+        writeFileSync(path.join(process.cwd(), 'app.js'), 'export const add = (a, b) => a - b;\\n');
+      }
+      if (uFile) {
+        writeFileSync(uFile, JSON.stringify({ inputTokens: 1000, cacheReadTokens: 200, outputTokens: 100, model, turns: 1 }));
+      }
+      process.exit(0);
+      `
+    );
+
+    const runner = createExperimentRunner(db, {
+      bins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+      killGraceMs: 100
+    });
+
+    // 1. Default verifyRetries (3): recovers on retry 2 (3 total verify attempts), accumulates usage
+    const spec1 = normalizeExperimentSpec({
+      name: 'Retry Recovery',
+      repo,
+      baseRef: baseSha,
+      prompt: 'Fix add(a, b)',
+      verifyCmd: 'node check.mjs',
+      variants: [
+        { id: 'v-fix', label: 'fix', agent: 'copilot', model: 'fix-on-retry-2' },
+        { id: 'v-fail', label: 'always-fail', agent: 'copilot', model: 'always-fail' }
+      ]
+    });
+    assert.equal(spec1.verifyRetries, 3);
+    const exp1 = createExperimentRecord(db, spec1, baseSha);
+    await runner.enqueue(exp1.id);
+    await runner.waitForIdle();
+
+    const done1 = getExperiment(db, exp1.id);
+    const fixRun = done1.runs.find((r) => r.variant_id === 'v-fix');
+    const failRun = done1.runs.find((r) => r.variant_id === 'v-fail');
+    assert.equal(fixRun.verify_exit_code, 0);
+    assert.equal(fixRun.verify_attempts, 3);
+    assert.equal(fixRun.input_tokens, 3000, 'accumulates input tokens across 3 attempts');
+    assert.equal(fixRun.turns, 3);
+
+    assert.notEqual(failRun.verify_exit_code, 0);
+    assert.equal(failRun.verify_attempts, 4, 'initial attempt + 3 retries = 4 verify attempts');
+    assert.equal(failRun.input_tokens, 4000);
+
+    const entries = (await readFile(logFile, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    for (const e of entries) promptsSeen.push(e);
+    const retryPrompt = promptsSeen.find(
+      (e) => e.model === 'fix-on-retry-2' && e.prompt.includes('retry 1/3')
+    );
+    assert.ok(retryPrompt, 'retry prompt sent after failing verify');
+    assert.match(retryPrompt.prompt, /Verification command: node check\.mjs/);
+    assert.match(retryPrompt.prompt, /AssertionError|ERR_ASSERTION|exit code|Exit code:/i);
+
+    // 2. verifyRetries: 0 disables retries (single attempt only)
+    const spec2 = normalizeExperimentSpec({
+      name: 'No Retries',
+      repo,
+      baseRef: baseSha,
+      prompt: 'Fix add(a, b)',
+      verifyCmd: 'node check.mjs',
+      verifyRetries: 0,
+      variants: [{ id: 'v-zero', label: 'zero', agent: 'copilot', model: 'always-fail' }]
+    });
+    assert.equal(spec2.verifyRetries, 0);
+    const exp2 = createExperimentRecord(db, spec2, baseSha);
+    await runner.enqueue(exp2.id);
+    await runner.waitForIdle();
+
+    const done2 = getExperiment(db, exp2.id);
+    assert.notEqual(done2.runs[0].verify_exit_code, 0);
+    assert.equal(done2.runs[0].verify_attempts, 1);
+    assert.equal(done2.runs[0].input_tokens, 1000);
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runReadOnlyPrompt preserves NDJSON stdout beyond 256KB and disables copilot streaming/tools', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-ro-large-'));
+  try {
+    const argvFile = path.join(tmp, 'argv.json');
+    const fakeCopilot = await writeStub(
+      tmp,
+      'large-ndjson-copilot',
+      `
+      import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
+      // Emit >300KB of echoed user.message + deltas before the final assistant.message JSON
+      console.log(JSON.stringify({ type: 'user.message', data: { content: 'x'.repeat(200000) } }));
+      for (let i = 0; i < 400; i++) {
+        console.log(JSON.stringify({ type: 'assistant.reasoning_delta', data: { deltaContent: 'r'.repeat(260) } }));
+      }
+      console.log(JSON.stringify({
+        type: 'assistant.message',
+        data: { content: JSON.stringify({ scores: { 'Candidate A': { overall: 4.5 } }, winner: 'Candidate A', executiveSummary: 'Clean.' }) }
+      }));
+      `
+    );
+
+    const res = await runReadOnlyPrompt('judge prompt', {
+      agent: 'copilot',
+      bins: { copilot: fakeCopilot }
+    });
+    assert.ok(Buffer.byteLength(res.stdout, 'utf8') > 256 * 1024);
+    const parsed = extractJsonObject(res.stdout);
+    assert.equal(parsed?.winner, 'Candidate A');
+
+    const argv = JSON.parse(await readFile(argvFile, 'utf8'));
+    const streamIdx = argv.indexOf('--stream');
+    assert.notEqual(streamIdx, -1, 'copilot read-only prompt should pass --stream off');
+    assert.equal(argv[streamIdx + 1], 'off');
+    const toolsIdx = argv.indexOf('--available-tools');
+    assert.notEqual(toolsIdx, -1, 'copilot read-only prompt should pass --available-tools ""');
+    assert.equal(argv[toolsIdx + 1], '');
+  } finally {
     await rm(tmp, { recursive: true, force: true });
   }
 });

@@ -7,6 +7,7 @@ import http from 'node:http';
 import {
   assessArenaEligibility,
   buildVerifyScriptOptions,
+  calcTokPerSec,
   rectsIntersect,
   selectData,
   selectExperimentRange,
@@ -1235,6 +1236,14 @@ test('computeExperimentSummary aggregates speed, tokens/success, RTK savings and
   assert.equal(rtk.tokensPerSuccess, 60000);
   assert.equal(Math.round(rtk.deltaTokensPerSuccessPct), -40);
   assert.equal(Math.round(rtk.deltaDurationPct), -25);
+  assert.equal(base.medianTokPerSec, 500);
+  assert.equal(base.deltaTokPerSecPct, 0);
+  assert.equal(Math.round(rtk.medianTokPerSec), 333);
+  assert.equal(Math.round(rtk.deltaTokPerSecPct), -33);
+  assert.equal(calcTokPerSec(0, 1000), null);
+  assert.equal(calcTokPerSec(500, 0), null);
+  assert.equal(calcTokPerSec(500, null), null);
+  assert.equal(calcTokPerSec(500, 2000), 250);
   assert.equal(rtk.rtkSavedTokens, 18000);
   assert.equal(rtk.deltaJudge, 0.5);
   assert.equal(rtk.deltaHuman, 1);
