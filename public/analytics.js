@@ -72,6 +72,155 @@ export function filterExperimentsByProject(experiments, project) {
   return list.filter((e) => sameProjectPath(e?.repo, project));
 }
 
+export function experimentModels(exp) {
+  if (!exp) return [];
+  const seen = new Map();
+  const add = (m) => {
+    const clean = String(m ?? '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) seen.set(key, clean);
+  };
+  for (const v of exp.variants || []) add(v?.model);
+  for (const r of exp.runs || []) {
+    if (r?.is_reference) continue;
+    add(r?.config?.model);
+  }
+  return [...seen.values()];
+}
+
+function experimentSearchText(exp, models) {
+  const parts = [
+    exp?.name,
+    exp?.repo,
+    exp?.repo ? projectName(exp.repo) : '',
+    exp?.base_ref,
+    exp?.prompt,
+    exp?.source?.prTitle,
+    exp?.source?.prId,
+    exp?.source?.branch,
+    ...models
+  ];
+  for (const v of exp?.variants || []) {
+    parts.push(v?.label, v?.agent);
+  }
+  for (const r of exp?.runs || []) {
+    if (r?.is_reference) continue;
+    parts.push(r?.variant_label, r?.config?.agent);
+  }
+  return parts.filter(Boolean).join(' ').toLowerCase();
+}
+
+function matchesModels(expModelKeys, selectedKeys, matchMode) {
+  if (!selectedKeys.size) return true;
+  if (matchMode === 'exact') {
+    if (expModelKeys.size !== selectedKeys.size) return false;
+  }
+  for (const k of selectedKeys) {
+    if (!expModelKeys.has(k)) return false;
+  }
+  return true;
+}
+
+export function filterExperiments(
+  experiments,
+  { project = '', models = [], matchMode = 'all', query = '' } = {}
+) {
+  const list = filterExperimentsByProject(experiments, project);
+  const selectedKeys = new Set(
+    [...(models || [])]
+      .map((m) =>
+        String(m ?? '')
+          .trim()
+          .toLowerCase()
+      )
+      .filter(Boolean)
+  );
+  const terms = String(query || '')
+    .trim()
+    .toLowerCase()
+    .split(/[\s,+]+/)
+    .filter(Boolean);
+
+  if (!selectedKeys.size && !terms.length) return list;
+
+  return list.filter((exp) => {
+    const expModels = experimentModels(exp);
+    if (selectedKeys.size) {
+      const expModelKeys = new Set(expModels.map((m) => m.toLowerCase()));
+      if (!matchesModels(expModelKeys, selectedKeys, matchMode)) return false;
+    }
+    if (terms.length) {
+      const hay = experimentSearchText(exp, expModels);
+      if (!terms.every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  });
+}
+
+export function collectExperimentModels(
+  experiments = [],
+  { selectedModels = [], matchMode = 'all', query = '' } = {}
+) {
+  const list = experiments || [];
+  const selectedByKey = new Map();
+  for (const m of selectedModels || []) {
+    const clean = String(m ?? '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!selectedByKey.has(key)) selectedByKey.set(key, clean);
+  }
+
+  const terms = String(query || '')
+    .trim()
+    .toLowerCase()
+    .split(/[\s,+]+/)
+    .filter(Boolean);
+
+  const byKey = new Map();
+  const expEntries = [];
+  for (const exp of list) {
+    const models = experimentModels(exp);
+    const modelKeys = new Set(models.map((m) => m.toLowerCase()));
+    for (const m of models) {
+      const key = m.toLowerCase();
+      let rec = byKey.get(key);
+      if (!rec) {
+        rec = { key, model: m, totalCount: 0 };
+        byKey.set(key, rec);
+      }
+      rec.totalCount += 1;
+    }
+    const queryOk =
+      !terms.length || terms.every((t) => experimentSearchText(exp, models).includes(t));
+    if (queryOk) expEntries.push(modelKeys);
+  }
+
+  for (const [key, model] of selectedByKey) {
+    if (!byKey.has(key)) byKey.set(key, { key, model, totalCount: 0 });
+  }
+
+  const selectedKeys = new Set(selectedByKey.keys());
+  const out = [];
+  for (const rec of byKey.values()) {
+    const selected = selectedKeys.has(rec.key);
+    const targetKeys = selected ? selectedKeys : new Set([...selectedKeys, rec.key]);
+    let matchCount = 0;
+    for (const expModelKeys of expEntries) {
+      if (matchesModels(expModelKeys, targetKeys, matchMode)) matchCount += 1;
+    }
+    out.push({
+      model: rec.model,
+      totalCount: rec.totalCount,
+      matchCount,
+      selected
+    });
+  }
+
+  out.sort((a, b) => b.totalCount - a.totalCount || a.model.localeCompare(b.model));
+  return out;
+}
+
 export function collectProjectOptions(sessions = [], experiments = []) {
   const byNorm = new Map();
   for (const s of sessions || []) {
@@ -263,7 +412,13 @@ function scaledTurns(session, subsetLen) {
 
 export const DEFAULT_PERIOD = 'today';
 export const VALID_PERIODS = new Set(['live1h', 'today', '7', '30', '90', '0']);
-export const VALID_TABS = new Set(['overview', 'branches', 'experiments', 'sessions']);
+export const VALID_TABS = new Set([
+  'overview',
+  'branches',
+  'experiments',
+  'highscores',
+  'sessions'
+]);
 export const SELECTION_STORAGE_KEY = 'token-lab.selections.v1';
 
 const nonEmptyString = (v) => (typeof v === 'string' ? v : '');
@@ -1903,4 +2058,354 @@ export function selectExperimentRange(
 
 export function rectsIntersect(a, b) {
   return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+}
+
+function runConfigOf(run, exp) {
+  if (run?.config && typeof run.config === 'object') return run.config;
+  if (typeof run?.config_json === 'string') {
+    try {
+      return JSON.parse(run.config_json || '{}');
+    } catch {}
+  }
+  const variant = (exp?.variants || []).find((v) => v.id === (run?.variant_id || run?.variantId));
+  return variant || {};
+}
+
+function highscoreSettingsTags(cfg) {
+  const tags = [];
+  if (cfg.effort && cfg.effort !== 'default') tags.push(`effort:${cfg.effort}`);
+  if (cfg.rtk && cfg.rtk !== 'off') tags.push(`rtk:${cfg.rtk}`);
+  if (cfg.instructions && cfg.instructions !== 'project') tags.push(`instr:${cfg.instructions}`);
+  if (cfg.mcp === 'default') tags.push('mcp:on');
+  return tags;
+}
+
+function highscoreBucketKey(cfg, groupBy) {
+  const agent = String(cfg.agent || 'copilot')
+    .trim()
+    .toLowerCase();
+  const rawModel = String(cfg.model ?? '').trim();
+  const modelKey = rawModel ? rawModel.toLowerCase() : `default:${agent}`;
+  const modelDisplay = rawModel || `default (${agent})`;
+  if (groupBy === 'config') {
+    const effort = String(cfg.effort || 'default').toLowerCase();
+    const rtk = String(cfg.rtk || 'off').toLowerCase();
+    const instructions = String(cfg.instructions || 'project').toLowerCase();
+    const mcp = String(cfg.mcp || 'off').toLowerCase();
+    return {
+      key: `${modelKey}|${agent}|${effort}|${rtk}|${instructions}|${mcp}`,
+      model: modelDisplay,
+      hasExplicitModel: Boolean(rawModel),
+      agent,
+      config: { agent, model: rawModel, effort, rtk, instructions, mcp }
+    };
+  }
+  return {
+    key: modelKey,
+    model: modelDisplay,
+    hasExplicitModel: Boolean(rawModel),
+    agent,
+    config: null
+  };
+}
+
+function compareNullable(a, b, dir) {
+  const aNil = a === null || a === undefined || !Number.isFinite(a);
+  const bNil = b === null || b === undefined || !Number.isFinite(b);
+  if (aNil && bNil) return 0;
+  if (aNil) return 1;
+  if (bNil) return -1;
+  return (a - b) * dir;
+}
+
+export function computeExperimentHighscores(
+  experiments = [],
+  {
+    project = '',
+    mode = 'all',
+    agent = '',
+    groupBy = 'model',
+    minRuns = 1,
+    scoredOnly = false,
+    query = '',
+    sort = { key: 'score', dir: -1 }
+  } = {}
+) {
+  const projectExps = filterExperimentsByProject(experiments, project);
+  const modeFilter = mode === 'ab' || mode === 'replay' ? mode : 'all';
+  const modeExps =
+    modeFilter === 'all'
+      ? projectExps
+      : projectExps.filter((e) => (e?.mode || 'ab') === modeFilter);
+
+  const agentFilter = String(agent || '')
+    .trim()
+    .toLowerCase();
+  const availableAgentSet = new Set();
+  const buckets = new Map();
+  const countedExpIds = new Set();
+  let totalRuns = 0;
+
+  for (const exp of modeExps) {
+    const runToBucketKey = new Map();
+    for (const r of exp?.runs || []) {
+      if (r?.is_reference) continue;
+      if (!COMPLETED_RUN_STATUSES.has(r?.status)) continue;
+      const cfg = runConfigOf(r, exp);
+      const runAgent = String(cfg.agent || 'copilot')
+        .trim()
+        .toLowerCase();
+      availableAgentSet.add(runAgent);
+      if (agentFilter && runAgent !== agentFilter) continue;
+
+      const info = highscoreBucketKey(cfg, groupBy);
+      let b = buckets.get(info.key);
+      if (!b) {
+        b = {
+          key: info.key,
+          model: info.model,
+          hasExplicitModel: info.hasExplicitModel,
+          config: info.config,
+          settingsTags: info.config ? highscoreSettingsTags(info.config) : [],
+          agents: new Set(),
+          expIds: new Set(),
+          expNames: new Set(),
+          runs: 0,
+          passedRuns: 0,
+          durations: [],
+          totals: [],
+          costs: [],
+          judgeScores: [],
+          humanScores: [],
+          arenaScores: [],
+          arenaBattles: 0,
+          arenaWins: 0
+        };
+        buckets.set(info.key, b);
+      }
+
+      b.agents.add(runAgent);
+      b.expIds.add(exp.id);
+      if (exp.name) b.expNames.add(exp.name);
+      b.runs += 1;
+      totalRuns += 1;
+      countedExpIds.add(exp.id);
+      if (runPassed(r, exp)) b.passedRuns += 1;
+      if (Number.isFinite(r.duration_ms) && r.duration_ms >= 0) b.durations.push(r.duration_ms);
+      if (Number.isFinite(r.total_tokens) && r.total_tokens >= 0) b.totals.push(r.total_tokens);
+      if (Number.isFinite(r.est_cost_usd) && r.est_cost_usd >= 0) b.costs.push(r.est_cost_usd);
+      if (Number.isFinite(r.judge_score)) b.judgeScores.push(r.judge_score);
+      if (Number.isFinite(r.human_score)) b.humanScores.push(r.human_score);
+      if (r.id) runToBucketKey.set(r.id, info.key);
+    }
+
+    const arena = exp?.arena_result;
+    const bmap = arena?.blindingMap;
+    const verdict = arena?.verdict;
+    if (bmap && verdict) {
+      for (const [label, meta] of Object.entries(bmap)) {
+        if (!meta || meta.isReference) continue;
+        const bKey = meta.runId ? runToBucketKey.get(meta.runId) : null;
+        if (!bKey) continue;
+        const b = buckets.get(bKey);
+        if (!b) continue;
+        b.arenaBattles += 1;
+        if (verdict.outcome !== 'no_passing_candidate' && verdict.winner === label) {
+          b.arenaWins += 1;
+        }
+        const sc = verdict.scores?.[label];
+        if (sc && !sc.disqualified && Number.isFinite(sc.overall)) {
+          b.arenaScores.push(sc.overall);
+        }
+      }
+    }
+  }
+
+  const rawEntries = [...buckets.values()].map((b) => {
+    const passRate = b.runs > 0 ? (b.passedRuns / b.runs) * 100 : null;
+    const arenaWinRate = b.arenaBattles > 0 ? (b.arenaWins / b.arenaBattles) * 100 : null;
+    const avgArenaScore = mean(b.arenaScores);
+    const avgJudgeScore = mean(b.judgeScores);
+    const avgHumanScore = mean(b.humanScores);
+    const allQuality = [...b.arenaScores, ...b.judgeScores, ...b.humanScores];
+    const qualityScore = mean(allQuality);
+    const sumTokens = b.totals.reduce((s, x) => s + x, 0);
+    const sumCost = b.costs.reduce((s, x) => s + x, 0);
+    const medianDurationMs = median(b.durations);
+    const medianTokens = median(b.totals);
+    const medianCostUsd = median(b.costs);
+    const tokensPerSuccess = b.passedRuns > 0 && b.totals.length ? sumTokens / b.passedRuns : null;
+    const costPerSuccess = b.passedRuns > 0 && b.costs.length ? sumCost / b.passedRuns : null;
+    const qualityPerDollar =
+      qualityScore !== null && medianCostUsd !== null && medianCostUsd > 0
+        ? qualityScore / medianCostUsd
+        : null;
+
+    return {
+      key: b.key,
+      model: b.model,
+      hasExplicitModel: b.hasExplicitModel,
+      config: b.config,
+      settingsTags: b.settingsTags,
+      agents: [...b.agents].toSorted(),
+      experiments: b.expIds.size,
+      expNames: [...b.expNames],
+      runs: b.runs,
+      passedRuns: b.passedRuns,
+      passRate,
+      arenaBattles: b.arenaBattles,
+      arenaWins: b.arenaWins,
+      arenaWinRate,
+      avgArenaScore,
+      avgJudgeScore,
+      avgHumanScore,
+      qualityScore,
+      medianDurationMs,
+      medianTokens,
+      medianCostUsd,
+      totalCostUsd: sumCost,
+      tokensPerSuccess,
+      costPerSuccess,
+      qualityPerDollar,
+      score: 0
+    };
+  });
+
+  // Compute relative efficiency baseline across all entries in scope
+  const posCosts = rawEntries
+    .map((e) => e.costPerSuccess)
+    .filter((x) => Number.isFinite(x) && x > 0);
+  const posToks = rawEntries
+    .map((e) => e.tokensPerSuccess)
+    .filter((x) => Number.isFinite(x) && x > 0);
+  const posDurs = rawEntries
+    .map((e) => e.medianDurationMs)
+    .filter((x) => Number.isFinite(x) && x > 0);
+  const minCostPerSuccess = posCosts.length ? Math.min(...posCosts) : null;
+  const minTokensPerSuccess = posToks.length ? Math.min(...posToks) : null;
+  const minDurationMs = posDurs.length ? Math.min(...posDurs) : null;
+
+  for (const e of rawEntries) {
+    let weighted = 0;
+    let totalWeight = 0;
+    if (e.passRate !== null) {
+      weighted += (e.passRate / 100) * 0.45;
+      totalWeight += 0.45;
+    }
+    if (e.qualityScore !== null) {
+      weighted += Math.min(1, Math.max(0, e.qualityScore / 5)) * 0.3;
+      totalWeight += 0.3;
+    }
+    if (e.arenaWinRate !== null) {
+      weighted += (e.arenaWinRate / 100) * 0.15;
+      totalWeight += 0.15;
+    }
+    let eff = null;
+    if (minCostPerSuccess !== null && e.costPerSuccess > 0) {
+      eff = Math.min(1, minCostPerSuccess / e.costPerSuccess);
+    } else if (minTokensPerSuccess !== null && e.tokensPerSuccess > 0) {
+      eff = Math.min(1, minTokensPerSuccess / e.tokensPerSuccess);
+    } else if (minDurationMs !== null && e.passedRuns > 0 && e.medianDurationMs > 0) {
+      eff = Math.min(1, minDurationMs / e.medianDurationMs);
+    } else if (e.runs > 0) {
+      eff = 0;
+    }
+    if (eff !== null) {
+      weighted += eff * 0.1;
+      totalWeight += 0.1;
+    }
+    e.score = totalWeight > 0 ? Math.round((weighted / totalWeight) * 1000) / 10 : 0;
+  }
+
+  const minRunsNum = Math.max(1, Math.round(Number(minRuns) || 1));
+  const terms = String(query || '')
+    .trim()
+    .toLowerCase()
+    .split(/[\s,+]+/)
+    .filter(Boolean);
+
+  const filtered = rawEntries.filter((e) => {
+    if (e.runs < minRunsNum) return false;
+    if (scoredOnly && e.qualityScore === null && e.arenaBattles === 0) return false;
+    if (terms.length) {
+      const hay = [e.model, ...e.agents, ...e.settingsTags, ...e.expNames].join(' ').toLowerCase();
+      if (!terms.every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  });
+
+  const sortKey = sort?.key || 'score';
+  const sortDir = sort?.dir === 1 ? 1 : -1;
+
+  const sorted = filtered.toSorted((a, b) => {
+    let cmp = 0;
+    if (sortKey === 'model') cmp = a.model.localeCompare(b.model) * sortDir;
+    else if (sortKey === 'passRate') cmp = compareNullable(a.passRate, b.passRate, sortDir);
+    else if (sortKey === 'arenaWinRate') {
+      cmp =
+        compareNullable(a.arenaWinRate, b.arenaWinRate, sortDir) ||
+        (a.arenaWins - b.arenaWins) * sortDir;
+    } else if (sortKey === 'quality')
+      cmp = compareNullable(a.qualityScore, b.qualityScore, sortDir);
+    else if (sortKey === 'duration')
+      cmp = compareNullable(a.medianDurationMs, b.medianDurationMs, sortDir);
+    else if (sortKey === 'tokens') cmp = compareNullable(a.medianTokens, b.medianTokens, sortDir);
+    else if (sortKey === 'tokensPerPass')
+      cmp = compareNullable(a.tokensPerSuccess, b.tokensPerSuccess, sortDir);
+    else if (sortKey === 'cost') cmp = compareNullable(a.costPerSuccess, b.costPerSuccess, sortDir);
+    else if (sortKey === 'runs') cmp = (a.runs - b.runs) * sortDir;
+    else if (sortKey === 'experiments') cmp = (a.experiments - b.experiments) * sortDir;
+    else cmp = (a.score - b.score) * sortDir;
+
+    if (cmp !== 0) return cmp;
+    return (
+      b.score - a.score ||
+      (b.passRate ?? -1) - (a.passRate ?? -1) ||
+      b.runs - a.runs ||
+      a.model.localeCompare(b.model)
+    );
+  });
+
+  const byScoreDesc = [...filtered].toSorted(
+    (a, b) => b.score - a.score || b.runs - a.runs || a.model.localeCompare(b.model)
+  );
+  const arenaEligible = filtered.filter((e) => e.arenaBattles > 0);
+  arenaEligible.sort(
+    (a, b) =>
+      (b.arenaWinRate ?? -1) - (a.arenaWinRate ?? -1) ||
+      b.arenaWins - a.arenaWins ||
+      b.score - a.score
+  );
+  const qualityEligible = filtered.filter((e) => e.qualityScore !== null);
+  qualityEligible.sort(
+    (a, b) => (b.qualityScore ?? -1) - (a.qualityScore ?? -1) || b.runs - a.runs
+  );
+  const passingEntries = filtered.filter((e) => e.passedRuns > 0);
+  const fastest =
+    passingEntries
+      .filter((e) => e.medianDurationMs !== null)
+      .toSorted((a, b) => a.medianDurationMs - b.medianDurationMs)[0] || null;
+  const bestValue =
+    passingEntries
+      .filter((e) => e.costPerSuccess !== null && e.costPerSuccess > 0)
+      .toSorted((a, b) => a.costPerSuccess - b.costPerSuccess)[0] ||
+    passingEntries
+      .filter((e) => e.tokensPerSuccess !== null && e.tokensPerSuccess > 0)
+      .toSorted((a, b) => a.tokensPerSuccess - b.tokensPerSuccess)[0] ||
+    null;
+
+  return {
+    entries: sorted,
+    totalEntries: rawEntries.length,
+    totalExperiments: countedExpIds.size,
+    totalRuns,
+    availableAgents: [...availableAgentSet].toSorted(),
+    leaders: {
+      overall: byScoreDesc[0] || null,
+      arena: arenaEligible[0] || null,
+      quality: qualityEligible[0] || null,
+      fastest,
+      bestValue
+    }
+  };
 }

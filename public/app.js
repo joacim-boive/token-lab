@@ -3,10 +3,12 @@ import {
   attributePromptCosts,
   buildTimeSeries,
   buildVerifyScriptOptions,
+  collectExperimentModels,
   collectProjectOptions,
   computeBranchCosts,
   computeBranchTotalForSession,
   computeBreakdowns,
+  computeExperimentHighscores,
   computeExperimentSummary,
   computeHeatmaps,
   computeInsights,
@@ -15,6 +17,8 @@ import {
   computeRecentFeed,
   computeSessionXray,
   downsample,
+  experimentModels,
+  filterExperiments,
   filterExperimentsByProject,
   localDateKey,
   median,
@@ -138,6 +142,16 @@ const ui = {
   selectedExpIds: new Set(),
   expAnchorId: null,
   bulkDeletingExps: false,
+  expSearch: '',
+  expModels: new Set(),
+  expMatchMode: 'all',
+  hsSearch: '',
+  hsGroupBy: 'model',
+  hsMode: 'all',
+  hsAgent: '',
+  hsMinRuns: 1,
+  hsScoredOnly: false,
+  hsSort: { key: 'score', dir: -1 },
   expLiveRuns: new Map(),
   expArenaProgress: null,
   manualCrossModel: false,
@@ -217,7 +231,8 @@ const AGENT_OPTIONS = ['copilot', 'claude', 'codex'];
 
 const FILTER_IDS = ['period', 'provider', 'project', 'branch', 'model'];
 const TAB_FILTERS = {
-  experiments: new Set(['project'])
+  experiments: new Set(['project']),
+  highscores: new Set(['project'])
 };
 
 function visibleFilterIds(tab = ui.tab) {
@@ -1665,8 +1680,13 @@ function renderManualCohortsSection(sessions) {
   </div>`;
 }
 
-function visibleExperiments() {
-  return filterExperimentsByProject(expState.experiments || [], $('project')?.value || '');
+function visibleExperiments(project = $('project')?.value || '') {
+  return filterExperiments(expState.experiments || [], {
+    project,
+    models: ui.expModels,
+    matchMode: ui.expMatchMode,
+    query: ui.expSearch
+  });
 }
 
 function renderExpTopActions(selectedCount, totalCount) {
@@ -1704,7 +1724,15 @@ function renderExpBulkBar(selectedCount, totalCount) {
 
 function experimentsView(project) {
   const allExps = expState.experiments || [];
-  const exps = filterExperimentsByProject(allExps, project);
+  const projectExps = filterExperimentsByProject(allExps, project);
+  const exps = visibleExperiments(project);
+  const hasSearch = Boolean(ui.expSearch.trim() || ui.expModels.size);
+  const modelPills = collectExperimentModels(projectExps, {
+    selectedModels: ui.expModels,
+    matchMode: ui.expMatchMode,
+    query: ui.expSearch
+  });
+  const selectedModelKeys = new Set([...ui.expModels].map((m) => m.toLowerCase()));
   const visibleIds = new Set(exps.map((e) => e.id));
   for (const id of ui.selectedExpIds) {
     if (!visibleIds.has(id)) ui.selectedExpIds.delete(id);
@@ -1720,11 +1748,66 @@ function experimentsView(project) {
   }
   const selected = exps.find((e) => e.id === ui.selectedExpId) || null;
 
+  const filterBarHtml =
+    projectExps.length || hasSearch
+      ? `<div class="exp-filter-bar">
+          <div class="exp-search-row">
+            <input
+              id="exp-search"
+              type="search"
+              value="${esc(ui.expSearch)}"
+              placeholder="Search models (e.g. opus + gpt-5), name, PR, branch…"
+              aria-label="Search experiments"
+            />
+            ${
+              ui.expModels.size > 0
+                ? `<div class="seg" role="group" aria-label="Model combination match mode">
+                    <button type="button" class="${ui.expMatchMode === 'all' ? 'active' : ''}" data-exp-match-mode="all" title="Match experiments containing all selected models (and possibly others)">Includes all</button>
+                    <button type="button" class="${ui.expMatchMode === 'exact' ? 'active' : ''}" data-exp-match-mode="exact" title="Match experiments with only this exact set of models">Exact set</button>
+                  </div>`
+                : ''
+            }
+            ${
+              hasSearch
+                ? `<span class="exp-filter-count mono">${exps.length}/${projectExps.length} shown</span>
+                   <button type="button" class="mini-btn" data-exp-clear-filters="1">Clear</button>`
+                : ''
+            }
+          </div>
+          ${
+            modelPills.length
+              ? `<div class="exp-model-pills" role="group" aria-label="Filter experiments by model combination">
+                  <span class="exp-model-pills-label">Models</span>
+                  ${modelPills
+                    .map(
+                      (p) =>
+                        `<button type="button" class="exp-model-pill ${p.selected ? 'active' : ''} ${!p.selected && p.matchCount === 0 ? 'is-zero' : ''}" data-exp-model="${esc(p.model)}" aria-pressed="${p.selected ? 'true' : 'false'}" title="${p.selected ? `Remove ${esc(p.model)} filter` : `Filter to runs including ${esc(p.model)} (${p.matchCount} matching)`}">${esc(p.model)}${p.selected ? ' <span class="exp-model-pill-x" aria-hidden="true">×</span>' : ` <span class="exp-model-pill-cnt">${p.matchCount}</span>`}</button>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>`
+      : '';
+
   const listHtml = exps.length
     ? `<div class="exp-list">${exps
         .map((e) => {
           const sum = computeExperimentSummary(e, e.runs || []);
           const isMulti = ui.selectedExpIds.has(e.id);
+          const models = experimentModels(e);
+          const shownModels = models.slice(0, 4);
+          const extraModels = models.length - shownModels.length;
+          const modelsHtml = shownModels.length
+            ? `<div class="exp-card-models">${shownModels
+                .map(
+                  (m) =>
+                    `<span class="exp-card-model ${selectedModelKeys.has(m.toLowerCase()) ? 'active' : ''}" title="${esc(m)}">${esc(m)}</span>`
+                )
+                .join(
+                  ''
+                )}${extraModels > 0 ? `<span class="exp-card-model">+${extraModels}</span>` : ''}</div>`
+            : '';
           return `<div class="exp-card ${e.id === selected?.id ? 'selected' : ''} ${isMulti ? 'multi-selected' : ''}" data-exp-id="${esc(e.id)}">
             <button type="button" class="exp-card-select" data-select-exp="${esc(e.id)}" aria-pressed="${isMulti ? 'true' : 'false'}">
               <div class="exp-card-title">${esc(e.name)}</div>
@@ -1736,14 +1819,17 @@ function experimentsView(project) {
                 <span>${e.mode === 'replay' ? 'Replay · ' : ''}${e.variants.length} var · ${sum.passedRuns}/${sum.totalRuns} pass</span>
                 <span>${fmtDate(e.created_at)}</span>
               </div>
+              ${modelsHtml}
             </button>
             <button type="button" class="exp-card-delete" data-exp-delete="${esc(e.id)}" aria-label="${isMulti && ui.selectedExpIds.size > 1 ? `Delete ${ui.selectedExpIds.size} selected experiments` : `Delete ${esc(e.name)}`}" title="${isMulti && ui.selectedExpIds.size > 1 ? `Delete ${ui.selectedExpIds.size} selected experiments` : 'Delete experiment'}">×</button>
           </div>`;
         })
         .join('')}</div>`
-    : project && allExps.length
-      ? `<p class="muted" style="margin-top:10px">No experiments for <strong>${esc(projectName(project))}</strong>. Clear the Project filter to view all ${allExps.length}, or create one above.</p>`
-      : '<p class="muted" style="margin-top:10px">No experiments yet. Click <strong>Replay PR / Branch</strong> to recreate a real PR and run a blind adversarial battle, or <strong>+ New A/B Experiment</strong> for custom prompts.</p>';
+    : hasSearch && projectExps.length
+      ? `<p class="muted" style="margin-top:10px">No matching experiments.${ui.expModels.size > 0 && ui.expMatchMode === 'exact' ? ' Try switching to <strong>Includes all</strong> or clearing filters.' : ''} <button type="button" class="mini-btn" style="margin-left:6px" data-exp-clear-filters="1">Clear search</button></p>`
+      : project && allExps.length
+        ? `<p class="muted" style="margin-top:10px">No experiments for <strong>${esc(projectName(project))}</strong>. Clear the Project filter to view all ${allExps.length}, or create one above.</p>`
+        : '<p class="muted" style="margin-top:10px">No experiments yet. Click <strong>Replay PR / Branch</strong> to recreate a real PR and run a blind adversarial battle, or <strong>+ New A/B Experiment</strong> for custom prompts.</p>';
 
   return `<div class="panel">
       <div class="exp-top-bar">
@@ -1755,11 +1841,267 @@ function experimentsView(project) {
           ${renderExpTopActions(ui.selectedExpIds.size, exps.length)}
         </div>
       </div>
+      ${filterBarHtml}
       ${listHtml}
     </div>
     ${renderExpBulkBar(ui.selectedExpIds.size, exps.length)}
     ${selected ? renderSelectedExperiment(selected) : ''}
     ${renderManualCohortsSection(projectSessions)}`;
+}
+
+function highscoresView(project) {
+  const allExps = expState.experiments || [];
+  const board = computeExperimentHighscores(allExps, {
+    project,
+    mode: ui.hsMode,
+    agent: ui.hsAgent,
+    groupBy: ui.hsGroupBy,
+    minRuns: ui.hsMinRuns,
+    scoredOnly: ui.hsScoredOnly,
+    query: ui.hsSearch,
+    sort: ui.hsSort
+  });
+
+  const { entries, totalEntries, totalExperiments, totalRuns, availableAgents, leaders } = board;
+  const hasFilters = Boolean(
+    ui.hsSearch.trim() || ui.hsMode !== 'all' || ui.hsAgent || ui.hsMinRuns > 1 || ui.hsScoredOnly
+  );
+
+  const sortHeader = (k, label, num = true, title = '') => {
+    const active = ui.hsSort.key === k;
+    const arrow = active ? (ui.hsSort.dir === -1 ? ' ↓' : ' ↑') : '';
+    return `<th class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-hsort="${k}"${title ? ` title="${esc(title)}"` : ''}>${label}${arrow}</th>`;
+  };
+
+  const agentPills =
+    availableAgents.length > 1 || ui.hsAgent
+      ? (() => {
+          const list =
+            ui.hsAgent && !availableAgents.includes(ui.hsAgent)
+              ? [...availableAgents, ui.hsAgent]
+              : availableAgents;
+          return `<div class="exp-model-pills" role="group" aria-label="Filter highscores by agent">
+            <span class="exp-model-pills-label">Agent</span>
+            ${list
+              .map((ag) => {
+                const active = ui.hsAgent === ag;
+                return `<button type="button" class="exp-model-pill ${active ? 'active' : ''}" data-hs-agent="${esc(ag)}" aria-pressed="${active ? 'true' : 'false'}">${esc(ag)}${active ? ' <span class="exp-model-pill-x" aria-hidden="true">×</span>' : ''}</button>`;
+              })
+              .join('')}
+          </div>`;
+        })()
+      : '';
+
+  const top2Card = leaders.arena
+    ? `<div class="metric">
+        <div class="metric-head"><span class="metric-label">Arena champion</span></div>
+        <div class="metric-mid"><div class="value">${leaders.arena.arenaWinRate.toFixed(0)}%</div></div>
+        <div class="metric-foot">
+          <span title="${esc(leaders.arena.model)}"><strong>${esc(leaders.arena.model)}</strong></span>
+          <span>${leaders.arena.arenaWins}/${leaders.arena.arenaBattles} wins</span>
+        </div>
+      </div>`
+    : `<div class="metric">
+        <div class="metric-head"><span class="metric-label">Top quality</span></div>
+        <div class="metric-mid"><div class="value">${leaders.quality ? `${leaders.quality.qualityScore.toFixed(1)}/5` : '—'}</div></div>
+        <div class="metric-foot">
+          <span title="${esc(leaders.quality?.model || '')}"><strong>${esc(leaders.quality ? leaders.quality.model : 'No scores yet')}</strong></span>
+          <span>${leaders.quality ? `${leaders.quality.runs} runs` : 'run Arena or Judge'}</span>
+        </div>
+      </div>`;
+
+  const valueVal = leaders.bestValue
+    ? leaders.bestValue.costPerSuccess > 0
+      ? usd(leaders.bestValue.costPerSuccess)
+      : compact(leaders.bestValue.tokensPerSuccess)
+    : '—';
+  const valueUnit = leaders.bestValue
+    ? leaders.bestValue.costPerSuccess > 0
+      ? '/ pass'
+      : 'tok / pass'
+    : 'no passing runs';
+
+  const podiumHtml = `<div class="grid">
+    <div class="metric">
+      <div class="metric-head"><span class="metric-label">#1 Overall</span></div>
+      <div class="metric-mid"><div class="value">${leaders.overall ? leaders.overall.score.toFixed(1) : '—'}</div></div>
+      <div class="metric-foot">
+        <span title="${esc(leaders.overall?.model || '')}"><strong>${esc(leaders.overall ? leaders.overall.model : 'No runs yet')}</strong></span>
+        <span>${leaders.overall ? `${leaders.overall.passRate.toFixed(0)}% pass · ${leaders.overall.runs}r` : ''}</span>
+      </div>
+    </div>
+    ${top2Card}
+    <div class="metric">
+      <div class="metric-head"><span class="metric-label">Fastest passing</span></div>
+      <div class="metric-mid"><div class="value">${leaders.fastest ? esc(fmtDur(leaders.fastest.medianDurationMs)) : '—'}</div></div>
+      <div class="metric-foot">
+        <span title="${esc(leaders.fastest?.model || '')}"><strong>${esc(leaders.fastest ? leaders.fastest.model : 'No passing runs')}</strong></span>
+        <span>${leaders.fastest ? `median (${leaders.fastest.runs}r)` : ''}</span>
+      </div>
+    </div>
+    <div class="metric">
+      <div class="metric-head"><span class="metric-label">Best value</span></div>
+      <div class="metric-mid"><div class="value">${esc(valueVal)}</div></div>
+      <div class="metric-foot">
+        <span title="${esc(leaders.bestValue?.model || '')}"><strong>${esc(leaders.bestValue ? leaders.bestValue.model : 'No passing runs')}</strong></span>
+        <span>${esc(valueUnit)}</span>
+      </div>
+    </div>
+  </div>`;
+
+  const rowsHtml = entries
+    .map((e, idx) => {
+      const rank = idx + 1;
+      const rankCls = rank <= 3 ? `hs-rank rank-${rank}` : 'hs-rank';
+      const qualSub = [];
+      if (e.avgArenaScore !== null) qualSub.push(`Arena ${e.avgArenaScore.toFixed(1)}`);
+      if (e.avgJudgeScore !== null) qualSub.push(`AI ${e.avgJudgeScore.toFixed(1)}`);
+      if (e.avgHumanScore !== null) qualSub.push(`★ ${e.avgHumanScore.toFixed(1)}`);
+      const agentBadges = e.agents
+        .map((ag) => `<span class="pill-badge ${esc(ag)}">${esc(ag)}</span>`)
+        .join(' ');
+      const settingBadges = e.settingsTags.length
+        ? `<div class="setting-chips">${e.settingsTags.map((t) => `<span class="setting-chip ${t.startsWith('rtk:') ? 'rtk' : ''}">${esc(t)}</span>`).join('')}</div>`
+        : '';
+      const passCls = e.passRate >= 80 ? 'copilot' : e.passRate >= 50 ? 'warn' : 'fail';
+      const openAttr = e.hasExplicitModel
+        ? `data-hs-open-model="${esc(e.model)}"`
+        : `data-hs-open-query="${esc(e.agents[0] || '')}"`;
+
+      return `<tr class="hs-row">
+        <td class="num"><span class="${rankCls}">#${rank}</span></td>
+        <td>
+          <div class="hs-model-cell">
+            <strong class="mono">${esc(e.model)}</strong>
+            ${agentBadges}
+          </div>
+          ${settingBadges}
+        </td>
+        <td class="num">
+          <div class="hs-score-cell">
+            <strong class="mono">${e.score.toFixed(1)}</strong>
+            <span class="hs-score-bar" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, e.score)).toFixed(1)}%"></i></span>
+          </div>
+        </td>
+        <td class="num">
+          <span class="pill-badge ${passCls}">${e.passRate !== null ? `${e.passRate.toFixed(0)}%` : '—'}</span>
+          <span class="delta-sub">${e.passedRuns}/${e.runs}</span>
+        </td>
+        <td class="num">
+          ${
+            e.arenaBattles > 0
+              ? `<span class="pill-badge ${e.arenaWinRate >= 50 ? 'copilot' : ''}">${e.arenaWinRate.toFixed(0)}%</span>
+                 <span class="delta-sub">${e.arenaWins}/${e.arenaBattles} wins</span>`
+              : '<span class="muted">—</span>'
+          }
+        </td>
+        <td class="num">
+          ${
+            e.qualityScore !== null
+              ? `<strong class="mono">${e.qualityScore.toFixed(1)}/5</strong>
+                 <span class="delta-sub">${esc(qualSub.join(' · '))}</span>`
+              : '<span class="muted">—</span>'
+          }
+        </td>
+        <td class="num mono">${e.medianDurationMs !== null ? esc(fmtDur(e.medianDurationMs)) : '—'}</td>
+        <td class="num">
+          <span class="mono">${e.medianTokens !== null ? esc(compact(e.medianTokens)) : '—'}</span>
+          ${e.tokensPerSuccess !== null ? `<span class="delta-sub">${esc(compact(e.tokensPerSuccess))}/pass</span>` : ''}
+        </td>
+        <td class="num">
+          <span class="cost-strong mono">${e.costPerSuccess !== null ? esc(usd(e.costPerSuccess)) : '—'}</span>
+          ${e.medianCostUsd !== null ? `<span class="delta-sub">${esc(usd(e.medianCostUsd))} med</span>` : ''}
+        </td>
+        <td class="num">
+          <span class="mono">${fmt(e.runs)}</span>
+          <span class="delta-sub">${e.experiments} exp</span>
+        </td>
+        <td><button type="button" class="mini-btn" ${openAttr} title="View experiments with ${esc(e.model)}">Runs →</button></td>
+      </tr>`;
+    })
+    .join('');
+
+  const bodyHtml =
+    !totalEntries && !hasFilters
+      ? `<div class="empty" style="margin-top:14px">
+        ${project ? `No completed experiment runs for <strong>${esc(projectName(project))}</strong> yet.` : 'No completed experiment runs yet.'}
+        <div style="margin-top:10px"><button type="button" class="mini-btn accent" data-go-tab="experiments">Go to Experiments →</button></div>
+      </div>`
+      : !entries.length
+        ? `<p class="muted" style="margin-top:12px">No models match current highscore filters. <button type="button" class="mini-btn" style="margin-left:6px" data-hs-clear="1">Clear filters</button></p>`
+        : `<div class="scroll" style="margin-top:12px">
+          <table>
+            <thead>
+              <tr>
+                <th class="num">#</th>
+                ${sortHeader('model', ui.hsGroupBy === 'config' ? 'Model & Settings' : 'Model', false)}
+                ${sortHeader('score', 'Score', true, 'Weighted score: 45% pass rate, 30% quality (Arena/Judge/Stars), 15% arena win rate, 10% efficiency')}
+                ${sortHeader('passRate', 'Pass %')}
+                ${sortHeader('arenaWinRate', 'Arena')}
+                ${sortHeader('quality', 'Quality')}
+                ${sortHeader('duration', 'Speed (med)')}
+                ${sortHeader('tokens', 'Tokens (med)')}
+                ${sortHeader('cost', 'Cost / pass')}
+                ${sortHeader('runs', 'Runs')}
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>`;
+
+  return `${podiumHtml}
+    <div class="panel">
+      <div class="exp-top-bar">
+        <div>
+          <h2>Experiment Highscores (${entries.length})</h2>
+          <div class="panel-sub">Aggregated across ${totalExperiments} experiment${totalExperiments === 1 ? '' : 's'} · ${fmt(totalRuns)} completed run${totalRuns === 1 ? '' : 's'} · click any column header to sort.</div>
+        </div>
+        <div class="seg" role="group" aria-label="Leaderboard grouping">
+          <button type="button" class="${ui.hsGroupBy === 'model' ? 'active' : ''}" data-hs-group="model">By model</button>
+          <button type="button" class="${ui.hsGroupBy === 'config' ? 'active' : ''}" data-hs-group="config">Model + settings</button>
+        </div>
+      </div>
+
+      <div class="exp-filter-bar">
+        <div class="exp-search-row">
+          <input
+            id="hs-search"
+            type="search"
+            value="${esc(ui.hsSearch)}"
+            placeholder="Filter models, agents, settings, experiments…"
+            aria-label="Filter highscores"
+          />
+          <div class="seg" role="group" aria-label="Experiment type filter">
+            <button type="button" class="${ui.hsMode === 'all' ? 'active' : ''}" data-hs-mode="all">All</button>
+            <button type="button" class="${ui.hsMode === 'ab' ? 'active' : ''}" data-hs-mode="ab">A/B</button>
+            <button type="button" class="${ui.hsMode === 'replay' ? 'active' : ''}" data-hs-mode="replay">PR Replay</button>
+          </div>
+          <div class="seg" role="group" aria-label="Minimum completed runs">
+            ${[1, 2, 3, 5]
+              .map(
+                (n) =>
+                  `<button type="button" class="${ui.hsMinRuns === n ? 'active' : ''}" data-hs-min-runs="${n}" title="Require at least ${n} completed run${n === 1 ? '' : 's'}">${n}+ runs</button>`
+              )
+              .join('')}
+          </div>
+          <label class="hs-check">
+            <input type="checkbox" id="hs-scored-only" ${ui.hsScoredOnly ? 'checked' : ''} />
+            <span>Scored only</span>
+          </label>
+          ${
+            hasFilters
+              ? `<span class="exp-filter-count mono">${entries.length}/${totalEntries} shown</span>
+                 <button type="button" class="mini-btn" data-hs-clear="1">Clear</button>`
+              : ''
+          }
+        </div>
+        ${agentPills}
+      </div>
+
+      ${bodyHtml}
+      <p class="muted" style="margin-top:10px">Score (0–100) weights available signals: 45% pass rate · 30% quality (Arena / Blind Judge / Manual ★) · 15% Arena win rate · 10% relative cost/token efficiency. Original PR reference runs are excluded from model entries.</p>
+    </div>`;
 }
 
 function sortedFilteredSessions(sessions) {
@@ -2827,7 +3169,11 @@ function renderDrawer() {
 
 function render({ reveal = false } = {}) {
   const activeId = document.activeElement?.id;
-  const searchFocused = activeId === 'session-search' || activeId === 'branch-search';
+  const searchFocused =
+    activeId === 'session-search' ||
+    activeId === 'branch-search' ||
+    activeId === 'exp-search' ||
+    activeId === 'hs-search';
   const selStart = searchFocused ? document.activeElement.selectionStart : null;
   const selEnd = searchFocused ? document.activeElement.selectionEnd : null;
 
@@ -2846,7 +3192,9 @@ function render({ reveal = false } = {}) {
         ? branchesView(sel)
         : ui.tab === 'experiments'
           ? experimentsView(filters.project)
-          : sessionsView(sel);
+          : ui.tab === 'highscores'
+            ? highscoresView(filters.project)
+            : sessionsView(sel);
 
   if (searchFocused) {
     const inp = $(activeId);
@@ -3474,7 +3822,7 @@ async function loadExperiments({ includeCaps = false } = {}) {
     if (capsRes?.ok) {
       expState.capabilities = await capsRes.json();
     }
-    if (ui.tab === 'experiments') render();
+    if (ui.tab === 'experiments' || ui.tab === 'highscores') render();
     else if (ui.drawerRunId) renderDrawer();
   } catch {}
 }
@@ -4134,6 +4482,32 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  const expModelBtn = e.target.closest?.('[data-exp-model]');
+  if (expModelBtn) {
+    const m = expModelBtn.dataset.expModel || '';
+    const key = m.toLowerCase();
+    const existing = [...ui.expModels].find((x) => x.toLowerCase() === key);
+    if (existing) ui.expModels.delete(existing);
+    else if (m) ui.expModels.add(m);
+    render();
+    return;
+  }
+
+  const expMatchModeBtn = e.target.closest?.('[data-exp-match-mode]');
+  if (expMatchModeBtn) {
+    ui.expMatchMode = expMatchModeBtn.dataset.expMatchMode === 'exact' ? 'exact' : 'all';
+    render();
+    return;
+  }
+
+  if (e.target.closest?.('[data-exp-clear-filters]')) {
+    ui.expSearch = '';
+    ui.expModels.clear();
+    ui.expMatchMode = 'all';
+    render();
+    return;
+  }
+
   const presetBtn = e.target.closest?.('[data-exp-preset]');
   if (presetBtn) {
     if (presetBtn.dataset.expPreset === 'harnesses') {
@@ -4419,7 +4793,76 @@ document.addEventListener('click', (e) => {
   const goTab = e.target.closest?.('[data-go-tab]');
   if (goTab) {
     setTab(goTab.dataset.goTab);
-    if (ui.tab === 'experiments') void loadExperiments();
+    if (ui.tab === 'experiments' || ui.tab === 'highscores') void loadExperiments();
+    render({ reveal: true });
+    return;
+  }
+
+  const hsortEl = e.target.closest?.('[data-hsort]');
+  if (hsortEl) {
+    const k = hsortEl.dataset.hsort;
+    const ascDefault = k === 'model' || k === 'duration' || k === 'tokens' || k === 'cost';
+    if (ui.hsSort.key === k) ui.hsSort.dir *= -1;
+    else ui.hsSort = { key: k, dir: ascDefault ? 1 : -1 };
+    render();
+    return;
+  }
+
+  const hsGroupEl = e.target.closest?.('[data-hs-group]');
+  if (hsGroupEl) {
+    ui.hsGroupBy = hsGroupEl.dataset.hsGroup === 'config' ? 'config' : 'model';
+    render();
+    return;
+  }
+
+  const hsModeEl = e.target.closest?.('[data-hs-mode]');
+  if (hsModeEl) {
+    ui.hsMode = hsModeEl.dataset.hsMode || 'all';
+    render();
+    return;
+  }
+
+  const hsMinRunsEl = e.target.closest?.('[data-hs-min-runs]');
+  if (hsMinRunsEl) {
+    ui.hsMinRuns = Math.max(1, Number(hsMinRunsEl.dataset.hsMinRuns) || 1);
+    render();
+    return;
+  }
+
+  const hsAgentEl = e.target.closest?.('[data-hs-agent]');
+  if (hsAgentEl) {
+    const ag = hsAgentEl.dataset.hsAgent || '';
+    ui.hsAgent = ui.hsAgent === ag ? '' : ag;
+    render();
+    return;
+  }
+
+  if (e.target.closest?.('[data-hs-clear]')) {
+    ui.hsSearch = '';
+    ui.hsMode = 'all';
+    ui.hsAgent = '';
+    ui.hsMinRuns = 1;
+    ui.hsScoredOnly = false;
+    render();
+    return;
+  }
+
+  const hsOpenModel = e.target.closest?.('[data-hs-open-model]');
+  if (hsOpenModel) {
+    ui.expSearch = '';
+    ui.expModels = new Set([hsOpenModel.dataset.hsOpenModel]);
+    ui.expMatchMode = 'all';
+    setTab('experiments');
+    render({ reveal: true });
+    return;
+  }
+
+  const hsOpenQuery = e.target.closest?.('[data-hs-open-query]');
+  if (hsOpenQuery) {
+    ui.expModels.clear();
+    ui.expMatchMode = 'all';
+    ui.expSearch = hsOpenQuery.dataset.hsOpenQuery || '';
+    setTab('experiments');
     render({ reveal: true });
     return;
   }
@@ -4565,6 +5008,12 @@ document.addEventListener('input', (e) => {
       const sel = selectData(state.sessions, currentFilters());
       tbody.innerHTML = renderBranchRows(computeBranchCosts(sel.sessions).items);
     }
+  } else if (e.target.id === 'exp-search') {
+    ui.expSearch = e.target.value;
+    render();
+  } else if (e.target.id === 'hs-search') {
+    ui.hsSearch = e.target.value;
+    render();
   } else if (e.target.dataset?.arenaCfg && e.target.dataset.arenaField === 'model') {
     const expId = e.target.dataset.arenaCfg;
     const next = updateArenaDraft(expId, e.target.dataset.arenaParty, 'model', e.target.value);
@@ -4590,6 +5039,9 @@ document.addEventListener('change', (e) => {
     render();
   } else if (e.target.id === 'manual-cross-model') {
     ui.manualCrossModel = e.target.checked;
+    render();
+  } else if (e.target.id === 'hs-scored-only') {
+    ui.hsScoredOnly = e.target.checked;
     render();
   } else if (e.target.name === 'judgeEnabled') {
     $('exp-judge-fields').style.display = e.target.checked ? '' : 'none';
@@ -4767,7 +5219,7 @@ $('tabs').addEventListener('click', (e) => {
   const b = e.target.closest('[data-tab]');
   if (!b) return;
   setTab(b.dataset.tab);
-  if (ui.tab === 'experiments') void loadExperiments();
+  if (ui.tab === 'experiments' || ui.tab === 'highscores') void loadExperiments();
   render({ reveal: true });
 });
 
@@ -4826,5 +5278,5 @@ setInterval(async () => {
   if (!live && ++ticks % 3) return;
   if (live) await fetch('/api/refresh', { method: 'POST' }).catch(() => {});
   void load();
-  if (ui.tab === 'experiments') void loadExperiments();
+  if (ui.tab === 'experiments' || ui.tab === 'highscores') void loadExperiments();
 }, 5000);

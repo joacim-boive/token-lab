@@ -12,7 +12,10 @@ import {
   selectExperimentRange,
   projectName,
   sameProjectPath,
+  experimentModels,
+  filterExperiments,
   filterExperimentsByProject,
+  collectExperimentModels,
   collectProjectOptions,
   filterOptions,
   computeKpis,
@@ -24,12 +27,14 @@ import {
   computeSessionXray,
   computeRecentFeed,
   computeInsights,
+  computeExperimentHighscores,
   computeExperimentSummary,
   computeManualCohorts,
   modelsForAgent,
   buildTimeSeries,
   localDateKey,
   DEFAULT_PERIOD,
+  VALID_TABS,
   SELECTION_STORAGE_KEY,
   readSelections,
   writeSelections
@@ -561,6 +566,377 @@ test('project path matching, experiment filtering, and combined project options'
     [{ repo: '/Repos/token-lab/' }, { repo: '/Repos/exp-only' }]
   );
   assert.deepEqual(opts, ['/Repos/api', '/Repos/exp-only', '/Repos/token-lab']);
+});
+
+test('experiment model extraction, combination filtering, and co-occurrence counts', () => {
+  const exps = [
+    {
+      id: 'pair-opus-gpt',
+      name: 'Auth refactor benchmark',
+      repo: '/Repos/token-lab',
+      base_ref: 'feat/auth',
+      prompt: 'Migrate session tokens',
+      variants: [
+        { id: 'v1', label: 'Opus', agent: 'claude', model: 'claude-opus-4-6' },
+        { id: 'v2', label: 'GPT', agent: 'codex', model: 'gpt-5.3-codex' }
+      ],
+      runs: [
+        { is_reference: true, config: { model: 'ignored-ref-model' } },
+        { is_reference: false, config: { model: 'CLAUDE-OPUS-4-6', agent: 'claude' } }
+      ],
+      judge: { enabled: true, model: 'claude-sonnet-4-6' }
+    },
+    {
+      id: 'trio-opus-gpt-sonnet',
+      name: 'PR #42 replay',
+      repo: '/Repos/token-lab',
+      base_ref: 'main',
+      source: { kind: 'pr', prId: '42', prTitle: 'Fix cache race', branch: 'fix/cache' },
+      variants: [
+        { id: 'v1', label: 'Opus', agent: 'claude', model: 'claude-opus-4-6' },
+        { id: 'v2', label: 'GPT', agent: 'codex', model: 'gpt-5.3-codex' },
+        { id: 'v3', label: 'Sonnet', agent: 'copilot', model: 'claude-sonnet-4-6' }
+      ],
+      runs: []
+    },
+    {
+      id: 'solo-sonnet-other',
+      name: 'Prompt brevity A/B',
+      repo: '/Repos/other',
+      base_ref: 'main',
+      variants: [
+        { id: 'v1', label: 'Base', agent: 'copilot', model: 'claude-sonnet-4-6' },
+        { id: 'v2', label: 'Caveman', agent: 'copilot', model: 'claude-sonnet-4-6' }
+      ],
+      runs: []
+    },
+    {
+      id: 'run-only-model',
+      name: 'Legacy run',
+      repo: '/Repos/token-lab',
+      variants: [{ id: 'v1', label: 'Default', agent: 'copilot', model: '' }],
+      runs: [{ is_reference: false, config: { model: 'gemini-2.5-pro', agent: 'copilot' } }]
+    }
+  ];
+
+  // Skips reference runs, judge model, and deduplicates case-insensitively
+  assert.deepEqual(experimentModels(exps[0]), ['claude-opus-4-6', 'gpt-5.3-codex']);
+  assert.deepEqual(experimentModels(exps[2]), ['claude-sonnet-4-6']);
+  assert.deepEqual(experimentModels(exps[3]), ['gemini-2.5-pro']);
+
+  // Single model match (default: includes all)
+  assert.deepEqual(
+    filterExperiments(exps, { models: ['claude-sonnet-4-6'] }).map((e) => e.id),
+    ['trio-opus-gpt-sonnet', 'solo-sonnet-other']
+  );
+
+  // Combination of models: includes all vs exact set
+  assert.deepEqual(
+    filterExperiments(exps, {
+      models: ['claude-opus-4-6', 'gpt-5.3-codex'],
+      matchMode: 'all'
+    }).map((e) => e.id),
+    ['pair-opus-gpt', 'trio-opus-gpt-sonnet']
+  );
+  assert.deepEqual(
+    filterExperiments(exps, {
+      models: ['claude-opus-4-6', 'gpt-5.3-codex'],
+      matchMode: 'exact'
+    }).map((e) => e.id),
+    ['pair-opus-gpt']
+  );
+  // Single model in exact mode finds single-model A/B runs only
+  assert.deepEqual(
+    filterExperiments(exps, {
+      models: ['claude-sonnet-4-6'],
+      matchMode: 'exact'
+    }).map((e) => e.id),
+    ['solo-sonnet-other']
+  );
+
+  // Free-text search supports space and + combinations across models, PR metadata, and project
+  assert.deepEqual(
+    filterExperiments(exps, { query: 'opus + gpt-5' }).map((e) => e.id),
+    ['pair-opus-gpt', 'trio-opus-gpt-sonnet']
+  );
+  assert.deepEqual(
+    filterExperiments(exps, { query: 'sonnet cache' }).map((e) => e.id),
+    ['trio-opus-gpt-sonnet']
+  );
+  assert.deepEqual(
+    filterExperiments(exps, { project: '/Repos/token-lab', models: ['claude-sonnet-4-6'] }).map(
+      (e) => e.id
+    ),
+    ['trio-opus-gpt-sonnet']
+  );
+
+  // Co-occurrence counts reflect remaining matches when adding another model
+  const pills = collectExperimentModels(exps, {
+    selectedModels: ['claude-opus-4-6'],
+    matchMode: 'all'
+  });
+  const byModel = new Map(pills.map((p) => [p.model, p]));
+  assert.equal(byModel.get('claude-opus-4-6').selected, true);
+  assert.equal(byModel.get('claude-opus-4-6').matchCount, 2);
+  assert.equal(byModel.get('gpt-5.3-codex').matchCount, 2);
+  assert.equal(byModel.get('claude-sonnet-4-6').matchCount, 1);
+  assert.equal(byModel.get('gemini-2.5-pro').matchCount, 0);
+
+  // Preserves active selected model pill even when switched to a project without that model
+  const otherProjectPills = collectExperimentModels([exps[2]], {
+    selectedModels: ['gpt-5.3-codex']
+  });
+  assert.equal(otherProjectPills.find((p) => p.model === 'gpt-5.3-codex')?.selected, true);
+  assert.equal(otherProjectPills.find((p) => p.model === 'gpt-5.3-codex')?.matchCount, 0);
+});
+
+test('computeExperimentHighscores aggregates, ranks, filters, and sorts models and configs', () => {
+  assert.equal(VALID_TABS.has('highscores'), true);
+
+  const exps = [
+    {
+      id: 'exp-1',
+      name: 'Replay auth PR',
+      mode: 'replay',
+      repo: '/Repos/token-lab',
+      verify_cmd: 'pnpm test',
+      variants: [],
+      runs: [
+        {
+          id: 'r-ref',
+          variant_id: 'ref',
+          is_reference: true,
+          status: 'done',
+          verify_exit_code: 0,
+          duration_ms: 5000,
+          total_tokens: 1000,
+          est_cost_usd: 0.01,
+          config: { agent: 'copilot', model: 'original-pr' }
+        },
+        {
+          id: 'r-opus-1',
+          variant_id: 'v1',
+          status: 'done',
+          verify_exit_code: 0,
+          duration_ms: 40000,
+          total_tokens: 60000,
+          est_cost_usd: 0.6,
+          judge_score: 4.5,
+          human_score: 5,
+          config: {
+            agent: 'claude',
+            model: 'claude-opus-4-6',
+            effort: 'high',
+            rtk: 'off',
+            instructions: 'project',
+            mcp: 'off'
+          }
+        },
+        {
+          id: 'r-gpt-1',
+          variant_id: 'v2',
+          status: 'done',
+          verify_exit_code: 0,
+          duration_ms: 20000,
+          total_tokens: 40000,
+          est_cost_usd: 0.2,
+          judge_score: 4.0,
+          config: {
+            agent: 'codex',
+            model: 'gpt-5.3-codex',
+            effort: 'default',
+            rtk: 'on',
+            instructions: 'project',
+            mcp: 'off'
+          }
+        },
+        {
+          id: 'r-running',
+          variant_id: 'v3',
+          status: 'running',
+          config: { agent: 'copilot', model: 'in-progress-model' }
+        }
+      ],
+      arena_result: {
+        blindingMap: {
+          'Candidate A': { runId: 'r-ref', isReference: true },
+          'Candidate B': { runId: 'r-opus-1', isReference: false },
+          'Candidate C': { runId: 'r-gpt-1', isReference: false }
+        },
+        verdict: {
+          outcome: 'winner',
+          winner: 'Candidate B',
+          scores: {
+            'Candidate A': { overall: 4.2, disqualified: false },
+            'Candidate B': { overall: 4.8, disqualified: false },
+            'Candidate C': { overall: 4.1, disqualified: false }
+          }
+        }
+      }
+    },
+    {
+      id: 'exp-2',
+      name: 'Brevity A/B',
+      mode: 'ab',
+      repo: '/Repos/token-lab',
+      verify_cmd: 'pnpm test',
+      variants: [],
+      runs: [
+        {
+          id: 'r-opus-2',
+          variant_id: 'v1',
+          status: 'done',
+          verify_exit_code: 0,
+          duration_ms: 30000,
+          total_tokens: 50000,
+          est_cost_usd: 0.4,
+          config: {
+            agent: 'claude',
+            model: 'claude-opus-4-6',
+            effort: 'default',
+            rtk: 'on',
+            instructions: 'custom',
+            mcp: 'off'
+          }
+        },
+        {
+          id: 'r-sonnet-fail',
+          variant_id: 'v2',
+          status: 'done',
+          verify_exit_code: 1,
+          duration_ms: 15000,
+          total_tokens: 30000,
+          est_cost_usd: 0.15,
+          config: {
+            agent: 'copilot',
+            model: 'claude-sonnet-4-6',
+            effort: 'default',
+            rtk: 'off',
+            instructions: 'project',
+            mcp: 'off'
+          }
+        }
+      ],
+      arena_result: {
+        blindingMap: {
+          'Candidate A': { runId: 'r-opus-2', isReference: false },
+          'Candidate B': { runId: 'r-sonnet-fail', isReference: false }
+        },
+        verdict: {
+          outcome: 'no_passing_candidate',
+          winner: null,
+          scores: {
+            'Candidate A': { overall: 4.0, disqualified: false },
+            'Candidate B': { overall: 4.9, disqualified: true }
+          }
+        }
+      }
+    },
+    {
+      id: 'exp-3',
+      name: 'Other repo run',
+      mode: 'ab',
+      repo: '/Repos/other',
+      verify_cmd: '',
+      variants: [],
+      runs: [
+        {
+          id: 'r-other',
+          variant_id: 'v1',
+          status: 'done',
+          duration_ms: 10000,
+          total_tokens: 10000,
+          est_cost_usd: 0.05,
+          config: { agent: 'copilot', model: 'gemini-2.5-pro' }
+        }
+      ]
+    }
+  ];
+
+  // Default grouping by model on token-lab project excludes reference, running, and other-project runs
+  const board = computeExperimentHighscores(exps, { project: '/Repos/token-lab' });
+  assert.equal(board.totalExperiments, 2);
+  assert.equal(board.totalRuns, 4);
+  assert.deepEqual(board.availableAgents, ['claude', 'codex', 'copilot']);
+  assert.deepEqual(
+    board.entries.map((e) => e.model),
+    ['claude-opus-4-6', 'gpt-5.3-codex', 'claude-sonnet-4-6']
+  );
+
+  const opus = board.entries[0];
+  assert.equal(opus.runs, 2);
+  assert.equal(opus.passedRuns, 2);
+  assert.equal(opus.passRate, 100);
+  assert.equal(opus.arenaBattles, 2);
+  assert.equal(opus.arenaWins, 1);
+  assert.equal(opus.arenaWinRate, 50);
+  assert.equal(opus.costPerSuccess, 0.5);
+
+  // Disqualified arena score is ignored on failing sonnet run
+  const sonnet = board.entries[2];
+  assert.equal(sonnet.passRate, 0);
+  assert.equal(sonnet.arenaWins, 0);
+  assert.equal(sonnet.avgArenaScore, null);
+  assert.equal(sonnet.qualityScore, null);
+  assert.equal(sonnet.costPerSuccess, null);
+
+  // Leaders strip picks right winners
+  assert.equal(board.leaders.overall.model, 'claude-opus-4-6');
+  assert.equal(board.leaders.arena.model, 'claude-opus-4-6');
+  assert.equal(board.leaders.fastest.model, 'gpt-5.3-codex');
+  assert.equal(board.leaders.bestValue.model, 'gpt-5.3-codex');
+
+  // Sorting: ascending cost puts gpt-5.3-codex first and pushes null cost (sonnet) last
+  const byCostAsc = computeExperimentHighscores(exps, {
+    project: '/Repos/token-lab',
+    sort: { key: 'cost', dir: 1 }
+  });
+  assert.deepEqual(
+    byCostAsc.entries.map((e) => e.model),
+    ['gpt-5.3-codex', 'claude-opus-4-6', 'claude-sonnet-4-6']
+  );
+
+  // Filters: mode, agent, minRuns, scoredOnly, query
+  assert.deepEqual(
+    computeExperimentHighscores(exps, { project: '/Repos/token-lab', mode: 'replay' }).entries.map(
+      (e) => e.model
+    ),
+    ['claude-opus-4-6', 'gpt-5.3-codex']
+  );
+  assert.deepEqual(
+    computeExperimentHighscores(exps, { project: '/Repos/token-lab', agent: 'codex' }).entries.map(
+      (e) => e.model
+    ),
+    ['gpt-5.3-codex']
+  );
+  assert.deepEqual(
+    computeExperimentHighscores(exps, { project: '/Repos/token-lab', minRuns: 2 }).entries.map(
+      (e) => e.model
+    ),
+    ['claude-opus-4-6']
+  );
+  assert.deepEqual(
+    computeExperimentHighscores(exps, {
+      project: '/Repos/token-lab',
+      scoredOnly: true
+    }).entries.map((e) => e.model),
+    ['claude-opus-4-6', 'gpt-5.3-codex', 'claude-sonnet-4-6']
+  );
+  assert.deepEqual(
+    computeExperimentHighscores(exps, { query: 'gemini' }).entries.map((e) => e.model),
+    ['gemini-2.5-pro']
+  );
+
+  // Group by model + settings splits the two claude-opus-4-6 configurations
+  const byConfig = computeExperimentHighscores(exps, {
+    project: '/Repos/token-lab',
+    groupBy: 'config',
+    query: 'rtk:on'
+  });
+  assert.deepEqual(byConfig.entries.map((e) => e.model).toSorted(), [
+    'claude-opus-4-6',
+    'gpt-5.3-codex'
+  ]);
 });
 
 test('server serves /analytics.js and streams SSE ready + update on log change', async () => {
