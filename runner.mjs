@@ -3860,6 +3860,7 @@ export function createExperimentRunner(
 
     const runTmp = await mkdtemp(path.join(os.tmpdir(), `token-lab-run-${runRow.id}-`));
     const wtDir = path.join(runTmp, 'worktree');
+    const runEnv = { ...process.env, TOKEN_LAB_DATA: path.join(runTmp, 'token-lab-data') };
     tracker.live.wtDir = wtDir;
     let worktreeCreated = false;
     let harnessRecords = [];
@@ -3927,7 +3928,7 @@ export function createExperimentRunner(
         });
         const setupRes = await spawnManaged('sh', ['-c', experiment.setup_cmd], {
           cwd: wtDir,
-          env: process.env,
+          env: runEnv,
           timeoutMs: experiment.timeout_sec * 1000,
           signal: abortController.signal,
           killGraceMs
@@ -4052,7 +4053,7 @@ export function createExperimentRunner(
 
         agentRes = await spawnManaged(inv.bin, inv.args, {
           cwd: wtDir,
-          env: inv.env,
+          env: { ...inv.env, TOKEN_LAB_DATA: runEnv.TOKEN_LAB_DATA },
           timeoutMs: remainingMs,
           signal: abortController.signal,
           killGraceMs,
@@ -4183,7 +4184,7 @@ export function createExperimentRunner(
           const vt0 = performance.now();
           const vRes = await spawnManaged('sh', ['-c', experiment.verify_cmd], {
             cwd: wtDir,
-            env: process.env,
+            env: runEnv,
             timeoutMs: Math.min(Math.max(1000, deadlineMs - Date.now()), 300000),
             signal: abortController.signal,
             killGraceMs
@@ -4390,6 +4391,7 @@ export function createExperimentRunner(
 
     const runTmp = await mkdtemp(path.join(os.tmpdir(), `token-lab-ref-${runRow.id}-`));
     const wtDir = path.join(runTmp, 'worktree');
+    const runEnv = { ...process.env, TOKEN_LAB_DATA: path.join(runTmp, 'token-lab-data') };
     tracker.live.wtDir = wtDir;
     let worktreeCreated = false;
     try {
@@ -4406,7 +4408,7 @@ export function createExperimentRunner(
         tracker.setPhase('setup', `Setup on Original PR: ${experiment.setup_cmd}`);
         const setupRes = await spawnManaged('sh', ['-c', experiment.setup_cmd], {
           cwd: wtDir,
-          env: process.env,
+          env: runEnv,
           timeoutMs: experiment.timeout_sec * 1000,
           signal: abortController.signal,
           killGraceMs
@@ -4433,7 +4435,7 @@ export function createExperimentRunner(
         const vt0 = performance.now();
         const vRes = await spawnManaged('sh', ['-c', experiment.verify_cmd], {
           cwd: wtDir,
-          env: process.env,
+          env: runEnv,
           timeoutMs: Math.min(experiment.timeout_sec * 1000, 300000),
           signal: abortController.signal,
           killGraceMs

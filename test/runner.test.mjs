@@ -1795,6 +1795,7 @@ test('PUT /api/experiments/:id edits A/B and replay experiments (save-only vs sa
     import path from 'node:path';
     const args = process.argv.slice(2);
     if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+    if (!process.env.TOKEN_LAB_DATA?.includes('token-lab-run-')) process.exit(9);
     const pArg = args.find((a) => a.startsWith('--prompt='));
     const prompt = pArg ? pArg.slice('--prompt='.length) : '';
     if (prompt.includes('SLOW_EDIT_GUARD')) {
@@ -1890,7 +1891,8 @@ test('PUT /api/experiments/:id edits A/B and replay experiments (save-only vs sa
         repo,
         baseRef: 'HEAD',
         prompt: 'SLOW_EDIT_GUARD fix add()',
-        verifyCmd: 'node check.mjs',
+        verifyCmd:
+          'node -e "if(!process.env.TOKEN_LAB_DATA?.includes(\'token-lab-run-\'))process.exit(9)" && node check.mjs',
         repeats: 1,
         variants: [
           { id: 'v-1', label: 'Base Edited', agent: 'copilot', isBaseline: true },
