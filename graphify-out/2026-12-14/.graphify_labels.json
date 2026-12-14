@@ -1,6 +1,6 @@
 {
   "0": "analytics.js",
-  "1": "server.mjs",
+  "1": "bench.mjs",
   "2": "Config A/B Testing for Instructions, Skills & MCP",
   "3": "scripts",
   "4": "Experiments Runner & A/B Comparison Design",
@@ -26,7 +26,7 @@
   "24": "parseJsonSafe",
   "25": "Token Lab Design System",
   "26": "runner.test.mjs",
-  "27": "render",
+  "27": "openExpModal",
   "28": "app.js",
   "29": "renderSessionRows",
   "30": "experimentsView"
