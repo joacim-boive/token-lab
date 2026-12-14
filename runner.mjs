@@ -47,13 +47,13 @@ const MAX_FINAL_RESPONSE_BYTES = 16 * 1024;
 const MAX_JUDGE_RESPONSE_BYTES = 4 * 1024;
 const HARNESS_START = '<!-- token-lab-harness:start -->';
 const HARNESS_END = '<!-- token-lab-harness:end -->';
-const VALID_AGENTS = new Set(['copilot', 'claude', 'codex', 'freehand']);
-const VALID_RTK = new Set(['off', 'on', 'ultra']);
-const VALID_INSTRUCTIONS = new Set(['none', 'project', 'working-tree', 'custom']);
-const VALID_SKILLS_MODE = new Set(['none', 'default', 'select']);
-const VALID_MCP = new Set(['off', 'default', 'select']);
-const VALID_EFFORT = new Set(['default', 'low', 'medium', 'high', 'xhigh']);
-const VALID_PR_TESTS = new Set(['tdd', 'after', 'off']);
+export const VALID_AGENTS = new Set(['copilot', 'claude', 'codex', 'freehand']);
+export const VALID_RTK = new Set(['off', 'on', 'ultra']);
+export const VALID_INSTRUCTIONS = new Set(['none', 'project', 'working-tree', 'custom']);
+export const VALID_SKILLS_MODE = new Set(['none', 'default', 'select']);
+export const VALID_MCP = new Set(['off', 'default', 'select']);
+export const VALID_EFFORT = new Set(['default', 'low', 'medium', 'high', 'xhigh']);
+export const VALID_PR_TESTS = new Set(['tdd', 'after', 'off']);
 
 const JUDGE_JSON_SCHEMA = JSON.stringify({
   type: 'object',
@@ -222,6 +222,9 @@ CREATE TABLE IF NOT EXISTS repo_prefs(
   }
   if (!expCols.has('verify_retries')) {
     db.exec('ALTER TABLE experiments ADD COLUMN verify_retries INTEGER NOT NULL DEFAULT 3');
+  }
+  if (!expCols.has('cancel_requested')) {
+    db.exec('ALTER TABLE experiments ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0');
   }
 
   const runCols = new Set(
@@ -1105,7 +1108,7 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
          SET name=?, mode=?, repo=?, base_ref=?, base_sha=?, prompt=?, setup_cmd=?, verify_cmd=?,
              repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, keep_worktrees=?,
              variants_json=?, judge_json=?, source_json=?, arena_config_json=?,
-             arena_result_json=NULL, status='queued', error='', finished_at=NULL
+             arena_result_json=NULL, status='queued', cancel_requested=0, error='', finished_at=NULL
          WHERE id=?`
       ).run(...cols);
       db.prepare('DELETE FROM experiment_runs WHERE experiment_id=?').run(id);
@@ -1164,11 +1167,9 @@ export function appendRepeatRound(db, experimentId) {
       'queued'
     );
   }
-  db.prepare('UPDATE experiments SET repeats=?, status=?, finished_at=NULL WHERE id=?').run(
-    nextRep + 1,
-    'queued',
-    experimentId
-  );
+  db.prepare(
+    'UPDATE experiments SET repeats=?, status=?, cancel_requested=0, finished_at=NULL WHERE id=?'
+  ).run(nextRep + 1, 'queued', experimentId);
   return getExperiment(db, experimentId);
 }
 
@@ -3526,6 +3527,66 @@ function liveSummaryOf(live) {
   };
 }
 
+export async function preflightExperiment(spec, bins = {}) {
+  const caps = await detectCapabilities(bins);
+  const needed = new Set(spec.variants.map((v) => v.agent));
+  if (spec.variants.some((v) => v.rtk !== 'off')) needed.add('rtk');
+  if (spec.judge?.enabled) needed.add(spec.judge.agent || 'copilot');
+  if (spec.arena?.enabled) {
+    for (const party of [spec.arena.reviewer1, spec.arena.reviewer2, spec.arena.judge]) {
+      needed.add(party?.agent || 'copilot');
+    }
+  }
+  const missing = [...needed].filter((k) => !caps[k]?.available);
+  if (missing.length) throw new Error(`Missing required CLI tool(s): ${missing.join(', ')}`);
+
+  const needsConfig = spec.variants.some(
+    (v) =>
+      v.instructions === 'working-tree' ||
+      v.skills?.useWorkingTree ||
+      v.skills?.mode === 'select' ||
+      v.mcp === 'select'
+  );
+  if (!needsConfig) return null;
+  const ctx = await inspectConfigContext(spec.repo, { baseRef: spec.baseRef ?? spec.base_ref });
+  const skills = new Set(
+    ctx.skills
+      .flatMap((s) => [s.name, s.dirName])
+      .filter(Boolean)
+      .map((s) => s.toLowerCase())
+  );
+  const servers = new Set(['github-mcp-server', ...ctx.mcpServers.map((m) => m.name)]);
+  const missingSkills = new Set();
+  const missingMcps = new Set();
+  for (const v of spec.variants) {
+    if (v.skills?.mode === 'select') {
+      for (const name of v.skills.enable || []) {
+        if (!skills.has(name.toLowerCase())) missingSkills.add(name);
+      }
+    }
+    if (v.mcp === 'select') {
+      for (const name of v.mcpServers || []) {
+        if (!servers.has(name)) missingMcps.add(name);
+      }
+    }
+  }
+  if (missingSkills.size)
+    throw new Error(`Selected skill(s) not found on disk: ${[...missingSkills].join(', ')}`);
+  if (missingMcps.size)
+    throw new Error(`Selected MCP server(s) not configured: ${[...missingMcps].join(', ')}`);
+  return ctx;
+}
+
+export function requestExperimentCancel(db, id) {
+  return (
+    db
+      .prepare(
+        "UPDATE experiments SET cancel_requested=1 WHERE id=? AND status IN ('queued','running')"
+      )
+      .run(id).changes > 0
+  );
+}
+
 export function createExperimentRunner(
   db,
   { emit = () => {}, bins: binOverrides = {}, killGraceMs = 4000 } = {}
@@ -4817,21 +4878,26 @@ export function createExperimentRunner(
     return result;
   }
 
+  const cancelRequested = db.prepare('SELECT cancel_requested FROM experiments WHERE id=?');
+
   async function runExperiment(experimentId, abortController) {
     const exp = getExperiment(db, experimentId);
     if (!exp) return;
 
-    // Preflight: ensure every needed binary is installed before creating worktrees.
-    const caps = await detectCapabilities(bins);
-    const needed = new Set(exp.variants.map((v) => v.agent));
-    if (exp.variants.some((v) => v.rtk !== 'off')) needed.add('rtk');
-    if (exp.judge?.enabled) needed.add(exp.judge.agent || 'copilot');
-    if (exp.arena?.enabled) {
-      needed.add(exp.arena.reviewer1?.agent || 'copilot');
-      needed.add(exp.arena.reviewer2?.agent || 'copilot');
-      needed.add(exp.arena.judge?.agent || 'copilot');
-    }
-    const failPreflight = (msg) => {
+    let expConfigCtx = null;
+    try {
+      const ctx = await preflightExperiment(exp, bins);
+      if (ctx) {
+        const snapshot = await snapshotWorkingTreeConfig(ctx.repo, ctx.dirtyFiles, {
+          kinds: ['instruction', 'skill']
+        });
+        const rawMcpMap = exp.variants.some((v) => v.mcp === 'select')
+          ? await loadRawMcpServerConfigs(ctx.repo)
+          : null;
+        expConfigCtx = { ctx, snapshot, rawMcpMap };
+      }
+    } catch (err) {
+      const msg = err.message;
       db.prepare('UPDATE experiments SET status=?, error=?, finished_at=? WHERE id=?').run(
         'error',
         msg,
@@ -4842,71 +4908,13 @@ export function createExperimentRunner(
         "UPDATE experiment_runs SET status='failed', error=? WHERE experiment_id=? AND status='queued'"
       ).run(msg, experimentId);
       emit({ kind: 'experiment_done', experimentId, status: 'error', error: msg });
-    };
-
-    const missing = [...needed].filter((k) => !caps[k]?.available);
-    if (missing.length) {
-      failPreflight(`Missing required CLI tool(s): ${missing.join(', ')}`);
       return;
     }
 
-    // Config preflight & once-per-experiment working-tree snapshot (consistent across repeats).
-    const needsConfigCtx = exp.variants.some(
-      (v) =>
-        v.instructions === 'working-tree' ||
-        v.skills?.useWorkingTree ||
-        v.skills?.mode === 'select' ||
-        v.mcp === 'select'
-    );
-    let expConfigCtx = null;
-    if (needsConfigCtx) {
-      try {
-        const ctx = await inspectConfigContext(exp.repo, { baseRef: exp.base_ref });
-        const skillNames = new Set();
-        for (const sk of ctx.skills) {
-          skillNames.add(String(sk.name || '').toLowerCase());
-          if (sk.dirName) skillNames.add(String(sk.dirName).toLowerCase());
-        }
-        const mcpNames = new Set(ctx.mcpServers.map((m) => m.name));
-        const missingSkills = [];
-        const missingMcps = [];
-        for (const v of exp.variants) {
-          if (v.skills?.mode === 'select') {
-            for (const s of v.skills.enable || []) {
-              if (!skillNames.has(String(s).toLowerCase())) missingSkills.push(s);
-            }
-          }
-          if (v.mcp === 'select') {
-            for (const m of v.mcpServers || []) {
-              if (m !== 'github-mcp-server' && !mcpNames.has(m)) missingMcps.push(m);
-            }
-          }
-        }
-        if (missingSkills.length) {
-          failPreflight(
-            `Selected skill(s) not found on disk: ${[...new Set(missingSkills)].join(', ')}`
-          );
-          return;
-        }
-        if (missingMcps.length) {
-          failPreflight(
-            `Selected MCP server(s) not configured: ${[...new Set(missingMcps)].join(', ')}`
-          );
-          return;
-        }
-        const snapshot = await snapshotWorkingTreeConfig(ctx.repo, ctx.dirtyFiles, {
-          kinds: ['instruction', 'skill']
-        });
-        const rawMcpMap = exp.variants.some((v) => v.mcp === 'select')
-          ? await loadRawMcpServerConfigs(ctx.repo)
-          : null;
-        expConfigCtx = { ctx, snapshot, rawMcpMap };
-      } catch (ce) {
-        failPreflight(`Config preflight failed: ${ce.message || ce}`);
-        return;
-      }
+    if (abortController.signal.aborted || cancelRequested.get(experimentId)?.cancel_requested) {
+      finishCancelled(experimentId);
+      return;
     }
-
     db.prepare('UPDATE experiments SET status=? WHERE id=?').run('running', experimentId);
     emit({ kind: 'experiment_started', experimentId });
 
@@ -4955,15 +4963,7 @@ export function createExperimentRunner(
     }
 
     if (abortController.signal.aborted || closed) {
-      db.prepare(
-        "UPDATE experiment_runs SET status='cancelled', finished_at=? WHERE experiment_id=? AND status='queued'"
-      ).run(Date.now(), experimentId);
-      db.prepare('UPDATE experiments SET status=?, finished_at=? WHERE id=?').run(
-        'cancelled',
-        Date.now(),
-        experimentId
-      );
-      emit({ kind: 'experiment_done', experimentId, status: 'cancelled' });
+      finishCancelled(experimentId);
     } else {
       db.prepare('UPDATE experiments SET status=?, finished_at=? WHERE id=?').run(
         'done',
@@ -4974,10 +4974,35 @@ export function createExperimentRunner(
     }
   }
 
+  function finishCancelled(experimentId) {
+    db.prepare(
+      "UPDATE experiment_runs SET status='cancelled', finished_at=? WHERE experiment_id=? AND status='queued'"
+    ).run(Date.now(), experimentId);
+    db.prepare('UPDATE experiments SET status=?, finished_at=? WHERE id=?').run(
+      'cancelled',
+      Date.now(),
+      experimentId
+    );
+    emit({ kind: 'experiment_done', experimentId, status: 'cancelled' });
+  }
+
   function pump() {
     if (active || closed || !queue.length) return;
+    // CLI and dashboard runners share SQLite, not their in-memory queues.
+    while (queue.length && cancelRequested.get(queue[0])?.cancel_requested) {
+      finishCancelled(queue.shift());
+    }
+    if (!queue.length) return;
     const experimentId = queue.shift();
     const abortController = new AbortController();
+    const poll = setInterval(() => {
+      if (cancelRequested.get(experimentId)?.cancel_requested) abortController.abort();
+      for (let i = queue.length - 1; i >= 0; i--) {
+        if (cancelRequested.get(queue[i])?.cancel_requested) {
+          finishCancelled(queue.splice(i, 1)[0]);
+        }
+      }
+    }, 500);
     const promise = runExperiment(experimentId, abortController)
       .catch((err) => {
         db.prepare('UPDATE experiments SET status=?, error=?, finished_at=? WHERE id=?').run(
@@ -4989,6 +5014,7 @@ export function createExperimentRunner(
         emit({ kind: 'experiment_done', experimentId, status: 'error', error: err.message });
       })
       .finally(() => {
+        clearInterval(poll);
         active = null;
         pump();
       });
@@ -5007,15 +5033,7 @@ export function createExperimentRunner(
     const idx = queue.indexOf(experimentId);
     if (idx !== -1) {
       queue.splice(idx, 1);
-      db.prepare(
-        "UPDATE experiment_runs SET status='cancelled', finished_at=? WHERE experiment_id=? AND status='queued'"
-      ).run(Date.now(), experimentId);
-      db.prepare('UPDATE experiments SET status=?, finished_at=? WHERE id=?').run(
-        'cancelled',
-        Date.now(),
-        experimentId
-      );
-      emit({ kind: 'experiment_done', experimentId, status: 'cancelled' });
+      finishCancelled(experimentId);
       return true;
     }
     if (active?.experimentId === experimentId) {

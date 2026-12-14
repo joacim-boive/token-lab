@@ -27,6 +27,38 @@ node bench.mjs show <experimentId>
 
 Global hooks (such as `~/.claude/settings.json` or `~/.copilot/` hooks) are isolated so `"off"` baselines are not contaminated by RTK or MCP servers. Harness-injected files (`RTK.md`, `.github/hooks/rtk-rewrite.json`, etc.) are stripped before diff capture and verification.
 
+### Run experiments from any repository
+
+From this checkout, link the CLI and [Token Lab skill](skills/token-lab/SKILL.md) once. Keep `~/.local/bin` on `PATH`. Both links follow updates to this checkout.
+
+```sh
+mkdir -p ~/.local/bin ~/.agents/skills
+ln -s "$PWD/bench.mjs" ~/.local/bin/token-lab
+ln -s "$PWD/skills/token-lab" ~/.agents/skills/token-lab
+```
+
+In a new agent session in the target repo, try: **"Use Token Lab to compare my local instruction edits against HEAD on the same failing unit test. Run three repeats per variant with no retries. Show the plan before running, then compare pass rates and tokens per success."**
+
+No browser or server is required. To do the same manually:
+
+```sh
+token-lab inspect . --json
+token-lab caps --json
+token-lab schema                       # JSON Schema with two example specs
+token-lab validate experiment.json --json
+token-lab run experiment.json --json
+token-lab list --json
+token-lab status <id> --json
+token-lab results <id> --json          # alias: show
+token-lab cancel <id> --json
+```
+
+- Resolve relative `repo` paths from the calling directory, not the spec file. Use the `baseSha` from `inspect` as `baseRef` to pin a commit. Local config overlays are captured at run time.
+- `validate` (equivalent to `run --dry-run`) checks the spec, Git ref, required binaries and selected skills/MCP servers without saving an experiment, creating worktrees or running the task. Review setup and verification commands before execution: they run as your user. Worktrees are not sandboxes.
+- `scheduledRuns` counts variant runs. `maxAgentAttempts` includes verification retries (default **3 retries** with a verification command); set `verifyRetries: 0` for one attempt per run. Optional judge and arena calls are extra.
+- `run --json` writes the experiment ID to stderr on creation and one JSON result to stdout on completion. Monitor or request cancellation from another terminal sharing the same `TOKEN_LAB_DATA`. Confirm cancellation with `status`; the owning runner must still be alive.
+- Invalid input, cancellation and runner failures produce nonzero exits. Verification failures are benchmark data, not CLI failures. Check `verificationConfigured`, `passedRuns` and individual `verifyExitCode` values; `done` alone does not imply correctness.
+
 ## First benchmark (manual session tagging)
 
 1. Run a small fixed coding task in a fresh Codex session with no optimisation, from a known commit. Record the model and reasoning level. Run acceptance tests and close the session.

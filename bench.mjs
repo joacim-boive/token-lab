@@ -3,16 +3,23 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { parseArgs } from 'node:util';
 import {
   createExperimentRecord,
   createExperimentRunner,
   detectCapabilities,
   getExperiment,
+  getRepoPrefs,
   initExperimentSchema,
   listExperiments,
   normalizeExperimentSpec,
+  preflightExperiment,
+  requestExperimentCancel,
   resolveBaseCommit
 } from './runner.mjs';
+import { inspectConfigContext } from './config-context.mjs';
+import { checkSpec, experimentSchema } from './experiment-schema.mjs';
+import { detectRepoScripts, resolveGitRoot } from './scm.mjs';
 import { computeExperimentSummary } from './public/analytics.js';
 
 const fmtDur = (ms) => {
@@ -31,13 +38,72 @@ async function openDb() {
   const dataDir = process.env.TOKEN_LAB_DATA ?? path.join(os.homedir(), '.token-lab');
   await mkdir(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'usage.sqlite'));
-  db.exec('PRAGMA journal_mode=WAL;');
+  db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
   initExperimentSchema(db);
   return db;
 }
 
+const json = process.argv.slice(2).includes('--json');
+
+function print(value) {
+  console.log(JSON.stringify(value, null, json ? 0 : 2));
+}
+
+function status(exp) {
+  return {
+    id: exp.id,
+    name: exp.name,
+    repo: exp.repo,
+    baseSha: exp.base_sha,
+    status: exp.status,
+    error: exp.error || null,
+    cancelRequested: Boolean(exp.cancel_requested),
+    totalRuns: exp.runs.length,
+    counts: Object.fromEntries(
+      Object.entries(Object.groupBy(exp.runs, (r) => r.status)).map(([key, rows]) => [
+        key,
+        rows.length
+      ])
+    )
+  };
+}
+
 function printSummary(exp) {
   const sum = computeExperimentSummary(exp, exp.runs);
+  if (json) {
+    print({
+      ...status(exp),
+      verificationConfigured: Boolean(exp.verify_cmd),
+      baselineId: sum.baselineId,
+      completedRuns: sum.completedRuns,
+      passedRuns: sum.passedRuns,
+      variants: sum.variants.map((v) => ({
+        variantId: v.variantId,
+        label: v.label,
+        agent: v.config.agent,
+        model: v.config.model,
+        isBaseline: v.isEffectiveBaseline,
+        totalRuns: v.totalRuns,
+        completedRuns: v.completedRuns,
+        passedRuns: v.passedRuns,
+        passRate: v.passRate,
+        medianTokens: v.medianTokens,
+        tokensPerSuccess: v.tokensPerSuccess,
+        deltaTokensPerSuccessPct: v.deltaTokensPerSuccessPct,
+        medianDurationMs: v.medianDurationMs,
+        medianCostUsd: v.medianCostUsd,
+        costPerSuccess: v.costPerSuccess,
+        judgeScore: v.judgeScore,
+        runs: v.runs.map((r) => ({
+          id: r.id,
+          status: r.status,
+          verifyExitCode: r.verify_exit_code,
+          error: r.error || null
+        }))
+      }))
+    });
+    return;
+  }
   console.log(`\nExperiment: ${exp.name} (${exp.id}) [${exp.status}]`);
   console.log(`Repo: ${exp.repo} @ ${exp.base_ref} (${exp.base_sha.slice(0, 8)})`);
   const rows = sum.variants.map((v) => ({
@@ -58,67 +124,46 @@ function printSummary(exp) {
   console.table(rows);
 }
 
-const [, , cmd, arg] = process.argv;
+async function runSpec(file, dryRun) {
+  const raw = JSON.parse(await readFile(file, 'utf8'));
+  checkSpec(raw);
+  const spec = normalizeExperimentSpec(raw);
+  spec.repo = await resolveGitRoot(spec.repo);
+  const baseSha = await resolveBaseCommit(spec.repo, spec.baseRef);
+  if (dryRun) {
+    const ctx = await preflightExperiment(spec);
+    const scheduledRuns = spec.variants.length * spec.repeats;
+    const retries = spec.verifyCmd ? spec.verifyRetries : 0;
+    return print({
+      valid: true,
+      name: spec.name,
+      repo: spec.repo,
+      baseSha,
+      variants: spec.variants,
+      repeats: spec.repeats,
+      concurrency: spec.concurrency,
+      scheduledRuns,
+      maxAgentAttempts: scheduledRuns * (1 + retries),
+      judge: spec.judge,
+      arena: spec.arena,
+      setupCmd: spec.setupCmd,
+      verifyCmd: spec.verifyCmd,
+      dirtyFiles: ctx?.dirtyFiles || []
+    });
+  }
 
-if (!cmd || cmd === '-h' || cmd === '--help') {
-  console.log(`Token Lab Benchmark Runner
-
-Usage:
-  node bench.mjs run <spec.json>   Run an A/B experiment spec and save results to SQLite
-  node bench.mjs list              List saved experiments
-  node bench.mjs show <id>         Show comparison matrix for an experiment
-  node bench.mjs caps              Show detected local agent CLIs (copilot/claude/codex/freehand/rtk)
-`);
-  process.exit(0);
-}
-
-if (cmd === 'caps') {
-  const caps = await detectCapabilities();
-  console.table(
-    Object.entries(caps).map(([k, v]) => ({
-      CLI: k,
-      Available: v.available ? 'yes' : 'no',
-      Version: v.version || v.error || ''
-    }))
-  );
-  process.exit(0);
-}
-
-const db = await openDb();
-try {
-  if (cmd === 'list') {
-    const exps = listExperiments(db);
-    if (!exps.length) {
-      console.log('No experiments recorded yet.');
-    } else {
-      console.table(
-        exps.map((e) => ({
-          ID: e.id,
-          Name: e.name,
-          Status: e.status,
-          Variants: e.variants.length,
-          Runs: e.runs.length,
-          Created: new Date(e.created_at).toLocaleString()
-        }))
-      );
-    }
-  } else if (cmd === 'show') {
-    if (!arg) throw new Error('Usage: node bench.mjs show <experimentId>');
-    const exp = getExperiment(db, arg);
-    if (!exp) throw new Error(`Unknown experiment: ${arg}`);
-    printSummary(exp);
-  } else if (cmd === 'run') {
-    if (!arg) throw new Error('Usage: node bench.mjs run <spec.json>');
-    const raw = JSON.parse(await readFile(arg, 'utf8'));
-    const spec = normalizeExperimentSpec(raw);
-    const baseSha = await resolveBaseCommit(spec.repo, spec.baseRef);
+  const db = await openDb();
+  try {
     const exp = createExperimentRecord(db, spec, baseSha);
-    console.log(
-      `Created experiment ${exp.id}: "${exp.name}" (${exp.runs.length} runs @ ${baseSha.slice(0, 8)})`
-    );
+    if (json) console.error(JSON.stringify({ experimentId: exp.id }));
+    else
+      console.log(
+        `Created experiment ${exp.id}: "${exp.name}" (${exp.runs.length} runs @ ${baseSha.slice(0, 8)})`
+      );
 
     const runner = createExperimentRunner(db, {
       emit: (ev) => {
+        if (json) return;
         if (ev.kind === 'run_started') {
           console.log(
             `▶ [${ev.variantLabel}] repeat #${ev.repeatIndex + 1} (${ev.runId}) started…`
@@ -134,7 +179,7 @@ try {
     });
 
     const onSig = () => {
-      console.log('\nCancelling active experiment…');
+      if (!json) console.log('\nCancelling active experiment…');
       void runner.cancel(exp.id);
     };
     process.once('SIGINT', onSig);
@@ -142,10 +187,119 @@ try {
 
     await runner.enqueue(exp.id);
     await runner.waitForIdle();
-    printSummary(getExperiment(db, exp.id));
-  } else {
+    const result = getExperiment(db, exp.id);
+    printSummary(result);
+    if (result.status !== 'done' || result.runs.some((r) => r.status !== 'done')) {
+      process.exitCode = 1;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' }
+    }
+  });
+  const [cmd, arg] = positionals;
+  if (!cmd || values.help) {
+    const usage = `Token Lab Benchmark Runner (token-lab or node bench.mjs)
+
+Usage: token-lab <command> [--json]
+  inspect [repo]             Discover project config, scripts and saved commands
+  caps                       Detect local agent CLIs and RTK (models with --json)
+  schema                     Print experiment JSON Schema with examples
+  validate <spec.json>       Check configuration and preview run budget
+  run <spec.json> [--dry-run]  Run or preview an experiment
+  list                       List saved experiments
+  status <id>                Show run counts and cancellation state
+  results <id>               Show comparison matrix (alias: show)
+  cancel <id>                Request cancellation of a queued or running experiment`;
+    return json ? print({ usage }) : console.log(usage);
+  }
+  if (values['dry-run'] && cmd !== 'run') throw new Error('--dry-run requires run');
+  if (positionals.length > 2 || (arg && ['caps', 'schema', 'list'].includes(cmd))) {
+    throw new Error(`Unexpected argument for ${cmd}`);
+  }
+  if (cmd === 'schema') return print(experimentSchema);
+  if (cmd === 'caps') {
+    const caps = await detectCapabilities({}, { includeModels: json });
+    if (json) return print(caps);
+    return console.table(
+      Object.entries(caps).map(([k, v]) => ({
+        CLI: k,
+        Available: v.available ? 'yes' : 'no',
+        Version: v.version || v.error || ''
+      }))
+    );
+  }
+  if (cmd === 'run' || cmd === 'validate') {
+    if (!arg) throw new Error(`Usage: token-lab ${cmd} <spec.json>`);
+    return runSpec(arg, cmd === 'validate' || values['dry-run']);
+  }
+  if (!['inspect', 'list', 'status', 'results', 'show', 'cancel'].includes(cmd)) {
     throw new Error(`Unknown command: ${cmd}`);
   }
-} finally {
-  db.close();
+  const db = await openDb();
+  try {
+    if (cmd === 'inspect') {
+      const repo = await resolveGitRoot(arg || '.');
+      const [ctx, scripts, baseSha] = await Promise.all([
+        inspectConfigContext(repo),
+        detectRepoScripts(repo),
+        resolveBaseCommit(repo)
+      ]);
+      return print({
+        ...ctx,
+        baseSha,
+        skills: ctx.skills.map(({ name, source, dirty }) => ({ name, source, dirty })),
+        prefs: getRepoPrefs(db, repo),
+        packageManager: scripts.packageManager,
+        scripts: scripts.scripts.map(({ runCmd, isTest, isPlaywright }) => ({
+          runCmd,
+          isTest,
+          isPlaywright
+        }))
+      });
+    }
+    if (cmd === 'list') {
+      const exps = listExperiments(db);
+      if (json) return print(exps.map(status));
+      if (!exps.length) return console.log('No experiments recorded yet.');
+      return console.table(
+        exps.map((e) => ({
+          ID: e.id,
+          Name: e.name,
+          Status: e.status,
+          Variants: e.variants.length,
+          Runs: e.runs.length,
+          Created: new Date(e.created_at).toLocaleString()
+        }))
+      );
+    }
+    if (!arg) throw new Error(`Usage: token-lab ${cmd} <experimentId>`);
+    const exp = getExperiment(db, arg);
+    if (!exp) throw new Error(`Unknown experiment: ${arg}`);
+    if (cmd === 'status') return print(status(exp));
+    if (cmd === 'cancel') {
+      if (!requestExperimentCancel(db, arg)) throw new Error(`Experiment not active: ${arg}`);
+      return print({ id: arg, cancelRequested: true });
+    }
+    printSummary(exp);
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  await main();
+} catch (err) {
+  if (json) print({ error: err.message });
+  else console.error(err.message);
+  process.exitCode = 1;
 }

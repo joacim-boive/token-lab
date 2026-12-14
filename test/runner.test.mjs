@@ -60,6 +60,115 @@ async function writeStub(dir, name, jsBody) {
   return file;
 }
 
+test('agent CLI inspects, previews and compares HEAD vs local instructions from another repo', async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-cli-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const repo = await initTempRepo(tmp);
+  await writeFile(path.join(repo, 'AGENTS.md'), 'Fix addition');
+  const bin = await writeStub(
+    tmp,
+    'copilot',
+    `
+    import { existsSync, writeFileSync } from 'node:fs';
+    if (process.argv.includes('--version')) { console.log('stub 1'); process.exit(0); }
+    const local = existsSync('AGENTS.md');
+    if (local) writeFileSync('app.js', 'export const add = (a, b) => a + b;');
+    console.log(JSON.stringify({ type: 'session.usage_record', data: {
+      usage: { inputTokens: 200, outputTokens: 50, model: 'stub' }
+    } }));
+  `
+  );
+  const env = {
+    ...process.env,
+    HOME: tmp,
+    COPILOT_HOME: path.join(tmp, 'home'),
+    TOKEN_LAB_DATA: tmp,
+    TOKEN_LAB_COPILOT_BIN: bin,
+    TOKEN_LAB_CLAUDE_BIN: path.join(tmp, 'missing'),
+    TOKEN_LAB_CODEX_BIN: path.join(tmp, 'missing'),
+    TOKEN_LAB_FREEHAND_BIN: path.join(tmp, 'missing'),
+    TOKEN_LAB_RTK_BIN: path.join(tmp, 'missing')
+  };
+  const cli = async (...args) => {
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [path.resolve(import.meta.dirname, '../bench.mjs'), ...args, '--json'],
+      { cwd: repo, env }
+    );
+    return JSON.parse(stdout);
+  };
+  const ctx = await cli('inspect', '.');
+  assert.equal(ctx.baseSha, await resolveBaseCommit(repo));
+  assert.equal(ctx.dirtyFiles[0].relPath, 'AGENTS.md');
+  const spec = (await cli('schema')).examples[0];
+  const file = path.join(tmp, 'spec.json');
+  spec.verifyCmd = 'node check.mjs';
+  await writeFile(file, JSON.stringify({ ...spec, repeats: 11 }));
+  await assert.rejects(cli('run', file), (err) => {
+    assert.match(JSON.parse(err.stdout).error, /repeats/);
+    return err.code === 1;
+  });
+  await writeFile(file, JSON.stringify(spec));
+  const plan = await cli('validate', file);
+  assert.equal(plan.maxAgentAttempts, 2);
+  assert.deepEqual(await cli('run', file, '--dry-run'), plan);
+  assert.deepEqual(await cli('list'), []);
+  const result = await cli('run', file);
+  assert.equal(result.status, 'done');
+  assert.equal(result.baseSha, ctx.baseSha);
+  assert.deepEqual(
+    result.variants.map((v) => v.passedRuns),
+    [0, 1]
+  );
+  assert.equal(result.variants[1].tokensPerSuccess, 250);
+  assert.deepEqual(await cli('results', result.id), result);
+  assert.deepEqual((await cli('status', result.id)).counts, { done: 2 });
+  assert.equal((await cli('inspect')).prefs.verifyCmd, spec.verifyCmd);
+});
+
+test('CLI cancellation reaches a runner in another process via the shared database', async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-cli-cancel-'));
+  const db = new DatabaseSync(path.join(tmp, 'usage.sqlite'));
+  initExperimentSchema(db);
+  const repo = await initTempRepo(tmp);
+  const bin = await writeStub(
+    tmp,
+    'slow',
+    `
+    if (process.argv.includes('--version')) process.exit(0);
+    setTimeout(() => process.exit(0), 10000);
+  `
+  );
+  const spec = normalizeExperimentSpec({ name: 'Stop', repo, prompt: 'Wait', variants: [{}] });
+  const exp = createExperimentRecord(db, spec, await resolveBaseCommit(repo));
+  const started = Promise.withResolvers();
+  const runner = createExperimentRunner(db, {
+    bins: { copilot: bin },
+    emit: (ev) => {
+      if (ev.kind === 'run_started') started.resolve();
+    }
+  });
+  t.after(async () => {
+    await runner.close();
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+  const done = runner.enqueue(exp.id);
+  await Promise.race([started.promise, done]);
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ['bench.mjs', 'cancel', exp.id, '--json'],
+    {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, TOKEN_LAB_DATA: tmp }
+    }
+  );
+  assert.equal(JSON.parse(stdout).cancelRequested, true);
+  await done;
+  assert.equal(getExperiment(db, exp.id).status, 'cancelled');
+  assert.equal(appendRepeatRound(db, exp.id).cancel_requested, 0);
+});
+
 test('full A/B runner isolates RTK/MCP/instructions, strips harness diff, verifies, judges blindly, cleans worktrees', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-runner-test-'));
   const db = new DatabaseSync(path.join(tmp, 'test.sqlite'));

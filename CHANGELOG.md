@@ -4,6 +4,12 @@ All notable changes to Token Lab are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Agent-driven benchmarks**: Added the `token-lab` CLI entry point and portable skill, JSON discovery and comparison results, a schema with examples, dry-run validation, progress checks and cross-process cancellation.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

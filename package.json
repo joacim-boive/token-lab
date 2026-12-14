@@ -2,6 +2,9 @@
   "name": "token-lab",
   "version": "0.2.0",
   "private": true,
+  "bin": {
+    "token-lab": "./bench.mjs"
+  },
   "type": "module",
   "scripts": {
     "start": "node --watch server.mjs",
