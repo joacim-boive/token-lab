@@ -1014,6 +1014,62 @@ test('normalizeModelForAgent, parseCopilotConfigModels, and runReadOnlyPrompt ha
   }
 });
 
+test('Copilot ACP model discovery respects the active account model picker', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-copilot-picker-'));
+  try {
+    for (const [name, configOptions, expected] of [
+      ['no-picker', [{ id: 'mode' }], ['auto']],
+      [
+        'with-picker',
+        [
+          {
+            id: 'model',
+            options: [
+              { value: 'auto' },
+              { group: 'OpenAI', options: [{ value: 'gpt-6.2-sol' }] },
+              { value: 'disabled', _meta: { copilotEnablement: 'disabled' } }
+            ]
+          }
+        ],
+        ['auto', 'gpt-6.2-sol']
+      ]
+    ]) {
+      const copilot = await writeStub(
+        tmp,
+        name,
+        `
+        import readline from 'node:readline';
+        if (process.argv.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+        if (process.argv.includes('help')) {
+          console.log('  \`model\`: AI model\\n    - "help-only-model"\\n');
+          process.exit(0);
+        }
+        for await (const line of readline.createInterface({ input: process.stdin })) {
+          const { id, method } = JSON.parse(line);
+          const result = method === 'session/new'
+            ? { sessionId: 'live', configOptions: ${JSON.stringify(configOptions)} }
+            : { protocolVersion: 1 };
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+        }
+        `
+      );
+      const caps = await detectCapabilities(
+        {
+          copilot,
+          claude: '/nonexistent/claude',
+          codex: '/nonexistent/codex',
+          freehand: '/nonexistent/freehand',
+          rtk: '/nonexistent/rtk'
+        },
+        { includeModels: true }
+      );
+      assert.deepEqual(caps.copilot.models, expected);
+    }
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test('detectCapabilities probes live Copilot ACP and Codex app-server models', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-live-models-'));
   try {
@@ -2573,6 +2629,9 @@ test('buildAgentInvocation passes through MCP config/auth/allowlists for copilot
       'implement design',
       { wtDir, runTmp: path.join(tmp, 'run-cx-off'), customInstrDir: null, bins }
     );
+    assert.equal(codexOff.args[codexOff.args.indexOf('--sandbox') + 1], 'workspace-write');
+    assert.ok(codexOff.args.includes('approval_policy="never"'));
+    assert.ok(!codexOff.args.includes('--full-auto'));
     assert.ok(codexOff.args.includes('mcp_servers={}'));
     await assert.rejects(readFile(path.join(codexOff.isolatedHome, 'config.toml'), 'utf8'));
     await assert.rejects(readFile(path.join(codexOff.isolatedHome, '.credentials.json'), 'utf8'));

@@ -814,16 +814,19 @@ async function probeCopilotModels(bin) {
         listMethod: 'session/new',
         listParams: { cwd: tmp, mcpServers: [] },
         extract: (res) => {
-          const list = Array.isArray(res?.models?.availableModels)
-            ? res.models.availableModels
-            : [];
-          const ids = [];
-          for (const m of list) {
-            if (m?.['_meta']?.copilotEnablement === 'disabled') continue;
-            const id = typeof m === 'string' ? m : m?.modelId;
-            if (id) ids.push(id);
-          }
-          return ids.length ? ['auto', ...new Set(ids.filter((id) => id !== 'auto'))] : [];
+          if (!res?.sessionId) return [];
+          const modelOption = res.configOptions?.find(
+            (option) => option.category === 'model' || option.id === 'model'
+          );
+          const list = modelOption
+            ? (modelOption.options || []).flatMap((option) => option.options || [option])
+            : res.models?.availableModels || [];
+          const ids = list
+            .filter((model) => model?._meta?.copilotEnablement !== 'disabled')
+            .map((model) => (typeof model === 'string' ? model : model?.value || model?.modelId))
+            .filter((id) => typeof id === 'string' && id !== 'auto');
+          // A successful ACP session without a model picker is not a failed probe.
+          return ['auto', ...new Set(ids)];
         }
       }
     );
@@ -1829,7 +1832,16 @@ export async function buildAgentInvocation(
   // Codex CLI
   const codexHome = await prepareIsolatedCodexHome(runTmp, variant.mcp);
   env.CODEX_HOME = codexHome;
-  const args = ['exec', '--json', '--full-auto', '-C', wtDir];
+  const args = [
+    'exec',
+    '--json',
+    '--sandbox',
+    'workspace-write',
+    '-c',
+    'approval_policy="never"',
+    '-C',
+    wtDir
+  ];
   if (effectiveModel) args.push('-m', effectiveModel);
   if (variant.effort && variant.effort !== 'default') {
     args.push('-c', `model_reasoning_effort=${variant.effort}`);

@@ -1245,10 +1245,17 @@ function renderCapsPills(caps) {
     .map((k) => {
       const c = caps[k];
       const ok = Boolean(c?.available);
-      const missHint =
-        k === 'claude' || k === 'codex' || k === 'freehand'
-          ? 'Optional CLI harness — not found on PATH'
-          : 'Not found on PATH';
+      const optional = ['claude', 'codex', 'freehand'].includes(k);
+      const error = c?.error;
+      const reason =
+        error === 'ENOENT'
+          ? 'Not found on PATH'
+          : typeof error === 'number'
+            ? `Version check failed (exit ${error})`
+            : error
+              ? 'Could not run version check'
+              : 'Availability unknown';
+      const missHint = optional ? `Optional CLI harness: ${reason}` : reason;
       return `<span class="cap-pill ${ok ? 'ok' : 'miss'}" title="${esc(ok ? c.version : missHint)}">${ok ? '✓' : '×'} ${k}</span>`;
     })
     .join('');
@@ -4377,10 +4384,13 @@ async function load({ forceRender = false, reveal = false } = {}) {
   }
 }
 
-async function loadExperiments({ includeCaps = false } = {}) {
+async function loadExperiments({ refreshCaps = false } = {}) {
   try {
     const reqs = [fetch('/api/experiments')];
-    if (includeCaps || !expState.capabilities) reqs.push(fetch('/api/experiments/capabilities'));
+    if (refreshCaps || !expState.capabilities) {
+      const url = '/api/experiments/capabilities';
+      reqs.push(fetch(refreshCaps ? `${url}?refresh=1` : url));
+    }
     const [expRes, capsRes] = await Promise.all(reqs);
     if (expRes.ok) {
       const data = await expRes.json();
@@ -6029,7 +6039,7 @@ const replayWizard = createReplayWizardController({
 /* Boot */
 await Promise.all([
   load({ forceRender: true, reveal: true }),
-  loadExperiments({ includeCaps: true })
+  loadExperiments({ refreshCaps: true })
 ]);
 connectStream();
 
