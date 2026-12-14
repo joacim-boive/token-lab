@@ -12,6 +12,7 @@ import {
   parseCursorComposer,
   parseVscodeCopilot,
   previewSession,
+  readSessionAttachment,
 } from "../collector.mjs";
 const timestamp = "2026-12-07T08:00:00Z";
 const line = (type, payload) => JSON.stringify({ timestamp, type, payload });
@@ -426,6 +427,90 @@ test("titles, branches and on-demand session previews for copilot and copilot-ch
 
     const pMiss = await previewSession(path.join(d, "gone.jsonl"), "copilot");
     assert.equal(pMiss.missing, true);
+  } finally {
+    await rm(d, { recursive: true, force: true });
+  }
+});
+
+test("previewSession & readSessionAttachment extract copilot file & copilot-chat base64 screenshots", async () => {
+  const d = await mkdtemp(path.join(os.tmpdir(), "token-lab-att-"));
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+  ]);
+  try {
+    const snapPath = path.join(d, "Screenshot 1.png");
+    await writeFile(snapPath, pngBytes);
+    const copFile = path.join(d, "events.jsonl");
+    await writeFile(
+      copFile,
+      JSON.stringify({
+        type: "user.message",
+        timestamp: "2026-12-11T11:37:54.380Z",
+        data: {
+          content:
+            "[Screenshot 1.png](file:///tmp/ephemeral/Screenshot%201.png) \nwhy only today?",
+          attachments: [
+            {
+              type: "file",
+              path: snapPath,
+              displayName: "Screenshot 1.png",
+              mimeType: "image/png",
+            },
+            {
+              type: "file",
+              path: path.join(d, "evil.svg"),
+              displayName: "evil.svg",
+              mimeType: "image/svg+xml",
+            },
+          ],
+        },
+      }),
+    );
+
+    const pCop = await previewSession(copFile, "copilot");
+    assert.equal(pCop.prompts.length, 1);
+    assert.equal(pCop.prompts[0].text, "why only today?");
+    assert.deepEqual(pCop.prompts[0].images, [{ index: 0, name: "Screenshot 1.png" }]);
+
+    const att0 = await readSessionAttachment(copFile, "copilot", 0);
+    assert.ok(att0);
+    assert.equal(att0.mimeType, "image/png");
+    assert.deepEqual(att0.buffer, pngBytes);
+    assert.equal(await readSessionAttachment(copFile, "copilot", 1), null);
+
+    const chatFile = path.join(d, "chat.jsonl");
+    await writeFile(
+      chatFile,
+      JSON.stringify({
+        kind: 0,
+        v: {
+          requests: [
+            {
+              timestamp: 1789631180000,
+              message: { text: "#attachment:Pasted Image fix alignment" },
+              variableData: {
+                variables: [
+                  {
+                    kind: "image",
+                    name: "Pasted Image",
+                    value: { $base64: pngBytes.toString("base64") },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const pChat = await previewSession(chatFile, "copilot-chat");
+    assert.equal(pChat.prompts[0].text, "fix alignment");
+    assert.deepEqual(pChat.prompts[0].images, [{ index: 0, name: "Pasted Image" }]);
+
+    const chatAtt = await readSessionAttachment(chatFile, "copilot-chat", 0);
+    assert.ok(chatAtt);
+    assert.equal(chatAtt.mimeType, "image/png");
+    assert.deepEqual(chatAtt.buffer, pngBytes);
   } finally {
     await rm(d, { recursive: true, force: true });
   }

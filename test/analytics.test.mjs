@@ -27,6 +27,7 @@ import {
   attributePromptCosts,
   computeHeatmaps,
   computeSessionXray,
+  sessionDrawerSignature,
   computeRecentFeed,
   computeInsights,
   computeExperimentHighscores,
@@ -208,6 +209,37 @@ test('session X-Ray tracks cumulative burn, peak prompt and model switches', () 
   assert.equal(xray.byModel.length, 2);
 });
 
+test('sessionDrawerSignature stays stable for completed session and changes on own updates or mode toggle', () => {
+  const base = {
+    id: 'sess-1',
+    project: '/repo/token-lab',
+    title: 'Fix scroll',
+    branch: 'main',
+    strategy: '',
+    turns: 2,
+    events: [
+      { time: 1000, model: 'claude-sonnet-5', input: 1000, cached: 500, output: 100, reasoning: 0 }
+    ]
+  };
+  const sigTurn = sessionDrawerSignature(base, 'turn');
+  assert.equal(sigTurn, sessionDrawerSignature({ ...base, events: [...base.events] }, 'turn'));
+  assert.notEqual(sigTurn, sessionDrawerSignature(base, 'cumulative'));
+  assert.notEqual(
+    sigTurn,
+    sessionDrawerSignature(
+      {
+        ...base,
+        events: [
+          ...base.events,
+          { time: 2000, model: 'claude-sonnet-5', input: 2000, cached: 1500, output: 200 }
+        ]
+      },
+      'turn'
+    )
+  );
+  assert.notEqual(sigTurn, sessionDrawerSignature({ ...base, strategy: 'compact' }, 'turn'));
+});
+
 test('heatmaps compute streaks, peak hour and customDay intraday zoom', () => {
   const now = new Date('2026-12-08T15:20:00').getTime();
   const d0 = new Date('2026-12-06T14:10:00').getTime();
@@ -224,6 +256,21 @@ test('heatmaps compute streaks, peak hour and customDay intraday zoom', () => {
   assert.equal(hm.longestStreak, 3);
   assert.equal(hm.peakDay.date, localDateKey(d1));
   assert.equal(hm.peakSlot.hour, 14);
+
+  // Events outside the weeks window (older than calendar start or future) are excluded from matrix.
+  const tooOld = new Date('2026-09-01T09:00:00').getTime();
+  const future = new Date('2026-12-09T09:00:00').getTime();
+  const hmWindowed = computeHeatmaps(
+    [
+      { time: tooOld, model: 'gpt-6-sol', input: 900000, cached: 0, output: 1000, reasoning: 0 },
+      { time: future, model: 'gpt-6-sol', input: 900000, cached: 0, output: 1000, reasoning: 0 },
+      ...events
+    ],
+    now,
+    4
+  );
+  assert.equal(hmWindowed.peakSlot.hour, 14);
+  assert.equal(hmWindowed.matrix.flat().reduce((s, c) => s + c.stats.count, 0), 3);
 
   const dayKey = localDateKey(d1);
   const sel = selectData(
@@ -995,6 +1042,8 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
                 path.join(sessDir, 'workspace.yaml'),
                 'name: Live demo session\nbranch: main\n'
               );
+              const shotPath = path.join(sessDir, 'shot.png');
+              await writeFile(shotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
               await writeFile(
                 path.join(sessDir, 'events.jsonl'),
                 [
@@ -1010,7 +1059,17 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
                   JSON.stringify({
                     type: 'user.message',
                     timestamp: '2026-12-08T10:00:05Z',
-                    data: { content: 'Build live dashboard' }
+                    data: {
+                      content: 'Build live dashboard',
+                      attachments: [
+                        {
+                          type: 'file',
+                          path: shotPath,
+                          displayName: 'shot.png',
+                          mimeType: 'image/png'
+                        }
+                      ]
+                    }
                   }),
                   JSON.stringify({
                     type: 'tool.execution_start',
@@ -1062,7 +1121,19 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
     assert.equal(prevRes.status, 200);
     const preview = await prevRes.json();
     assert.equal(preview.prompts[0].text, 'Build live dashboard');
+    assert.deepEqual(preview.prompts[0].images, [{ index: 0, name: 'shot.png' }]);
     assert.equal(preview.files[0].path, '/repos/demo/index.js');
+
+    const okAtt = await fetch(`${base}/api/session/attachment?id=live-1&att=0`);
+    assert.equal(okAtt.status, 200);
+    assert.equal(okAtt.headers.get('content-type'), 'image/png');
+    assert.equal(okAtt.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await okAtt.arrayBuffer()).byteLength, 8);
+
+    const badAtt = await fetch(`${base}/api/session/attachment?id=live-1&att=abc`);
+    assert.equal(badAtt.status, 400);
+    const missAtt = await fetch(`${base}/api/session/attachment?id=live-1&att=1`);
+    assert.equal(missAtt.status, 404);
   } finally {
     await app.close();
     await rm(dir, { recursive: true, force: true });

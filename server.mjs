@@ -13,6 +13,7 @@ import {
   parseCopilot,
   parseVscodeCopilot,
   previewSession,
+  readSessionAttachment,
   walk
 } from './collector.mjs';
 import { inspectConfigContext } from './config-context.mjs';
@@ -356,6 +357,23 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
           scan: { ...scan, scanning, source },
           version
         });
+      }
+      if (req.method === 'GET' && u.pathname === '/api/session/attachment') {
+        const id = u.searchParams.get('id') || '';
+        const attRaw = u.searchParams.get('att');
+        const attIndex = attRaw !== null && /^\d+$/.test(attRaw) ? Number(attRaw) : -1;
+        if (attIndex < 0) return json(res, { error: 'Invalid attachment index' }, 400);
+        const row = db.prepare('SELECT id,file,provider FROM sessions WHERE id=?').get(id);
+        if (!row) return json(res, { error: 'Unknown session' }, 404);
+        const att = await readSessionAttachment(row.file, row.provider, attIndex);
+        if (!att) return json(res, { error: 'Attachment unavailable' }, 404);
+        res.writeHead(200, {
+          'content-type': att.mimeType,
+          'content-length': att.buffer.length,
+          'cache-control': 'private, max-age=300',
+          'x-content-type-options': 'nosniff'
+        });
+        return res.end(att.buffer);
       }
       if (req.method === 'GET' && u.pathname === '/api/session/preview') {
         const id = u.searchParams.get('id') || '';

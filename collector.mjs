@@ -556,26 +556,200 @@ function addTouched(map, rawPath, op = 'edit') {
   map.set(p, cur);
 }
 
-// On-demand session context preview read directly from local log (never persisted to SQLite).
-export async function previewSession(file, provider = 'codex') {
+const EXT_TO_IMAGE_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif'
+};
+const SAFE_IMAGE_MIMES = new Set(Object.values(EXT_TO_IMAGE_MIME));
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const MD_FILE_LINK_RE = /!?\[([^\]]*)\]\((file:\/\/[^)]+)\)/g;
+
+const normalizeImageMime = (m) => {
+  if (!m || typeof m !== 'string') return null;
+  const base = m.split(';')[0].trim().toLowerCase().replace('image/jpg', 'image/jpeg');
+  return SAFE_IMAGE_MIMES.has(base) ? base : null;
+};
+
+const mimeFromExt = (nameOrPath) => {
+  if (!nameOrPath || typeof nameOrPath !== 'string') return null;
+  return EXT_TO_IMAGE_MIME[path.extname(nameOrPath).toLowerCase()] || null;
+};
+
+const sniffImageMime = (buf) => {
+  if (!buf || buf.length < 4) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  )
+    return 'image/webp';
+  if (
+    buf.length >= 12 &&
+    buf.subarray(4, 8).toString('ascii') === 'ftyp' &&
+    ['avif', 'avis', 'mif1'].includes(buf.subarray(8, 12).toString('ascii'))
+  )
+    return 'image/avif';
+  return null;
+};
+
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function extractMarkdownImageLinks(raw) {
+  if (!raw || typeof raw !== 'string') return { text: '', links: [] };
+  const links = [];
+  const text = raw.replace(MD_FILE_LINK_RE, (full, label, url) => {
+    const fsPath = uriToPath(url);
+    const mimeType = mimeFromExt(fsPath);
+    if (!fsPath || !mimeType) return full;
+    const name = cleanText(label || path.basename(fsPath), 80) || path.basename(fsPath);
+    links.push({ kind: 'file', paths: [fsPath], mimeType, name });
+    return '';
+  });
+  return { text, links };
+}
+
+function extractCopilotPromptImages(rawContent, attachments) {
+  const { text, links } = extractMarkdownImageLinks(rawContent);
+  const images = [];
+  const usedLinks = new Set();
+
+  if (Array.isArray(attachments)) {
+    for (const a of attachments) {
+      if (!a || typeof a !== 'object') continue;
+      const mime = normalizeImageMime(a.mimeType) || mimeFromExt(a.path || a.displayName);
+      if (!mime) continue;
+      const name =
+        cleanText(a.displayName || (a.path ? path.basename(a.path) : 'Image'), 80) || 'Image';
+      if (a.type === 'file' && typeof a.path === 'string' && a.path) {
+        const paths = [a.path];
+        const key = name.toLowerCase();
+        const matchIdx = links.findIndex(
+          (l, i) =>
+            !usedLinks.has(i) &&
+            (l.name.toLowerCase() === key || path.basename(l.paths[0]).toLowerCase() === key)
+        );
+        if (matchIdx >= 0) {
+          usedLinks.add(matchIdx);
+          if (links[matchIdx].paths[0] !== a.path) paths.push(links[matchIdx].paths[0]);
+        }
+        images.push({ kind: 'file', paths, mimeType: mime, name });
+      } else if (a.type === 'blob' && typeof a.data === 'string' && a.data) {
+        images.push({ kind: 'base64', data: a.data, mimeType: mime, name });
+      }
+    }
+  }
+
+  links.forEach((l, i) => {
+    if (!usedLinks.has(i)) images.push(l);
+  });
+
+  return { text, images };
+}
+
+function extractChatPromptImages(rawText, variables) {
+  let text = typeof rawText === 'string' ? rawText : '';
+  const images = [];
+  if (Array.isArray(variables)) {
+    for (const v of variables) {
+      if (!v || typeof v !== 'object') continue;
+      const isImg =
+        v.kind === 'image' ||
+        Boolean(normalizeImageMime(v.mimeType)) ||
+        Boolean(normalizeImageMime(v.value?.mimeType));
+      if (!isImg) continue;
+      const name = cleanText(v.name || 'Image', 80) || 'Image';
+      const mime =
+        normalizeImageMime(v.mimeType) ||
+        normalizeImageMime(v.value?.mimeType) ||
+        mimeFromExt(name);
+      let entry = null;
+      if (typeof v.value?.$base64 === 'string' && v.value.$base64) {
+        entry = { kind: 'base64', data: v.value.$base64, mimeType: mime || 'image/png', name };
+      } else if (v.value?.type === 'Buffer' && Array.isArray(v.value.data)) {
+        entry = { kind: 'bytes', data: v.value.data, mimeType: mime || 'image/png', name };
+      } else if (typeof v.value?.fsPath === 'string' || typeof v.value?.path === 'string') {
+        const p = v.value.fsPath || v.value.path;
+        entry = { kind: 'file', paths: [p], mimeType: mime || mimeFromExt(p), name };
+      } else if (typeof v.id === 'string' && v.id.startsWith('file://')) {
+        const p = uriToPath(v.id);
+        if (p) entry = { kind: 'file', paths: [p], mimeType: mime || mimeFromExt(p), name };
+      }
+      if (entry) {
+        images.push(entry);
+        if (typeof v.name === 'string' && v.name) {
+          text = text.replace(new RegExp(`#attachment:${escapeRegex(v.name)}`, 'g'), '');
+        }
+      }
+    }
+  }
+  const md = extractMarkdownImageLinks(text);
+  for (const l of md.links) images.push(l);
+  return { text: md.text, images };
+}
+
+function extractCodexContentImages(content) {
+  const images = [];
+  if (!Array.isArray(content)) return images;
+  for (const c of content) {
+    if (c?.type === 'input_image' && typeof c.image_url === 'string') {
+      const m = c.image_url.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+      if (m) {
+        const mime = normalizeImageMime(m[1]);
+        if (mime) images.push({ kind: 'base64', data: m[2], mimeType: mime, name: 'Image' });
+      }
+    }
+  }
+  return images;
+}
+
+async function scanSessionPreview(file, provider = 'codex', targetAtt = null) {
   if (provider === 'cursor')
-    return { missing: false, title: '', branch: '', prompts: [], files: [] };
+    return { missing: false, title: '', branch: '', prompts: [], files: [], target: null };
   const prompts = [];
   const filesMap = new Map();
   let title = '',
     branch = '';
+  let attSeq = 0;
+  let target = null;
 
   try {
     await stat(file);
   } catch {
-    return { missing: true, title: '', branch: '', prompts: [], files: [] };
+    return { missing: true, title: '', branch: '', prompts: [], files: [], target: null };
   }
 
-  const pushPrompt = (time, raw) => {
+  const registerImages = (rawImages) => {
+    const meta = [];
+    for (const img of rawImages || []) {
+      const index = attSeq++;
+      if (targetAtt !== null && index === targetAtt) target = img;
+      meta.push({ index, name: img.name });
+    }
+    return meta;
+  };
+
+  const pushPrompt = (time, raw, rawImages = []) => {
     const text = cleanText(raw, 220);
-    if (!text) return;
-    if (prompts.length && prompts.at(-1).text === text) return;
-    prompts.push({ time: Number.isFinite(time) ? time : 0, text });
+    if (!text && !rawImages.length) return;
+    if (prompts.length && prompts.at(-1).text === text) {
+      if (rawImages.length && !prompts.at(-1).images?.length) {
+        prompts.at(-1).images = registerImages(rawImages);
+      }
+      return;
+    }
+    const images = registerImages(rawImages);
+    prompts.push({
+      time: Number.isFinite(time) ? time : 0,
+      text,
+      ...(images.length ? { images } : {})
+    });
   };
 
   if (provider === 'copilot') {
@@ -584,6 +758,7 @@ export async function previewSession(file, provider = 'codex') {
     branch = wy.branch;
     const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
     for await (const line of lines) {
+      if (targetAtt !== null && target) break;
       if (!line.trim()) continue;
       if (
         !line.includes('"user.message"') &&
@@ -601,8 +776,13 @@ export async function previewSession(file, provider = 'codex') {
       if (o.type === 'session.start' && !branch && d.context?.branch) {
         branch = cleanText(d.context.branch, 100);
       } else if (o.type === 'user.message' && typeof d.content === 'string') {
-        pushPrompt(Date.parse(o.timestamp), d.content);
-      } else if (o.type === 'tool.execution_start' && EDIT_TOOLS.has(d.toolName)) {
+        const { text, images } = extractCopilotPromptImages(d.content, d.attachments);
+        pushPrompt(Date.parse(o.timestamp), text, images);
+      } else if (
+        targetAtt === null &&
+        o.type === 'tool.execution_start' &&
+        EDIT_TOOLS.has(d.toolName)
+      ) {
         const p = d.arguments?.path || d.arguments?.filePath;
         if (p) addTouched(filesMap, p, d.toolName.includes('create') ? 'create' : 'edit');
       }
@@ -611,8 +791,10 @@ export async function previewSession(file, provider = 'codex') {
     const extractReq = (r) => {
       if (!r || typeof r !== 'object') return;
       if (!r.hiddenFromTranscript && typeof r.message?.text === 'string') {
-        pushPrompt(r.timestamp, r.message.text);
+        const { text, images } = extractChatPromptImages(r.message.text, r.variableData?.variables);
+        pushPrompt(r.timestamp, text, images);
       }
+      if (targetAtt !== null) return;
       if (Array.isArray(r.response)) {
         for (const item of r.response) {
           if (item?.kind === 'textEditGroup' && item.uri)
@@ -635,6 +817,7 @@ export async function previewSession(file, provider = 'codex') {
     } else {
       const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
       for await (const line of lines) {
+        if (targetAtt !== null && target) break;
         if (!line.trim()) continue;
         if (
           !line.includes('"kind":0') &&
@@ -670,6 +853,7 @@ export async function previewSession(file, provider = 'codex') {
         ) {
           o.v.forEach(extractReq);
         } else if (
+          targetAtt === null &&
           o.kind === 2 &&
           Array.isArray(o.k) &&
           o.k[0] === 'requests' &&
@@ -681,6 +865,7 @@ export async function previewSession(file, provider = 'codex') {
               addTouched(filesMap, item.uri.fsPath || item.uri.path, 'edit');
           }
         } else if (
+          targetAtt === null &&
           o.kind === 1 &&
           Array.isArray(o.k) &&
           o.k[0] === 'requests' &&
@@ -696,6 +881,7 @@ export async function previewSession(file, provider = 'codex') {
   } else {
     const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
     for await (const line of lines) {
+      if (targetAtt !== null && target) break;
       if (!line.trim()) continue;
       let o;
       try {
@@ -712,10 +898,13 @@ export async function previewSession(file, provider = 'codex') {
         p.type === 'user_message' &&
         typeof p.message === 'string'
       ) {
-        pushPrompt(Date.parse(o.timestamp), p.message);
+        const { text, links } = extractMarkdownImageLinks(p.message);
+        pushPrompt(Date.parse(o.timestamp), text, links);
       } else if (o.type === 'response_item' && p.role === 'user' && Array.isArray(p.content)) {
-        const txt = p.content.map((c) => c?.text || '').join(' ');
-        pushPrompt(Date.parse(o.timestamp), txt);
+        const rawTxt = p.content.map((c) => c?.text || '').join(' ');
+        const { text, links } = extractMarkdownImageLinks(rawTxt);
+        const imgs = [...extractCodexContentImages(p.content), ...links];
+        pushPrompt(Date.parse(o.timestamp), text, imgs);
       }
     }
   }
@@ -731,8 +920,51 @@ export async function previewSession(file, provider = 'codex') {
     branch,
     promptCount: annotatedPrompts.length,
     prompts: annotatedPrompts.slice(0, 40),
-    files
+    files,
+    target
   };
+}
+
+// On-demand session context preview read directly from local log (never persisted to SQLite).
+export async function previewSession(file, provider = 'codex') {
+  const { target: _target, ...preview } = await scanSessionPreview(file, provider, null);
+  return preview;
+}
+
+export async function readSessionAttachment(file, provider = 'codex', attIndex = 0) {
+  if (!Number.isInteger(attIndex) || attIndex < 0) return null;
+  const { target } = await scanSessionPreview(file, provider, attIndex);
+  if (!target) return null;
+
+  if (target.kind === 'file') {
+    for (const p of target.paths || []) {
+      try {
+        const st = await stat(p);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_ATTACHMENT_BYTES) continue;
+        const buffer = await readFile(p);
+        const mimeType = sniffImageMime(buffer) || normalizeImageMime(target.mimeType);
+        if (mimeType) return { buffer, mimeType, name: target.name };
+      } catch {}
+    }
+    return null;
+  }
+
+  if (target.kind === 'base64' && typeof target.data === 'string') {
+    if (target.data.length > MAX_ATTACHMENT_BYTES * 1.4) return null;
+    const buffer = Buffer.from(target.data, 'base64');
+    if (!buffer.length || buffer.length > MAX_ATTACHMENT_BYTES) return null;
+    const mimeType = sniffImageMime(buffer) || normalizeImageMime(target.mimeType);
+    return mimeType ? { buffer, mimeType, name: target.name } : null;
+  }
+
+  if (target.kind === 'bytes' && Array.isArray(target.data)) {
+    if (!target.data.length || target.data.length > MAX_ATTACHMENT_BYTES) return null;
+    const buffer = Buffer.from(target.data);
+    const mimeType = sniffImageMime(buffer) || normalizeImageMime(target.mimeType);
+    return mimeType ? { buffer, mimeType, name: target.name } : null;
+  }
+
+  return null;
 }
 
 export async function fingerprint(root) {

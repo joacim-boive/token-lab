@@ -986,6 +986,7 @@ export function attributePromptCosts(prompts, events) {
       index: i + 1,
       time: p.time,
       text: p.text,
+      ...(p.images?.length ? { images: p.images } : {}),
       calls: matched.length,
       ...stats,
       costShare: sessionStats.cost ? (stats.cost / sessionStats.cost) * 100 : 0,
@@ -1012,6 +1013,16 @@ function intensityLevel(value, maxVal) {
 }
 
 export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
+  // Calendar grid ending on the current week's Sunday (or today's week)
+  const today = new Date(startOfLocalDay(now));
+  const todayWd = (today.getDay() + 6) % 7;
+  const endMonday = new Date(today);
+  endMonday.setDate(today.getDate() - todayWd);
+  const startDate = new Date(endMonday);
+  startDate.setDate(endMonday.getDate() - (weeks - 1) * 7);
+  const startKey = `${startDate.getFullYear()}-${pad2(startDate.getMonth() + 1)}-${pad2(startDate.getDate())}`;
+  const todayKey = localDateKey(now);
+
   const dayBuckets = new Map();
   const matrixBuckets = Array.from({ length: 7 }, (_row, wd) =>
     Array.from({ length: 24 }, (_col, hr) => ({
@@ -1023,6 +1034,7 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
 
   for (const e of events) {
     const key = localDateKey(e.time);
+    if (key < startKey || key > todayKey) continue;
     if (!dayBuckets.has(key)) dayBuckets.set(key, []);
     dayBuckets.get(key).push(e);
 
@@ -1031,17 +1043,8 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
     matrixBuckets[wd][d.getHours()].events.push(e);
   }
 
-  // Calendar grid ending on the current week's Sunday (or today's week)
-  const today = new Date(startOfLocalDay(now));
-  const todayWd = (today.getDay() + 6) % 7;
-  const endMonday = new Date(today);
-  endMonday.setDate(today.getDate() - todayWd);
-  const startDate = new Date(endMonday);
-  startDate.setDate(endMonday.getDate() - (weeks - 1) * 7);
-
   const calCells = [];
   let maxDay = 0;
-  const todayKey = localDateKey(now);
   const totalDays = weeks * 7;
 
   for (let i = 0; i < totalDays; i++) {
@@ -1105,6 +1108,28 @@ export function computeHeatmaps(events, now = Date.now(), weeks = 16) {
     maxDay,
     maxCell
   };
+}
+
+export function sessionDrawerSignature(session, xrayMode) {
+  if (!session) return '';
+  const evs = session.events || [];
+  const last = evs[evs.length - 1];
+  return [
+    session.id ?? '',
+    evs.length,
+    last?.time ?? '',
+    last?.input ?? '',
+    last?.cached ?? '',
+    last?.output ?? '',
+    last?.reasoning ?? '',
+    last?.model ?? '',
+    session.turns ?? '',
+    session.title ?? '',
+    session.branch ?? '',
+    session.strategy ?? '',
+    session.project ?? '',
+    xrayMode ?? ''
+  ].join('|');
 }
 
 export function computeSessionXray(session) {

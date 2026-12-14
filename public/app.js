@@ -33,6 +33,7 @@ import {
   sameProjectPath,
   selectData,
   selectExperimentRange,
+  sessionDrawerSignature,
   stripTrailingSlashes,
   VALID_TABS,
   writeSelections
@@ -149,6 +150,7 @@ const ui = {
   customDay: null,
   drawerSessionId: null,
   drawerRunId: null,
+  expandedPromptImages: new Set(),
   runDrawerTab: 'diff',
   runActivityFilter: 'all',
   xrayMode: 'turn',
@@ -189,6 +191,7 @@ let editing = null;
 let hudStore = new Map();
 let hudSeq = 0;
 let previewCache = new Map();
+let lastSessionPreview = new Map();
 let runDetailCache = new Map();
 let liveRunSnapshots = new Map();
 let liveDiffRefreshTimer = null;
@@ -763,32 +766,29 @@ function renderConsumersPanel(breakdowns, filters) {
   </div>`;
 }
 
-function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
+function renderHeatmapPanel(heatmap) {
   const todayKey = localDateKey(Date.now());
   const metaParts = [];
   if (ui.heatmapTab === 'calendar') {
-    metaParts.push(`<span>Active: <strong>${calMap.activeDays}d</strong></span>`);
-    metaParts.push(`<span>Longest streak: <strong>${calMap.longestStreak}d</strong></span>`);
-    if (calMap.peakDay)
+    metaParts.push(`<span>Active: <strong>${heatmap.activeDays}d</strong></span>`);
+    metaParts.push(`<span>Longest streak: <strong>${heatmap.longestStreak}d</strong></span>`);
+    if (heatmap.peakDay)
       metaParts.push(
-        `<span>Peak day: <strong>${esc(calMap.peakDay.date)}</strong> (${esc(compact(calMap.peakDay.stats.total))})</span>`
+        `<span>Peak day: <strong>${esc(heatmap.peakDay.date)}</strong> (${esc(compact(heatmap.peakDay.stats.total))})</span>`
       );
-  } else {
-    if (matrixMap.peakSlot) {
-      const ps = matrixMap.peakSlot;
-      metaParts.push(
-        `<span>Peak hour: <strong>${WEEKDAYS[ps.weekday]} ${String(ps.hour).padStart(2, '0')}:00</strong> (${esc(compact(ps.stats.total))})</span>`
-      );
-    }
-    if (matrixFallback) metaParts.push('<span>Showing full scoped history (0 events today)</span>');
+  } else if (heatmap.peakSlot) {
+    const ps = heatmap.peakSlot;
+    metaParts.push(
+      `<span>Peak hour: <strong>${WEEKDAYS[ps.weekday]} ${String(ps.hour).padStart(2, '0')}:00</strong> (${esc(compact(ps.stats.total))})</span>`
+    );
   }
 
   let body = '';
   if (ui.heatmapTab === 'calendar') {
     const monthLabels = [];
     let lastMonth = -1;
-    for (let w = 0; w < calMap.weeks; w++) {
-      const cell = calMap.calendar[w * 7];
+    for (let w = 0; w < heatmap.weeks; w++) {
+      const cell = heatmap.calendar[w * 7];
       if (cell && cell.month !== lastMonth) {
         monthLabels.push(`<span>${MONTHS[cell.month]}</span>`);
         lastMonth = cell.month;
@@ -796,7 +796,7 @@ function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
         monthLabels.push('<span></span>');
       }
     }
-    const cells = calMap.calendar
+    const cells = heatmap.calendar
       .map((c) => {
         const hid = c.future
           ? ''
@@ -819,7 +819,7 @@ function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
       })
       .join('');
 
-    body = `<div class="cal-wrap" style="--cal-weeks:${calMap.weeks}">
+    body = `<div class="cal-wrap" style="--cal-weeks:${heatmap.weeks}">
       <div class="cal-inner">
         <div class="cal-months">${monthLabels.join('')}</div>
         <div class="cal-body">
@@ -833,7 +833,7 @@ function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
       { length: 24 },
       (_, h) => `<div class="matrix-hr">${h % 2 === 0 ? String(h).padStart(2, '0') : ''}</div>`
     ).join('');
-    const rows = matrixMap.matrix
+    const rows = heatmap.matrix
       .map((row, wd) => {
         const cells = row
           .map((c) => {
@@ -860,8 +860,8 @@ function renderHeatmapPanel(calMap, matrixMap, matrixFallback) {
         <div class="heatmap-meta">${metaParts.join(' · ') || '<span>No activity yet</span>'}</div>
       </div>
       <div class="seg">
-        <button type="button" class="${ui.heatmapTab === 'calendar' ? 'active' : ''}" data-hm-tab="calendar">Calendar (${calMap.weeks}w)</button>
-        <button type="button" class="${ui.heatmapTab === 'matrix' ? 'active' : ''}" data-hm-tab="matrix">Hour × Day</button>
+        <button type="button" class="${ui.heatmapTab === 'calendar' ? 'active' : ''}" data-hm-tab="calendar">Calendar (${heatmap.weeks}w)</button>
+        <button type="button" class="${ui.heatmapTab === 'matrix' ? 'active' : ''}" data-hm-tab="matrix">Hour × Day (${heatmap.weeks}w)</button>
       </div>
     </div>
     ${body}
@@ -985,9 +985,7 @@ function overviewView(sel, filters, reveal) {
   const buckets = buildTimeSeries(sel.events, sel.bounds, now);
   const breakdowns = computeBreakdowns(sel.sessions, state.sessions, 8, filters, now);
   const insights = computeInsights(sel, kpis, breakdowns, filters);
-  const calMap = computeHeatmaps(sel.scopedEvents, now, 52);
-  const matrixFallback = !sel.events.length && sel.scopedEvents.length > 0;
-  const matrixMap = computeHeatmaps(matrixFallback ? sel.scopedEvents : sel.events, now, 52);
+  const heatmap = computeHeatmaps(sel.scopedEvents, now, 52);
 
   const cmp = kpis.compareLabel || '';
   const kpiHtml = `<div class="grid">
@@ -1096,7 +1094,7 @@ function overviewView(sel, filters, reveal) {
       ${renderConsumersPanel(breakdowns, filters)}
     </div>
     ${renderInsightsPanel(insights)}
-    ${renderHeatmapPanel(calMap, matrixMap, matrixFallback)}
+    ${renderHeatmapPanel(heatmap)}
     <div class="panel">
       <div class="panel-head"><h2>Strategy usage</h2></div>
       ${strategyTable(sel.sessions)}
@@ -2403,6 +2401,21 @@ function renderXrayChart(xray) {
   <div class="axis-row"><span>#1 · ${esc(fmtTime(pts[0].time))}</span><span>${n} events</span><span>#${n} · ${esc(fmtTime(pts.at(-1).time))}</span></div>`;
 }
 
+const IMG_CHIP_ICON =
+  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><circle cx="6" cy="6.2" r="1.1"/><path d="M14 11l-3.2-3.2a1 1 0 0 0-1.4 0L4.5 12.7"/></svg>';
+
+function promptAttachmentUrl(sessionId, attIndex) {
+  return `/api/session/attachment?id=${encodeURIComponent(sessionId)}&att=${encodeURIComponent(attIndex)}`;
+}
+
+function renderPromptInlineImage(imgKey, src, name) {
+  return `<div class="prompt-img-inline" data-prompt-img-box="${esc(imgKey)}">
+    <button type="button" class="prompt-img-zoom" data-img-zoom-src="${esc(src)}" data-img-zoom-name="${esc(name)}" title="Click to view full size">
+      <img src="${esc(src)}" alt="${esc(name)}" loading="lazy" data-prompt-img-el="1" />
+    </button>
+  </div>`;
+}
+
 function renderPreviewHtml(preview, session) {
   if (!preview) return '<div class="muted mono">Reading local session log…</div>';
   if (preview.error) return `<div class="muted">Preview unavailable: ${esc(preview.error)}</div>`;
@@ -2450,12 +2463,37 @@ function renderPreviewHtml(preview, session) {
              p.calls > 0
                ? `<span class="prompt-cost">${esc(usd(p.cost))}</span><span>${esc(compact(p.total))}</span><span>${p.calls} ${p.calls === 1 ? 'call' : 'calls'}</span>${p.input && p.cached ? `<span>${p.cacheRate.toFixed(0)}% cache</span>` : ''}`
                : '<span>no usage logged</span>';
+           const imgs = p.images || [];
+           const chipsHtml = imgs.length
+             ? `<div class="prompt-imgs">${imgs
+                 .map((img) => {
+                   const imgKey = `${session.id}:${img.index}`;
+                   const src = promptAttachmentUrl(session.id, img.index);
+                   const open = ui.expandedPromptImages.has(imgKey);
+                   return `<button type="button" class="prompt-img-chip ${open ? 'active' : ''}" data-prompt-img="${esc(imgKey)}" data-prompt-img-src="${esc(src)}" data-prompt-img-name="${esc(img.name)}" aria-expanded="${open ? 'true' : 'false'}" title="Click to toggle inline screenshot">${IMG_CHIP_ICON}<span class="prompt-img-name">${esc(img.name)}</span></button>`;
+                 })
+                 .join('')}</div>`
+             : '';
+           const openPreviewsHtml = imgs.length
+             ? `<div class="prompt-img-previews">${imgs
+                 .filter((img) => ui.expandedPromptImages.has(`${session.id}:${img.index}`))
+                 .map((img) =>
+                   renderPromptInlineImage(
+                     `${session.id}:${img.index}`,
+                     promptAttachmentUrl(session.id, img.index),
+                     img.name
+                   )
+                 )
+                 .join('')}</div>`
+             : '';
            return `<div class="prompt-item ${isTop ? 'top-cost' : ''}">
            <div class="prompt-head">
              <span class="p-idx">#${p.index}${p.time ? ' · ' + esc(fmtTime(p.time)) : ''}${isTop ? ' · priciest' : ''}</span>
              <span class="prompt-meta">${meta}</span>
            </div>
-           <div class="p-txt">${esc(p.text)}</div>
+           ${p.text ? `<div class="p-txt">${esc(p.text)}</div>` : ''}
+           ${chipsHtml}
+           ${openPreviewsHtml}
            ${barPct ? `<div class="prompt-bar"><i style="width:${barPct.toFixed(1)}%"></i></div>` : ''}
          </div>`;
          })
@@ -2472,9 +2510,15 @@ async function loadSessionPreview(session) {
     const r = await fetch(`/api/session/preview?id=${encodeURIComponent(session.id)}`);
     const data = r.ok ? await r.json() : { error: `HTTP ${r.status}` };
     previewCache.set(cacheKey, data);
+    if (!data.error) lastSessionPreview.set(session.id, data);
     if (ui.drawerSessionId !== session.id) return;
     const box = $('drawer-preview');
-    if (box) box.innerHTML = renderPreviewHtml(data, session);
+    if (box) {
+      const prevPromptScroll = box.querySelector('.prompt-list')?.scrollTop ?? 0;
+      box.innerHTML = renderPreviewHtml(data, session);
+      const nextPrompt = box.querySelector('.prompt-list');
+      if (nextPrompt && prevPromptScroll) nextPrompt.scrollTop = prevPromptScroll;
+    }
     if (data.title && !session.title) {
       const h2 = $('drawer-title');
       if (h2) h2.textContent = data.title;
@@ -3242,7 +3286,7 @@ function renderRunDrawer() {
 
   drawer.hidden = false;
   backdrop.hidden = false;
-  if (prevDrawerScroll) drawer.scrollTop = prevDrawerScroll;
+  drawer.scrollTop = prevDrawerScroll;
   if (prevDiffScroll) {
     const nextDiffBox = $('xray-diff-wrap')?.querySelector('.diff-box');
     if (nextDiffBox) nextDiffBox.scrollTop = prevDiffScroll;
@@ -3271,6 +3315,8 @@ function renderDrawer() {
   const backdrop = $('drawer-backdrop');
   clearHudPrefix('d');
   if (ui.drawerRunId) {
+    delete drawer.dataset.sessionId;
+    delete drawer.dataset.sessionSig;
     renderRunDrawer();
     return;
   }
@@ -3278,6 +3324,8 @@ function renderDrawer() {
   drawer.dataset.runLoaded = '0';
   drawer.dataset.runLive = '0';
   if (!ui.drawerSessionId) {
+    delete drawer.dataset.sessionId;
+    delete drawer.dataset.sessionSig;
     drawer.hidden = true;
     backdrop.hidden = true;
     return;
@@ -3285,18 +3333,40 @@ function renderDrawer() {
   const session = state.sessions.find((s) => s.id === ui.drawerSessionId);
   if (!session) {
     ui.drawerSessionId = null;
+    delete drawer.dataset.sessionId;
+    delete drawer.dataset.sessionSig;
     drawer.hidden = true;
     backdrop.hidden = true;
     return;
   }
 
-  const prevLogScroll = drawer.querySelector('.event-log')?.scrollTop ?? 0;
-  const xray = computeSessionXray(session);
-  const s = xray.stats;
   const cacheKey = `${session.id}:${session.events.length}`;
   const preview = previewCache.get(cacheKey) || null;
-  const title = session.title || preview?.title || '';
-  const branch = session.branch || preview?.branch || '';
+  const displayPreview = preview || lastSessionPreview.get(session.id) || null;
+  const branch = session.branch || displayPreview?.branch || '';
+  const sessionSig = sessionDrawerSignature(session, ui.xrayMode);
+  const branchTot = computeBranchTotalForSession(state.sessions, {
+    ...session,
+    branch
+  });
+
+  if (!drawer.hidden && drawer.dataset.sessionSig === sessionSig) {
+    const branchBtn = drawer.querySelector('.callout-pill.branch-link');
+    if (branchBtn && branchTot) {
+      const nextText = `⎇ Branch total (${branchTot.sessions}s): ${usd(branchTot.cost)} · ${compact(branchTot.total)}`;
+      if (branchBtn.textContent !== nextText) branchBtn.textContent = nextText;
+    }
+    if (!preview) void loadSessionPreview(session);
+    return;
+  }
+
+  const sameSession = !drawer.hidden && drawer.dataset.sessionId === session.id;
+  const prevDrawerScroll = sameSession ? drawer.scrollTop : 0;
+  const prevPromptScroll = sameSession ? (drawer.querySelector('.prompt-list')?.scrollTop ?? 0) : 0;
+  const prevLogScroll = sameSession ? (drawer.querySelector('.event-log')?.scrollTop ?? 0) : 0;
+  const xray = computeSessionXray(session);
+  const s = xray.stats;
+  const title = session.title || displayPreview?.title || '';
 
   const repoHref = vscodeUrl(session.project);
   const logHref = xray.provider === 'cursor' ? null : vscodeUrl(session.file);
@@ -3324,10 +3394,6 @@ function renderDrawer() {
     .filter(Boolean)
     .join('');
 
-  const branchTot = computeBranchTotalForSession(state.sessions, {
-    ...session,
-    branch
-  });
   const callouts = [
     `<span class="callout-pill peak">Peak prompt: ${esc(compact(xray.peakInput.value))} (#${xray.peakInput.index + 1})</span>`,
     s.cacheRate !== null
@@ -3406,7 +3472,7 @@ function renderDrawer() {
 
     <div class="drawer-section">
       <h3>What you worked on <span class="muted" style="text-transform:none;font-weight:400">(read on demand from local log)</span></h3>
-      <div id="drawer-preview" class="work-box">${renderPreviewHtml(preview, session)}</div>
+      <div id="drawer-preview" class="work-box">${renderPreviewHtml(displayPreview, session)}</div>
     </div>
 
     ${byModelHtml}
@@ -3419,8 +3485,13 @@ function renderDrawer() {
     </div>
   `;
 
+  drawer.dataset.sessionId = session.id;
+  drawer.dataset.sessionSig = sessionSig;
   drawer.hidden = false;
   backdrop.hidden = false;
+  drawer.scrollTop = prevDrawerScroll;
+  const promptEl = drawer.querySelector('.prompt-list');
+  if (promptEl && prevPromptScroll) promptEl.scrollTop = prevPromptScroll;
   const logEl = drawer.querySelector('.event-log');
   if (logEl && prevLogScroll) logEl.scrollTop = prevLogScroll;
   if (!preview) void loadSessionPreview(session);
@@ -4855,10 +4926,54 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  const promptImgBtn = e.target.closest?.('[data-prompt-img]');
+  if (promptImgBtn) {
+    const key = promptImgBtn.dataset.promptImg;
+    const src = promptImgBtn.dataset.promptImgSrc;
+    const name = promptImgBtn.dataset.promptImgName || 'Screenshot';
+    const previews = promptImgBtn.closest('.prompt-item')?.querySelector('.prompt-img-previews');
+    if (ui.expandedPromptImages.has(key)) {
+      ui.expandedPromptImages.delete(key);
+      promptImgBtn.classList.remove('active');
+      promptImgBtn.setAttribute('aria-expanded', 'false');
+      previews?.querySelector(`[data-prompt-img-box="${CSS.escape(key)}"]`)?.remove();
+    } else {
+      ui.expandedPromptImages.add(key);
+      promptImgBtn.classList.add('active');
+      promptImgBtn.setAttribute('aria-expanded', 'true');
+      if (previews) {
+        previews.insertAdjacentHTML('beforeend', renderPromptInlineImage(key, src, name));
+        previews.lastElementChild?.scrollIntoView({ block: 'nearest' });
+      }
+    }
+    return;
+  }
+
+  const zoomBtn = e.target.closest?.('[data-img-zoom-src]');
+  if (zoomBtn) {
+    const dlg = $('img-lightbox');
+    const img = $('img-lightbox-img');
+    const titleEl = $('img-lightbox-title');
+    if (dlg && img) {
+      img.src = zoomBtn.dataset.imgZoomSrc;
+      img.alt = zoomBtn.dataset.imgZoomName || 'Screenshot';
+      if (titleEl) titleEl.textContent = zoomBtn.dataset.imgZoomName || 'Screenshot';
+      if (!dlg.open) dlg.showModal();
+    }
+    return;
+  }
+
+  if (e.target.closest?.('#img-lightbox-close') || e.target === $('img-lightbox')) {
+    const dlg = $('img-lightbox');
+    if (dlg?.open) dlg.close();
+    return;
+  }
+
   const closeBtn = e.target.closest?.('#drawer-close');
   if (closeBtn || e.target === $('drawer-backdrop')) {
     ui.drawerSessionId = null;
     ui.drawerRunId = null;
+    ui.expandedPromptImages.clear();
     renderDrawer();
     return;
   }
@@ -5688,12 +5803,14 @@ document.addEventListener('change', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  const modalOpen = $('edit').open || $('exp-modal').open || $('replay-modal')?.open;
+  const modalOpen =
+    $('edit').open || $('exp-modal').open || $('replay-modal')?.open || $('img-lightbox')?.open;
   if (modalOpen) return;
   if (e.key === 'Escape') {
     if (ui.drawerSessionId || ui.drawerRunId) {
       ui.drawerSessionId = null;
       ui.drawerRunId = null;
+      ui.expandedPromptImages.clear();
       renderDrawer();
     } else if (ui.tab === 'experiments' && ui.selectedExpIds.size > 0) {
       ui.selectedExpIds.clear();
@@ -5713,6 +5830,19 @@ document.addEventListener('keydown', (e) => {
     void bulkDeleteExperiments([...ui.selectedExpIds]);
   }
 });
+
+$('drawer').addEventListener(
+  'error',
+  (e) => {
+    const img = e.target;
+    if (!img?.matches?.('img[data-prompt-img-el]')) return;
+    const box = img.closest('.prompt-img-inline');
+    if (box)
+      box.innerHTML =
+        '<span class="muted mono prompt-img-miss">Screenshot no longer available on disk.</span>';
+  },
+  true
+);
 
 $('expform').addEventListener('submit', async (e) => {
   e.preventDefault();
