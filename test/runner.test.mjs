@@ -23,6 +23,7 @@ import {
   normalizeExperimentSpec,
   normalizeModelForAgent,
   parseAgentStreamLine,
+  parseFreehandModels,
   parseCopilotConfigModels,
   parseJsoncSafe,
   parseJudgeResponse,
@@ -3104,6 +3105,118 @@ test('GET /api/experiments/config-context returns dirty configs and preflight fa
     assert.match(badDone.error, /definitely-missing-skill-xyz/);
   } finally {
     await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('freehand harness parses models, stream events, telemetry, and isolates FREEHAND_HOME', async () => {
+  assert.deepEqual(
+    parseFreehandModels('gpt-6.3-astra  (GPT-6.3-Astra)\ngpt-6.2-sol  (GPT-6.2-Sol)\n'),
+    ['gpt-6.3-astra', 'gpt-6.2-sol']
+  );
+
+  const toolStart = parseAgentStreamLine(
+    'freehand',
+    JSON.stringify({
+      kind: 'tool_start',
+      name: 'bash',
+      call_id: 'c1',
+      args: { command: 'ls -la' }
+    })
+  );
+  assert.equal(toolStart.events[0].kind, 'tool_start');
+  assert.equal(toolStart.events[0].tool, 'bash');
+  assert.equal(toolStart.events[0].callId, 'c1');
+
+  const modelCall = parseAgentStreamLine(
+    'freehand',
+    JSON.stringify({
+      kind: 'model_call',
+      model: 'gpt-6.2-sol',
+      input_tokens: 1000,
+      cached_tokens: 400,
+      output_tokens: 150,
+      reasoning_tokens: 20
+    })
+  );
+  assert.equal(modelCall.turnsDelta, 1);
+  assert.deepEqual(modelCall.usageDelta, {
+    input: 1000,
+    cached: 400,
+    output: 150,
+    reasoning: 20,
+    model: 'gpt-6.2-sol'
+  });
+
+  const telemetry = extractTelemetryFromLines('freehand', [
+    JSON.stringify({ kind: 'tool_start', name: 'bash', args: { command: 'pwd' } }),
+    JSON.stringify({
+      kind: 'model_call',
+      model: 'gpt-6.2-sol',
+      input_tokens: 1000,
+      cached_tokens: 400,
+      output_tokens: 150,
+      reasoning_tokens: 20,
+      cost_usd: 0.01
+    })
+  ]);
+  assert.equal(telemetry.input, 1000);
+  assert.equal(telemetry.cached, 400);
+  assert.equal(telemetry.output, 150);
+  assert.equal(telemetry.reasoning, 20);
+  assert.equal(telemetry.turns, 1);
+  assert.equal(telemetry.toolCalls, 1);
+  assert.equal(telemetry.model, 'gpt-6.2-sol');
+  assert.equal(telemetry.estCostUsd, 0.01);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-fh-inv-'));
+  const prevHome = process.env.FREEHAND_HOME;
+  try {
+    const srcHome = path.join(tmp, 'src-freehand');
+    await mkdir(srcHome, { recursive: true });
+    await writeFile(path.join(srcHome, 'auth.json'), '{"ok":true}');
+    await writeFile(
+      path.join(srcHome, 'config.json'),
+      JSON.stringify({ model: 'gpt-6.2-sol', mcp_servers: { demo: { command: 'echo' } } })
+    );
+    process.env.FREEHAND_HOME = srcHome;
+
+    const runOff = path.join(tmp, 'run-off');
+    await mkdir(runOff, { recursive: true });
+    const invOff = await buildAgentInvocation(
+      { agent: 'freehand', model: 'gpt-6.2-sol', effort: 'high', mcp: 'off' },
+      'Fix bug',
+      { wtDir: tmp, runTmp: runOff, bins: { freehand: '/fake/freehand' } }
+    );
+    assert.equal(invOff.bin, '/fake/freehand');
+    assert.deepEqual(invOff.args, [
+      '-p',
+      'Fix bug',
+      '--json',
+      '--model',
+      'gpt-6.2-sol',
+      '--effort',
+      'high'
+    ]);
+    const cfgOff = JSON.parse(
+      await readFile(path.join(invOff.env.FREEHAND_HOME, 'config.json'), 'utf8')
+    );
+    assert.equal(cfgOff.mcp_servers, undefined);
+
+    const runDef = path.join(tmp, 'run-def');
+    await mkdir(runDef, { recursive: true });
+    const invDef = await buildAgentInvocation(
+      { agent: 'freehand', model: 'gpt-6.2-sol', mcp: 'default' },
+      'Fix bug',
+      { wtDir: tmp, runTmp: runDef, bins: { freehand: '/fake/freehand' } }
+    );
+    const cfgDef = JSON.parse(
+      await readFile(path.join(invDef.env.FREEHAND_HOME, 'config.json'), 'utf8')
+    );
+    assert.deepEqual(cfgDef.mcp_servers, { demo: { command: 'echo' } });
+  } finally {
+    if (prevHome === undefined) delete process.env.FREEHAND_HOME;
+    else process.env.FREEHAND_HOME = prevHome;
     await rm(tmp, { recursive: true, force: true });
   }
 });

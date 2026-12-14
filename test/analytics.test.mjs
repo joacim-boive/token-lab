@@ -270,7 +270,10 @@ test('heatmaps compute streaks, peak hour and customDay intraday zoom', () => {
     4
   );
   assert.equal(hmWindowed.peakSlot.hour, 14);
-  assert.equal(hmWindowed.matrix.flat().reduce((s, c) => s + c.stats.count, 0), 3);
+  assert.equal(
+    hmWindowed.matrix.flat().reduce((s, c) => s + c.stats.count, 0),
+    3
+  );
 
   const dayKey = localDateKey(d1);
   const sel = selectData(
@@ -1043,7 +1046,10 @@ test('server serves /analytics.js and streams SSE ready + update on log change',
                 'name: Live demo session\nbranch: main\n'
               );
               const shotPath = path.join(sessDir, 'shot.png');
-              await writeFile(shotPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+              await writeFile(
+                shotPath,
+                Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+              );
               await writeFile(
                 path.join(sessDir, 'events.jsonl'),
                 [

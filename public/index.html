@@ -11,7 +11,7 @@
     <main>
       <header>
         <div class="brand">
-          <div class="eyebrow">LOCAL TELEMETRY · CODEX · COPILOT · CURSOR</div>
+          <div class="eyebrow">LOCAL TELEMETRY · CODEX · COPILOT · CURSOR · FREEHAND</div>
           <h1>Token Lab<span>.</span></h1>
           <p>Live burn rate, cache efficiency, context X-ray &amp; controlled benchmarks.</p>
         </div>
@@ -424,8 +424,11 @@
             <button type="button" class="mini-btn" data-exp-preset="style">
               Instructions: None vs Caveman
             </button>
+            <button type="button" class="mini-btn" data-exp-preset="same-model-harnesses">
+              Same Model · Harnesses
+            </button>
             <button type="button" class="mini-btn" data-exp-preset="harnesses">
-              Harnesses (CLI)
+              Harnesses × Models
             </button>
           </div>
         </div>
@@ -434,7 +437,7 @@
           <button type="button" id="exp-add-variant" class="mini-btn">+ Add variant</button>
           <label class="check exp-advanced-check">
             <input type="checkbox" id="exp-advanced-harness" name="advancedHarness" />
-            Advanced: test different CLI harnesses (default: <code>copilot</code>)
+            Mix CLI harnesses &amp; models per variant
           </label>
         </div>
 
@@ -703,8 +706,14 @@
             <div class="replay-head-actions">
               <label class="check exp-advanced-check">
                 <input type="checkbox" id="replay-advanced-harness" name="advancedHarness" />
-                Advanced: choose CLI harness (default: <code>copilot</code>)
+                Mix CLI harnesses &amp; models
               </label>
+              <button type="button" class="mini-btn" id="replay-same-model-harnesses">
+                Same model × harnesses
+              </button>
+              <button type="button" class="mini-btn" id="replay-harnesses-models">
+                Harnesses × models
+              </button>
               <button type="button" class="mini-btn" id="replay-add-model">+ Add model</button>
             </div>
           </div>

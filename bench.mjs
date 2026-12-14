@@ -67,7 +67,7 @@ Usage:
   node bench.mjs run <spec.json>   Run an A/B experiment spec and save results to SQLite
   node bench.mjs list              List saved experiments
   node bench.mjs show <id>         Show comparison matrix for an experiment
-  node bench.mjs caps              Show detected local agent CLIs (copilot/claude/codex/rtk)
+  node bench.mjs caps              Show detected local agent CLIs (copilot/claude/codex/freehand/rtk)
 `);
   process.exit(0);
 }

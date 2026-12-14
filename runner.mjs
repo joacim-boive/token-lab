@@ -1,6 +1,6 @@
 import { spawn, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import {
   copyFile,
   cp,
@@ -47,7 +47,7 @@ const MAX_FINAL_RESPONSE_BYTES = 16 * 1024;
 const MAX_JUDGE_RESPONSE_BYTES = 4 * 1024;
 const HARNESS_START = '<!-- token-lab-harness:start -->';
 const HARNESS_END = '<!-- token-lab-harness:end -->';
-const VALID_AGENTS = new Set(['copilot', 'claude', 'codex']);
+const VALID_AGENTS = new Set(['copilot', 'claude', 'codex', 'freehand']);
 const VALID_RTK = new Set(['off', 'on', 'ultra']);
 const VALID_INSTRUCTIONS = new Set(['none', 'project', 'working-tree', 'custom']);
 const VALID_SKILLS_MODE = new Set(['none', 'default', 'select']);
@@ -674,11 +674,19 @@ export function buildRunSchedule(variants, repeats = 1) {
   return schedule;
 }
 
+const MAC_FREEHAND_BIN = '/Applications/Freehand.app/Contents/Resources/freehand/freehand';
+
+function defaultFreehandBin() {
+  if (process.platform === 'darwin' && existsSync(MAC_FREEHAND_BIN)) return MAC_FREEHAND_BIN;
+  return 'freehand';
+}
+
 export function resolveBinaries(overrides = {}) {
   return {
     copilot: overrides.copilot || process.env.TOKEN_LAB_COPILOT_BIN || 'copilot',
     claude: overrides.claude || process.env.TOKEN_LAB_CLAUDE_BIN || 'claude',
     codex: overrides.codex || process.env.TOKEN_LAB_CODEX_BIN || 'codex',
+    freehand: overrides.freehand || process.env.TOKEN_LAB_FREEHAND_BIN || defaultFreehandBin(),
     rtk: overrides.rtk || process.env.TOKEN_LAB_RTK_BIN || 'rtk',
     git: overrides.git || 'git'
   };
@@ -868,23 +876,49 @@ async function probeCodexModels(bin) {
   }
 }
 
+export function parseFreehandModels(output) {
+  const models = [];
+  for (const line of String(output ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m = /^([^\s(]+)\s*(?:\(|$)/.exec(trimmed);
+    if (m?.[1] && !m[1].startsWith('#')) models.push(m[1]);
+  }
+  return [...new Set(models)];
+}
+
+async function probeFreehandModels(bin) {
+  try {
+    const { stdout } = await execFileAsync(bin, ['models'], {
+      timeout: 6000,
+      maxBuffer: 256 * 1024
+    });
+    return parseFreehandModels(stdout);
+  } catch {
+    return [];
+  }
+}
+
 export async function detectCapabilities(binOverrides = {}, { includeModels = false } = {}) {
   const bins = resolveBinaries(binOverrides);
-  const [copilot, claude, codex, rtk] = await Promise.all([
+  const [copilot, claude, codex, freehand, rtk] = await Promise.all([
     probeBinary(bins.copilot),
     probeBinary(bins.claude),
     probeBinary(bins.codex),
+    probeBinary(bins.freehand),
     probeBinary(bins.rtk)
   ]);
   if (includeModels) {
-    const [copilotModels, codexModels] = await Promise.all([
+    const [copilotModels, codexModels, freehandModels] = await Promise.all([
       copilot.available ? probeCopilotModels(bins.copilot) : [],
-      codex.available ? probeCodexModels(bins.codex) : []
+      codex.available ? probeCodexModels(bins.codex) : [],
+      freehand.available ? probeFreehandModels(bins.freehand) : []
     ]);
     if (copilot.available) copilot.models = copilotModels;
     if (codex.available) codex.models = codexModels;
+    if (freehand.available) freehand.models = freehandModels;
   }
-  return { copilot, claude, codex, rtk };
+  return { copilot, claude, codex, freehand, rtk };
 }
 
 export async function resolveBaseCommit(repo, baseRef = 'HEAD', gitBin = 'git') {
@@ -1420,6 +1454,25 @@ async function prepareIsolatedCodexHome(runTmp, mcpMode = 'off') {
   return home;
 }
 
+async function prepareIsolatedFreehandHome(runTmp, mcpMode = 'off') {
+  const home = path.join(runTmp, 'freehand-home');
+  await mkdir(home, { recursive: true });
+  const srcHome = process.env.FREEHAND_HOME ?? path.join(os.homedir(), '.freehand');
+  await copyIfExists(path.join(srcHome, 'auth.json'), path.join(home, 'auth.json'));
+  await copyIfExists(path.join(srcHome, 'models.json'), path.join(home, 'models.json'));
+  try {
+    const rawCfg = await readFile(path.join(srcHome, 'config.json'), 'utf8');
+    const cfg = parseJsonSafe(rawCfg, {});
+    if (cfg && typeof cfg === 'object') {
+      if (mcpMode === 'off') {
+        delete cfg.mcp_servers;
+      }
+      await writeFile(path.join(home, 'config.json'), JSON.stringify(cfg, null, 2));
+    }
+  } catch {}
+  return home;
+}
+
 async function discoverClaudeMcpServerNames(wtDir) {
   const names = new Set();
   const addFrom = (obj) => {
@@ -1762,6 +1815,17 @@ export async function buildAgentInvocation(
     return { bin: bins.claude, args, env, usageFile: null, isolatedHome: null };
   }
 
+  if (variant.agent === 'freehand') {
+    const freehandHome = await prepareIsolatedFreehandHome(runTmp, variant.mcp);
+    env.FREEHAND_HOME = freehandHome;
+    const args = ['-p', prompt, '--json'];
+    if (effectiveModel) args.push('--model', effectiveModel);
+    if (variant.effort && variant.effort !== 'default') {
+      args.push('--effort', variant.effort);
+    }
+    return { bin: bins.freehand, args, env, usageFile: null, isolatedHome: freehandHome };
+  }
+
   // Codex CLI
   const codexHome = await prepareIsolatedCodexHome(runTmp, variant.mcp);
   env.CODEX_HOME = codexHome;
@@ -1834,6 +1898,36 @@ export function extractTelemetryFromLines(agent, lines, modelHint = 'unknown') {
         cached = Math.min(input, num(u.cacheReadTokens ?? u.cached_input_tokens));
         output = num(u.outputTokens ?? u.output_tokens);
         reasoning = Math.min(output, num(u.reasoningTokens ?? u.reasoning_output_tokens));
+      }
+    } else if (agent === 'freehand') {
+      const kind = obj.kind || obj.type;
+      if (obj.session_id && !sessionId) sessionId = String(obj.session_id);
+      if (kind === 'tool_start' || kind === 'tool_call') toolCalls++;
+      if (kind === 'model_call') {
+        turns++;
+        const inp = num(obj.input_tokens);
+        const out = num(obj.output_tokens);
+        input += inp;
+        cached += Math.min(inp, num(obj.cached_tokens));
+        output += out;
+        reasoning += Math.min(out, num(obj.reasoning_tokens));
+        if (obj.model || obj.request_model) resolvedModel = obj.model || obj.request_model;
+        if (Number.isFinite(obj.cost_usd)) {
+          nativeCost = (nativeCost ?? 0) + Number(obj.cost_usd);
+        }
+      } else if (kind === 'result') {
+        const u = obj.usage || obj;
+        const inp = num(u.input_tokens);
+        const out = num(u.output_tokens);
+        if (inp || out) {
+          input = inp;
+          cached = Math.min(inp, num(u.cached_tokens));
+          output = out;
+          reasoning = Math.min(out, num(u.reasoning_tokens));
+        }
+        if (num(obj.turns) || num(obj.model_calls)) turns = num(obj.turns) || num(obj.model_calls);
+        if (Number.isFinite(obj.cost_usd)) nativeCost = Number(obj.cost_usd);
+        if (obj.model) resolvedModel = obj.model;
       }
     } else if (agent === 'codex') {
       if (obj.thread_id && !sessionId) sessionId = String(obj.thread_id);
@@ -2370,6 +2464,82 @@ export function parseAgentStreamLine(agent, line, modelHint = 'unknown') {
         };
       }
     }
+  } else if (agent === 'freehand') {
+    const kind = obj.kind || obj.type;
+    if (obj.session_id) sessionId = String(obj.session_id);
+    if (obj.model || obj.request_model) model = String(obj.model || obj.request_model);
+    if (kind === 'tool_start' || kind === 'tool_call') {
+      const tool = String(obj.tool || obj.name || 'bash');
+      const rawArgs = obj.args ?? obj.arguments ?? obj.input ?? null;
+      const parsedArgs = typeof rawArgs === 'string' ? parseJsonSafe(rawArgs, null) : rawArgs;
+      const filePaths = extractFilePathsFromArgs(parsedArgs);
+      events.push({
+        kind: 'tool_start',
+        tool,
+        callId: obj.call_id ? String(obj.call_id) : obj.id ? String(obj.id) : null,
+        summary: summarizeToolArgs(tool, parsedArgs) || tool,
+        detail: formatArgsDetail(parsedArgs),
+        filePaths,
+        mutatesFiles: FILE_MUTATING_TOOL_RE.test(tool) || tool === 'bash'
+      });
+    } else if (kind === 'tool_end' || kind === 'tool_result') {
+      const tool = String(obj.tool || obj.name || 'bash');
+      const ok = obj.exit_code === 0 || (obj.status !== 'error' && !obj.error && !obj.killed);
+      events.push({
+        kind: 'tool_end',
+        tool,
+        callId: obj.call_id ? String(obj.call_id) : obj.id ? String(obj.id) : null,
+        status: ok ? 'ok' : 'error',
+        durationMs: Number.isFinite(obj.duration_s) ? Math.round(obj.duration_s * 1000) : null,
+        output: clipBlock(
+          typeof obj.output === 'string' ? obj.output : JSON.stringify(obj.output ?? '')
+        ),
+        filePaths: [],
+        mutatesFiles: FILE_MUTATING_TOOL_RE.test(tool) || tool === 'bash'
+      });
+    } else if (
+      (kind === 'text' || kind === 'assistant') &&
+      typeof obj.text === 'string' &&
+      obj.text.trim()
+    ) {
+      events.push({
+        kind: 'message',
+        tool: '',
+        callId: null,
+        summary: clipText(obj.text, 200),
+        detail: clipBlock(obj.text),
+        filePaths: [],
+        mutatesFiles: false
+      });
+    } else if (kind === 'model_call') {
+      turnsDelta = 1;
+      const inp = num(obj.input_tokens);
+      const out = num(obj.output_tokens);
+      if (inp || out) {
+        usageDelta = {
+          input: inp,
+          cached: Math.min(inp, num(obj.cached_tokens)),
+          output: out,
+          reasoning: Math.min(out, num(obj.reasoning_tokens)),
+          model: model || modelHint
+        };
+      }
+    } else if (kind === 'result') {
+      const u = obj.usage || obj;
+      const inp = num(u.input_tokens);
+      const out = num(u.output_tokens);
+      if (inp || out) {
+        usageTotal = {
+          input: inp,
+          cached: Math.min(inp, num(u.cached_tokens)),
+          output: out,
+          reasoning: Math.min(out, num(u.reasoning_tokens)),
+          turns: num(obj.turns) || num(obj.model_calls),
+          nativeCost: Number.isFinite(obj.cost_usd) ? Number(obj.cost_usd) : null,
+          model: model || modelHint
+        };
+      }
+    }
   } else if (agent === 'codex') {
     const item = obj.item && typeof obj.item === 'object' ? obj.item : null;
     if (obj.type === 'item.started' && item) {
@@ -2803,6 +2973,12 @@ function isFirstAssistantEvent(agent, line) {
       obj.type === 'assistant.turn_start'
     );
   }
+  if (agent === 'freehand') {
+    const kind = obj.kind || obj.type;
+    return (
+      kind === 'text' || kind === 'assistant' || kind === 'tool_start' || kind === 'model_call'
+    );
+  }
   return obj.type === 'item.started' || obj.type === 'item.completed';
 }
 
@@ -2945,6 +3121,11 @@ export async function runReadOnlyPrompt(
       ];
       if (effectiveModel) args.push('-m', effectiveModel);
       args.push('--', prompt);
+    } else if (agent === 'freehand') {
+      bin = resolvedBins.freehand;
+      env.FREEHAND_HOME = await prepareIsolatedFreehandHome(tmp, 'off');
+      args = ['-p', prompt, '--json'];
+      if (effectiveModel) args.push('--model', effectiveModel);
     } else {
       bin = resolvedBins.copilot;
       env.COPILOT_HOME = await prepareIsolatedCopilotHome(tmp, 'off');

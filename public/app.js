@@ -249,7 +249,7 @@ const OUTCOME_OPTIONS = [
   ['fail', 'Failed']
 ];
 
-const AGENT_OPTIONS = ['copilot', 'claude', 'codex'];
+const AGENT_OPTIONS = ['copilot', 'claude', 'codex', 'freehand'];
 
 const FILTER_IDS = ['period', 'provider', 'project', 'branch', 'model'];
 const TAB_FILTERS = {
@@ -1241,12 +1241,12 @@ function statusPill(status) {
 
 function renderCapsPills(caps) {
   if (!caps) return '';
-  return ['copilot', 'claude', 'codex', 'rtk']
+  return ['copilot', 'claude', 'codex', 'freehand', 'rtk']
     .map((k) => {
       const c = caps[k];
       const ok = Boolean(c?.available);
       const missHint =
-        k === 'claude' || k === 'codex'
+        k === 'claude' || k === 'codex' || k === 'freehand'
           ? 'Optional CLI harness — not found on PATH'
           : 'Not found on PATH';
       return `<span class="cap-pill ${ok ? 'ok' : 'miss'}" title="${esc(ok ? c.version : missHint)}">${ok ? '✓' : '×'} ${k}</span>`;
@@ -3375,7 +3375,9 @@ function renderDrawer() {
       ? `copilot --resume ${session.id}`
       : xray.provider === 'codex'
         ? `codex resume ${session.id}`
-        : null;
+        : xray.provider === 'freehand'
+          ? `freehand --resume ${session.id.replace(/^freehand:/, '')}`
+          : null;
 
   const ideBtns = [
     repoHref
@@ -3542,6 +3544,7 @@ function defaultAgent() {
   if (c?.copilot?.available) return 'copilot';
   if (c?.claude?.available) return 'claude';
   if (c?.codex?.available) return 'codex';
+  if (c?.freehand?.available) return 'freehand';
   return 'copilot';
 }
 
@@ -3694,18 +3697,38 @@ function buildPresetVariants(kind) {
       })
     ];
   }
-  if (kind === 'harnesses') {
+  if (kind === 'same-model-harnesses' || kind === 'harnesses') {
     const caps = expState.capabilities || {};
     const avail = AGENT_OPTIONS.filter((a) => caps[a]?.available);
     const agents = avail.length >= 2 ? avail : [...AGENT_OPTIONS];
-    const names = { copilot: 'Copilot CLI', claude: 'Claude Code', codex: 'Codex CLI' };
-    return agents.map((agent, idx) =>
-      baseVariant({
-        label: names[agent] || agent,
+    const names = {
+      copilot: 'Copilot CLI',
+      claude: 'Claude Code',
+      codex: 'Codex CLI',
+      freehand: 'Freehand'
+    };
+    const sharedModel =
+      kind === 'same-model-harnesses'
+        ? draftVariants?.[0]?.model ||
+          modelsForAgent(agents[0], state.sessions, expState.capabilities).find(
+            (m) => m && m !== 'auto'
+          ) ||
+          ''
+        : '';
+    return agents.map((agent, idx) => {
+      const model =
+        kind === 'same-model-harnesses'
+          ? sharedModel
+          : modelsForAgent(agent, state.sessions, expState.capabilities).find(
+              (m) => m && m !== 'auto'
+            ) || '';
+      return baseVariant({
+        label: model ? `${names[agent] || agent} · ${model}` : names[agent] || agent,
         isBaseline: idx === 0,
-        agent
-      })
-    );
+        agent,
+        model
+      });
+    });
   }
   if (kind === 'rtk') {
     return [
@@ -5146,11 +5169,13 @@ document.addEventListener('click', (e) => {
 
   const presetBtn = e.target.closest?.('[data-exp-preset]');
   if (presetBtn) {
-    if (presetBtn.dataset.expPreset === 'harnesses') {
+    const preset = presetBtn.dataset.expPreset;
+    if (preset === 'harnesses' || preset === 'same-model-harnesses') {
       expAdvancedHarness = true;
       syncExpHarnessUi();
     }
-    draftVariants = buildPresetVariants(presetBtn.dataset.expPreset);
+    syncDraftVariantsFromDom();
+    draftVariants = buildPresetVariants(preset);
     renderDraftVariants();
     return;
   }

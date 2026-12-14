@@ -11,7 +11,9 @@ import {
   loadCursorSessions,
   parseCodex,
   parseCopilot,
+  parseFreehand,
   parseVscodeCopilot,
+  walkFreehand,
   previewSession,
   readSessionAttachment,
   walk
@@ -143,6 +145,15 @@ export async function createApp({
       files: (d) => walkVscode(d),
       match: () => true,
       parse: parseVscodeCopilot
+    },
+    {
+      provider: 'freehand',
+      dir:
+        process.env.FREEHAND_SESSIONS ??
+        path.join(process.env.FREEHAND_HOME ?? path.join(os.homedir(), '.freehand'), 'sessions'),
+      files: (d) => walkFreehand(d),
+      match: () => true,
+      parse: parseFreehand
     }
   ],
   cursorState = null,

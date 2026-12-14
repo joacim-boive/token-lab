@@ -145,6 +145,90 @@ export async function parseCodex(file) {
   };
 }
 
+export async function parseFreehand(file) {
+  const sessionDir = path.dirname(path.dirname(file));
+  let meta = {},
+    cfg = {};
+  try {
+    meta = JSON.parse(await readFile(path.join(sessionDir, 'session.json'), 'utf8'));
+  } catch {}
+  try {
+    cfg = JSON.parse(await readFile(path.join(sessionDir, 'config.json'), 'utf8'));
+  } catch {}
+
+  let defaultModel = cleanText(cfg.model ?? '', 120) || 'unknown';
+  let events = [],
+    warnings = 0,
+    turns = 0;
+
+  const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line.trim()) continue;
+    let r;
+    try {
+      r = JSON.parse(line);
+    } catch {
+      warnings++;
+      continue;
+    }
+    if (r.kind === 'user') {
+      turns++;
+      continue;
+    }
+    if (r.kind !== 'model_call') continue;
+    const ts = Number(r.ts);
+    const time = Number.isFinite(ts) && ts > 0 ? Math.round(ts * 1000) : 0;
+    if (!time) {
+      warnings++;
+      continue;
+    }
+    const input = num(r.input_tokens);
+    const output = num(r.output_tokens);
+    if (!input && !output) continue;
+    const cached = Math.min(input, num(r.cached_tokens));
+    const reasoning = Math.min(output, num(r.reasoning_tokens));
+    const model = r.model || r.request_model || defaultModel;
+    events.push({ time, model, input, cached, output, reasoning });
+  }
+
+  const started = Date.parse(meta.created) || events[0]?.time || 0;
+  const project = meta.project || meta.cwd || cfg.workdir || 'unknown';
+  const title = cleanText(meta.title ?? '', 140);
+  const id = meta.id ? `freehand:${meta.id}` : `freehand:${path.basename(sessionDir)}`;
+  if (!turns && events.length) turns = 1;
+
+  return {
+    id,
+    provider: 'freehand',
+    project,
+    started,
+    events,
+    quotas: [],
+    warnings,
+    turns,
+    title,
+    branch: ''
+  };
+}
+
+export async function* walkFreehand(dir) {
+  let list;
+  try {
+    list = await readdir(dir, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return;
+    throw e;
+  }
+  for (const x of list) {
+    if (!x.isDirectory()) continue;
+    const journal = path.join(dir, x.name, 'log', 'journal.jsonl');
+    try {
+      const st = await stat(journal);
+      if (st.isFile()) yield journal;
+    } catch {}
+  }
+}
+
 export async function parseCopilot(file) {
   let id = null,
     project = 'unknown',
@@ -875,6 +959,42 @@ async function scanSessionPreview(file, provider = 'codex', targetAtt = null) {
           for (const ev of o.v) {
             if (ev?.uri) addTouched(filesMap, ev.uri.fsPath || ev.uri.path, 'edit');
           }
+        }
+      }
+    }
+  } else if (provider === 'freehand') {
+    const sessionDir = path.dirname(path.dirname(file));
+    try {
+      const meta = JSON.parse(await readFile(path.join(sessionDir, 'session.json'), 'utf8'));
+      title = cleanText(meta.title ?? '', 140);
+    } catch {}
+    let loadedMessages = false;
+    try {
+      const msgs = JSON.parse(await readFile(path.join(sessionDir, 'messages.json'), 'utf8'));
+      if (Array.isArray(msgs) && msgs.length) {
+        loadedMessages = true;
+        for (const m of msgs) {
+          if (typeof m?.text === 'string') {
+            const t = Number(m.time);
+            pushPrompt(Number.isFinite(t) && t > 0 ? Math.round(t * 1000) : 0, m.text);
+          }
+        }
+      }
+    } catch {}
+    if (!loadedMessages) {
+      const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity });
+      for await (const line of lines) {
+        if (!line.trim() || !line.includes('"user"')) continue;
+        let o;
+        try {
+          o = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (o.kind === 'user' && typeof o.text === 'string') {
+          const raw = o.text.replace(/^<context>[\s\S]*?<\/context>\s*/i, '');
+          const ts = Number(o.ts);
+          pushPrompt(Number.isFinite(ts) && ts > 0 ? Math.round(ts * 1000) : 0, raw);
         }
       }
     }

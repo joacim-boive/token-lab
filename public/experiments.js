@@ -96,7 +96,7 @@ export function renderReplaySourceBar(exp) {
   </div>`;
 }
 
-const ARENA_AGENTS = ['copilot', 'claude', 'codex'];
+const ARENA_AGENTS = ['copilot', 'claude', 'codex', 'freehand'];
 const ARENA_PARTIES = [
   ['reviewer1', 'Reviewer 1'],
   ['reviewer2', 'Reviewer 2'],
@@ -672,10 +672,11 @@ export function createReplayWizardController({
     if (caps?.copilot?.available) return 'copilot';
     if (caps?.claude?.available) return 'claude';
     if (caps?.codex?.available) return 'codex';
+    if (caps?.freehand?.available) return 'freehand';
     return 'copilot';
   };
 
-  const AGENT_OPTS = ['copilot', 'claude', 'codex'];
+  const AGENT_OPTS = ['copilot', 'claude', 'codex', 'freehand'];
   const agentOptions = () => {
     const caps = getCapabilities() || {};
     return AGENT_OPTS.map((a) => [a, caps[a]?.available === false ? `${a} (missing)` : a]);
@@ -1290,6 +1291,42 @@ export function createReplayWizardController({
     document.getElementById('replay-target-search')?.addEventListener('input', (e) => {
       state.search = e.target.value;
       renderTargetList();
+    });
+
+    document.getElementById('replay-same-model-harnesses')?.addEventListener('click', () => {
+      syncModelsFromDom();
+      const caps = getCapabilities() || {};
+      const avail = AGENT_OPTS.filter((a) => caps[a]?.available);
+      const agents = avail.length >= 2 ? avail : [...AGENT_OPTS];
+      const sharedModel =
+        state.models[0]?.model || getKnownModels(agents[0]).find((m) => m && m !== 'auto') || '';
+      state.advancedHarness = true;
+      state.models = agents.map((agent) => ({
+        id: '',
+        agent,
+        model: sharedModel,
+        effort: state.models[0]?.effort || 'default',
+        rtk: state.models[0]?.rtk || 'off'
+      }));
+      syncHarnessUi();
+      renderModelsList();
+    });
+
+    document.getElementById('replay-harnesses-models')?.addEventListener('click', () => {
+      syncModelsFromDom();
+      const caps = getCapabilities() || {};
+      const avail = AGENT_OPTS.filter((a) => caps[a]?.available);
+      const agents = avail.length >= 2 ? avail : [...AGENT_OPTS];
+      state.advancedHarness = true;
+      state.models = agents.map((agent) => ({
+        id: '',
+        agent,
+        model: getKnownModels(agent).find((m) => m && m !== 'auto') || '',
+        effort: 'default',
+        rtk: 'off'
+      }));
+      syncHarnessUi();
+      renderModelsList();
     });
 
     document.getElementById('replay-advanced-harness')?.addEventListener('change', (e) => {
