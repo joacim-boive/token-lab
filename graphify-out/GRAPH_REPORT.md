@@ -1,7 +1,7 @@
 # Graph Report - token-lab  (2026-12-15)
 
 ## Corpus Check
-- 33 files · ~127,706 words
+- 33 files · ~127,937 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
@@ -10,7 +10,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `7ae57158`
+- Built from commit: `61918ad3`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -54,22 +54,22 @@
 3. `executeSingleRun()` - 32 edges
 4. `renderRunDrawer()` - 28 edges
 5. `renderSelectedExperiment()` - 26 edges
-6. `render()` - 24 edges
-7. `createExperimentRunner()` - 24 edges
+6. `createExperimentRunner()` - 24 edges
+7. `render()` - 24 edges
 8. `main()` - 23 edges
 9. `projectName()` - 22 edges
-10. `usd()` - 21 edges
+10. `inspectTarget()` - 21 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `printSummary()` --calls--> `computeExperimentSummary()`  [EXTRACTED]
-  bench.mjs → public/analytics.js
-- `loadValidatedSpec()` --calls--> `normalizeExperimentSpec()`  [EXTRACTED]
-  bench.mjs → runner.mjs
-- `loadValidatedSpec()` --calls--> `inspectTarget()`  [EXTRACTED]
-  bench.mjs → scm.mjs
-- `executeExperiment()` --calls--> `createExperimentRunner()`  [EXTRACTED]
-  bench.mjs → runner.mjs
-- `executeExperiment()` --calls--> `getExperiment()`  [EXTRACTED]
+- `createApp()` --calls--> `initExperimentSchema()`  [EXTRACTED]
+  server.mjs → runner.mjs
+- `createApp()` --calls--> `getRepoPrefs()`  [EXTRACTED]
+  server.mjs → runner.mjs
+- `lookupBranchHistory()` --calls--> `sumEvents()`  [EXTRACTED]
+  runner.mjs → public/analytics.js
+- `hydrateRunFull()` --calls--> `analyzeRunTrace()`  [EXTRACTED]
+  runner.mjs → public/analytics.js
+- `main()` --calls--> `listExperiments()`  [EXTRACTED]
   bench.mjs → runner.mjs
 
 ## Import Cycles
@@ -198,7 +198,7 @@ Cohesion: 0.15
 Nodes (12): [0.1.0] - 2026-12-07 to 2026-12-14, [0.2.0] - 2026-12-14, 2026-12-07, 2026-12-08, 2026-12-09, 2026-12-10, 2026-12-11, 2026-12-14 (+4 more)
 
 ## Knowledge Gaps
-- **178 isolated node(s):** `Start on macOS`, `Run experiments from any repository`, `First benchmark (manual session tagging)`, `Token accounting`, `Scope` (+173 more)
+- **178 isolated node(s):** `JUDGE_JSON_SCHEMA`, `RTK_CANDIDATE_FILES`, `./app.js`, `COMPLETED_RUN_STATUSES`, `DEFAULT_RATE` (+173 more)
   These have ≤1 connection - possible missing edges or undocumented components.
 - **2 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -211,7 +211,7 @@ _Questions this graph is uniquely positioned to answer:_
   _High betweenness centrality (0.030) - this node is a cross-community bridge._
 - **Why does `assessArenaEligibility()` connect `experiments.js` to `analytics.js`, `renderRunDrawer`, `runner.mjs`, `public/app.js`, `arena.mjs`, `createExperimentRunner`?**
   _High betweenness centrality (0.028) - this node is a cross-community bridge._
-- **What connects `Start on macOS`, `Run experiments from any repository`, `First benchmark (manual session tagging)` to the rest of the system?**
+- **What connects `JUDGE_JSON_SCHEMA`, `RTK_CANDIDATE_FILES`, `./app.js` to the rest of the system?**
   _178 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `analytics.js` be split into smaller, more focused modules?**
   _Cohesion score 0.07063063063063063 - nodes in this community are weakly interconnected._
