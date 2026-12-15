@@ -181,7 +181,7 @@ const ui = {
   arenaBlindMode: false,
   arenaSubTab: 'debate',
   arenaDrafts: {},
-  arenaConfigOpenExpId: null,
+  detailsOpen: new Map(),
   arenaError: null,
   compareLeftRunId: null,
   compareRightRunId: null
@@ -1233,7 +1233,7 @@ function statusPill(status) {
         ? 'running'
         : status === 'failed' || status === 'error' || status === 'timeout'
           ? 'fail'
-          : status === 'cancelled'
+          : status === 'cancelled' || status === 'draft'
             ? 'warn'
             : '';
   return `<span class="pill-badge ${cls}">${esc(status)}</span>`;
@@ -1407,6 +1407,9 @@ function renderLiveAgentStrip(exp, sum) {
   const arenaLive =
     ui.expArenaProgress && ui.expArenaProgress.experimentId === exp.id ? ui.expArenaProgress : null;
   if (!isRunning && !arenaLive) {
+    if (exp.status === 'draft') {
+      return `<p class="panel-sub" style="margin-bottom:12px">Draft experiment — review settings and click <strong>Start Experiment</strong> (or run <code>token-lab start ${esc(exp.id)}</code>) when ready.</p>`;
+    }
     return exp.status === 'error' && exp.error
       ? `<p class="warning" style="color:var(--coral);margin-bottom:12px">${esc(exp.error)}</p>`
       : '';
@@ -1633,29 +1636,46 @@ function renderSelectedExperiment(exp) {
     })
     .join('');
 
+  const shortSha = (exp.base_sha || '').slice(0, 8);
+  const baseMeta =
+    shortSha && exp.base_ref !== exp.base_sha
+      ? `${exp.base_ref} (${shortSha})`
+      : exp.base_ref || shortSha;
+
   return `<div class="panel">
     <div class="panel-head">
       <div>
         <h2>${esc(exp.name)} ${statusPill(exp.status)}</h2>
-        <div class="panel-sub mono">${esc(projectName(exp.repo))} · ${esc(exp.base_ref)} (${esc(exp.base_sha.slice(0, 8))}) · parallel ×${exp.concurrency || 3}${exp.verify_cmd ? ` · verify: ${esc(exp.verify_cmd)} (retries ×${exp.verify_retries ?? 3})` : ''}</div>
       </div>
       <div class="exp-presets">
         ${
           isRunning
             ? `<button type="button" class="mini-btn danger" data-exp-cancel="${esc(exp.id)}">Stop</button>`
-            : `<button type="button" class="mini-btn" data-exp-edit="${esc(exp.id)}">Edit</button>
-               <button type="button" class="mini-btn" data-exp-rerun="${esc(exp.id)}">+1 Repeat</button>
-               <button type="button" class="mini-btn" data-exp-judge="${esc(exp.id)}" ${ui.judgingExpId === exp.id ? 'disabled' : ''}>${ui.judgingExpId === exp.id ? 'Judging…' : 'Run Blind Judge'}</button>
-               ${!exp.arena_result && arenaElig.canComparePassing ? '<button type="button" class="mini-btn accent" data-scroll-arena="1">Compare in Arena</button>' : ''}
-               <button type="button" class="mini-btn" data-exp-clone="${esc(exp.id)}">Clone</button>`
+            : exp.status === 'draft'
+              ? `<button type="button" class="mini-btn accent" data-exp-start="${esc(exp.id)}">Start Experiment</button>
+                 <button type="button" class="mini-btn" data-exp-edit="${esc(exp.id)}">Edit</button>
+                 <button type="button" class="mini-btn" data-exp-clone="${esc(exp.id)}">Clone</button>`
+              : `<button type="button" class="mini-btn" data-exp-edit="${esc(exp.id)}">Edit</button>
+                 <button type="button" class="mini-btn" data-exp-rerun="${esc(exp.id)}">+1 Repeat</button>
+                 <button type="button" class="mini-btn" data-exp-judge="${esc(exp.id)}" ${ui.judgingExpId === exp.id ? 'disabled' : ''}>${ui.judgingExpId === exp.id ? 'Judging…' : 'Run Blind Judge'}</button>
+                 ${!exp.arena_result && arenaElig.canComparePassing ? '<button type="button" class="mini-btn accent" data-scroll-arena="1">Compare in Arena</button>' : ''}
+                 <button type="button" class="mini-btn" data-exp-clone="${esc(exp.id)}">Clone</button>`
         }
         <button type="button" class="mini-btn danger" data-exp-delete="${esc(exp.id)}">Delete</button>
       </div>
     </div>
 
+    <details class="exp-meta-details" data-details-key="exp-meta:${esc(exp.id)}"${detailsOpenAttr(`exp-meta:${exp.id}`)}>
+      <summary>Experiment details</summary>
+      <div class="exp-meta-body mono">
+        <div>${esc(projectName(exp.repo))} · ${esc(baseMeta)} · parallel ×${exp.concurrency || 3}${exp.verify_cmd ? ` · retries ×${exp.verify_retries ?? 3}` : ''}</div>
+        ${exp.verify_cmd ? `<div class="exp-meta-label">Verify command</div><pre>${esc(exp.verify_cmd)}</pre>` : ''}
+      </div>
+    </details>
+
     ${renderReplaySourceBar(exp)}
 
-    <details class="exp-prompt-details">
+    <details class="exp-prompt-details" data-details-key="exp-prompt:${esc(exp.id)}"${detailsOpenAttr(`exp-prompt:${exp.id}`)}>
       <summary>Task prompt${exp.setup_cmd ? ` · setup: ${esc(exp.setup_cmd)}` : ''}</summary>
       <pre>${esc(exp.prompt)}</pre>
     </details>
@@ -2625,7 +2645,7 @@ function traceMatchesFilter(ev, filter) {
   return true;
 }
 
-function renderTraceItemHtml(ev) {
+function renderTraceItemHtml(ev, runId = ui.drawerRunId) {
   const isRunning = ev.status === 'running';
   const isError = ev.status === 'error';
   const badgeCls = isRunning ? 'running' : isError ? 'fail' : ev.kind === 'phase' ? 'copilot' : '';
@@ -2635,8 +2655,9 @@ function renderTraceItemHtml(ev) {
     ? `<div class="xray-trace-files">${ev.filePaths.map((p) => `<span class="xray-trace-file mono">${esc(p)}</span>`).join('')}</div>`
     : '';
   const hasDetail = Boolean(ev.detail || ev.output);
+  const traceKey = `xray-trace:${runId || ''}:${ev.seq}`;
   const detailsHtml = hasDetail
-    ? `<details class="xray-trace-details">
+    ? `<details class="xray-trace-details" data-details-key="${esc(traceKey)}"${detailsOpenAttr(traceKey)}>
         <summary>${ev.output ? 'View input &amp; output' : 'View details'}</summary>
         ${ev.detail ? `<div class="xray-trace-sub">Input / Args</div><pre>${esc(ev.detail)}</pre>` : ''}
         ${ev.output ? `<div class="xray-trace-sub">Output</div><pre>${esc(ev.output)}</pre>` : ''}
@@ -2769,6 +2790,47 @@ function patchOpenRunDrawerDiff(runId) {
   if (nextBox && prevScroll) nextBox.scrollTop = prevScroll;
   const tabBtn = document.querySelector('[data-run-tab="diff"]');
   if (tabBtn) tabBtn.textContent = `Files & Diff (${snap.diff?.files ?? snap.files?.length ?? 0})`;
+}
+
+function detailsOpenAttr(key, defaultOpen = false) {
+  const open = ui.detailsOpen.has(key) ? Boolean(ui.detailsOpen.get(key)) : defaultOpen;
+  return open ? ' open' : '';
+}
+
+function captureDetailsState(root) {
+  const savedScrolls = new Map();
+  if (!root) return savedScrolls;
+  for (const det of root.querySelectorAll('details[data-details-key]')) {
+    const key = det.dataset.detailsKey;
+    ui.detailsOpen.set(key, det.open);
+    if (det.open) {
+      const scrolls = [...det.querySelectorAll('pre')].map((pre) => ({
+        top: pre.scrollTop,
+        left: pre.scrollLeft
+      }));
+      if (scrolls.some((s) => s.top || s.left)) savedScrolls.set(key, scrolls);
+    }
+  }
+  return savedScrolls;
+}
+
+function restoreDetailsState(root, savedScrolls) {
+  if (!root) return;
+  for (const det of root.querySelectorAll('details[data-details-key]')) {
+    const key = det.dataset.detailsKey;
+    if (ui.detailsOpen.has(key)) {
+      const wantOpen = Boolean(ui.detailsOpen.get(key));
+      if (det.open !== wantOpen) det.open = wantOpen;
+    }
+    const scrolls = savedScrolls?.get(key);
+    if (det.open && scrolls) {
+      const pres = det.querySelectorAll('pre');
+      for (let i = 0; i < scrolls.length && i < pres.length; i++) {
+        if (scrolls[i].top) pres[i].scrollTop = scrolls[i].top;
+        if (scrolls[i].left) pres[i].scrollLeft = scrolls[i].left;
+      }
+    }
+  }
 }
 
 function captureDetailsPreScrolls(itemEl) {
@@ -2914,7 +2976,7 @@ function patchOpenRunDrawerActivity(runId, changedEvents) {
       }
       continue;
     }
-    const html = renderTraceItemHtml(ev);
+    const html = renderTraceItemHtml(ev, runId);
     if (existing) {
       const savedScrolls = captureDetailsPreScrolls(existing);
       const tmp = document.createElement('div');
@@ -3151,7 +3213,7 @@ function renderRunDrawer() {
     <div id="xray-activity-list" class="xray-activity-list" data-run-id="${esc(runId)}" data-rendered-filter="${esc(ui.runActivityFilter)}">
       ${
         filteredTrace.length
-          ? filteredTrace.map(renderTraceItemHtml).join('')
+          ? filteredTrace.map((ev) => renderTraceItemHtml(ev, runId)).join('')
           : `<div class="empty">${isLive ? 'Waiting for first tool call or message from agent…' : 'No activity trace recorded for this run.'}</div>`
       }
     </div>`;
@@ -3524,7 +3586,9 @@ function render({ reveal = false } = {}) {
   for (const id of FILTER_IDS) syncCombo(id);
   renderChips();
 
-  $('content').innerHTML =
+  const contentEl = $('content');
+  const savedDetailsScrolls = captureDetailsState(contentEl);
+  contentEl.innerHTML =
     ui.tab === 'overview'
       ? overviewView(sel, filters, reveal)
       : ui.tab === 'branches'
@@ -3534,6 +3598,7 @@ function render({ reveal = false } = {}) {
           : ui.tab === 'highscores'
             ? highscoresView(filters.project)
             : sessionsView(sel);
+  restoreDetailsState(contentEl, savedDetailsScrolls);
 
   if (searchFocused) {
     const inp = $(activeId);
@@ -4126,18 +4191,24 @@ function renderDraftVariants() {
 
 function syncExpModalModeUi() {
   const isEdit = Boolean(editingExpId);
+  const editingExp = isEdit ? expState.experiments.find((x) => x.id === editingExpId) : null;
+  const isDraftEdit = editingExp?.status === 'draft';
   const titleEl = $('exp-modal-title');
   const saveBtn = $('exp-save');
   const submitBtn = $('exp-submit');
   if (titleEl) titleEl.textContent = isEdit ? 'Edit A/B Experiment' : 'New A/B Experiment';
   if (saveBtn) {
-    saveBtn.hidden = !isEdit;
+    saveBtn.hidden = false;
     saveBtn.disabled = false;
-    saveBtn.textContent = 'Save Changes';
+    saveBtn.textContent = isEdit ? 'Save Changes' : 'Save as Draft';
   }
   if (submitBtn) {
     submitBtn.disabled = false;
-    submitBtn.textContent = isEdit ? 'Save & Re-run' : 'Start Experiment';
+    submitBtn.textContent = isEdit
+      ? isDraftEdit
+        ? 'Save & Start'
+        : 'Save & Re-run'
+      : 'Start Experiment';
   }
 }
 
@@ -4732,6 +4803,7 @@ function connectStream() {
           }
         }
         if (d.runId) runDetailCache.delete(d.runId);
+        if (d.kind === 'external_sync') runDetailCache.clear();
         if (d.kind === 'arena_done') {
           if (d.experimentId) {
             for (const [rid, cached] of runDetailCache.entries()) {
@@ -5285,6 +5357,28 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  const startExp = e.target.closest?.('[data-exp-start]');
+  if (startExp) {
+    const id = startExp.dataset.expStart;
+    startExp.disabled = true;
+    void (async () => {
+      try {
+        const r = await fetch(`/api/experiments/${encodeURIComponent(id)}/start`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        if (!r.ok) {
+          const err = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
+          $('status').textContent = `Start failed: ${err.error}`;
+        }
+      } finally {
+        await loadExperiments();
+      }
+    })();
+    return;
+  }
+
   const cancelExp = e.target.closest?.('[data-exp-cancel]');
   if (cancelExp) {
     const id = cancelExp.dataset.expCancel;
@@ -5764,10 +5858,9 @@ document.addEventListener('input', (e) => {
 document.addEventListener(
   'toggle',
   (e) => {
-    const expId = e.target?.dataset?.arenaConfigExp;
-    if (!expId) return;
-    if (e.target.open) ui.arenaConfigOpenExpId = expId;
-    else if (ui.arenaConfigOpenExpId === expId) ui.arenaConfigOpenExpId = null;
+    const key = e.target?.dataset?.detailsKey;
+    if (!key) return;
+    ui.detailsOpen.set(key, Boolean(e.target.open));
   },
   true
 );
@@ -5809,7 +5902,7 @@ document.addEventListener('change', (e) => {
       'agent',
       e.target.value
     );
-    ui.arenaConfigOpenExpId = e.target.dataset.arenaCfg;
+    ui.detailsOpen.set(`arena-config:${e.target.dataset.arenaCfg}`, true);
     render();
   } else if (e.target.dataset?.arenaCompare) {
     if (e.target.dataset.arenaCompare === 'left') ui.compareLeftRunId = e.target.value;
@@ -5890,13 +5983,13 @@ $('expform').addEventListener('submit', async (e) => {
     return;
   }
   const isEdit = Boolean(editingExpId);
-  const saveOnly = isEdit && e.submitter?.value === 'save';
+  const saveOnly = e.submitter?.value === 'save';
   const rerun = isEdit && !saveOnly;
   const saveBtn = $('exp-save');
   const submitBtn = $('exp-submit');
   if (saveBtn) saveBtn.disabled = true;
   if (submitBtn) submitBtn.disabled = true;
-  if (saveOnly && saveBtn) saveBtn.textContent = 'Saving…';
+  if (saveOnly && saveBtn) saveBtn.textContent = isEdit ? 'Saving…' : 'Saving Draft…';
   else if (submitBtn) submitBtn.textContent = isEdit ? 'Saving & Re-running…' : 'Starting…';
   try {
     const ag = defaultAgent();
@@ -5941,7 +6034,7 @@ $('expform').addEventListener('submit', async (e) => {
     const r = await fetch(url, {
       method: isEdit ? 'PUT' : 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(isEdit ? { ...payload, rerun } : payload)
+      body: JSON.stringify(isEdit ? { ...payload, rerun } : { ...payload, start: !saveOnly })
     });
     const data = await r.json();
     if (!r.ok) throw Error(data.error || `HTTP ${r.status}`);

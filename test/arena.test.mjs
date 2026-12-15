@@ -328,3 +328,86 @@ test('extractJsonObject ignores user.message, instruction.update, and reasoning 
   ].join('\n');
   assert.deepEqual(extractJsonObject(codexReasoningOnly), { winner: 'Candidate B' });
 });
+
+test('renderArenaSection honors uiState.detailsOpen for config and verify details', () => {
+  const exp = {
+    id: 'exp-det',
+    mode: 'ab',
+    status: 'done',
+    verify_cmd: 'npm test',
+    variants: [
+      { id: 'v-1', label: 'A' },
+      { id: 'v-2', label: 'B' }
+    ],
+    arena: { enabled: true },
+    arena_result: {
+      verdict: { outcome: 'winner', winner: 'Candidate A', executiveSummary: 'A wins' },
+      blindingMap: {
+        'Candidate A': { runId: 'r-1', variantLabel: 'A' },
+        'Candidate B': { runId: 'r-2', variantLabel: 'B' }
+      },
+      round1: [],
+      round2: []
+    },
+    runs: [
+      {
+        id: 'r-1',
+        variant_id: 'v-1',
+        variant_label: 'A',
+        repeat_index: 0,
+        status: 'done',
+        verify_exit_code: 0
+      },
+      {
+        id: 'r-2',
+        variant_id: 'v-2',
+        variant_label: 'B',
+        repeat_index: 0,
+        status: 'done',
+        verify_exit_code: 1
+      }
+    ]
+  };
+  const details = new Map([
+    [
+      'r-1',
+      {
+        diff_patch: '',
+        diff_added: 0,
+        diff_deleted: 0,
+        diff_files: 0,
+        verify_exit_code: 0,
+        verify_output: 'pass'
+      }
+    ],
+    [
+      'r-2',
+      {
+        diff_patch: '',
+        diff_added: 0,
+        diff_deleted: 0,
+        diff_files: 0,
+        verify_exit_code: 1,
+        verify_output: 'fail'
+      }
+    ]
+  ]);
+
+  const html = renderArenaSection(
+    exp,
+    {
+      arenaSubTab: 'compare',
+      compareLeftRunId: 'r-1',
+      compareRightRunId: 'r-2',
+      detailsOpen: new Map([
+        ['arena-config:exp-det', true],
+        ['arena-verify:r-1', true],
+        ['arena-verify:r-2', false]
+      ])
+    },
+    details
+  );
+  assert.match(html, /data-details-key="arena-config:exp-det"[^>]* open>/);
+  assert.match(html, /data-details-key="arena-verify:r-1" open>/);
+  assert.match(html, /data-details-key="arena-verify:r-2">/);
+});

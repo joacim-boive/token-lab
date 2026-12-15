@@ -139,13 +139,18 @@ export function formatArenaConfigSummary(cfg) {
   return `Configure reviewers & judge · ${fmtArenaParty(cfg.reviewer1)} vs ${fmtArenaParty(cfg.reviewer2)} · Judge: ${fmtArenaParty(cfg.judge)}`;
 }
 
+function isDetailsOpen(uiState, key, defaultOpen = false) {
+  return uiState?.detailsOpen?.has(key) ? Boolean(uiState.detailsOpen.get(key)) : defaultOpen;
+}
+
 function renderArenaConfigDetails(
   exp,
   cfg,
   uiState,
   { capabilities = {}, getKnownModels = () => [] } = {}
 ) {
-  const isOpen = uiState?.arenaConfigOpenExpId === exp.id;
+  const detailsKey = `arena-config:${exp.id}`;
+  const isOpen = isDetailsOpen(uiState, detailsKey, false);
   const cols = ARENA_PARTIES.map(([key, label]) => {
     const party = cfg[key] || { agent: 'copilot', model: '' };
     const listId = `arena-models-${exp.id}-${key}`;
@@ -163,7 +168,7 @@ function renderArenaConfigDetails(
     </div>`;
   }).join('');
 
-  return `<details class="exp-prompt-details arena-config-details" data-arena-config-exp="${esc(exp.id)}"${isOpen ? ' open' : ''}>
+  return `<details class="exp-prompt-details arena-config-details" data-details-key="${esc(detailsKey)}" data-arena-config-exp="${esc(exp.id)}"${isOpen ? ' open' : ''}>
     <summary data-arena-config-summary="${esc(exp.id)}">${esc(formatArenaConfigSummary(cfg))}</summary>
     <div class="exp-grid-3 arena-config-grid">${cols}</div>
   </details>`;
@@ -489,7 +494,7 @@ export function renderArenaSection(exp, uiState, runDetailCache, options = {}) {
       ${renderDiffLines(detail.diff_patch)}
       ${
         detail.verify_output
-          ? `<details class="exp-prompt-details" ${detail.verify_exit_code ? 'open' : ''}>
+          ? `<details class="exp-prompt-details" data-details-key="arena-verify:${esc(runSummary.id)}"${isDetailsOpen(uiState, `arena-verify:${runSummary.id}`, Boolean(detail.verify_exit_code)) ? ' open' : ''}>
               <summary>Verify output (${esc(exp.verify_cmd || 'tests')})</summary>
               <pre>${esc(detail.verify_output)}</pre>
             </details>`

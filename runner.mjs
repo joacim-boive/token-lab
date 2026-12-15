@@ -1019,12 +1019,13 @@ function insertExperimentRuns(db, id, spec, { now = Date.now(), refPatch = '' } 
   }
 }
 
-export function createExperimentRecord(db, spec, baseSha) {
+export function createExperimentRecord(db, spec, baseSha, { status = 'queued' } = {}) {
   const id = randomUUID().slice(0, 12);
   const now = Date.now();
   const storedSource = spec.mode === 'replay' ? { ...spec.source } : {};
   const refPatch = storedSource.diffPatch || '';
   delete storedSource.diffPatch;
+  const initialStatus = status === 'draft' ? 'draft' : 'queued';
 
   db.prepare(
     `INSERT INTO experiments(id,name,mode,repo,base_ref,base_sha,prompt,setup_cmd,verify_cmd,repeats,concurrency,verify_retries,timeout_sec,keep_worktrees,variants_json,judge_json,source_json,arena_config_json,status,error,created_at,finished_at)
@@ -1048,7 +1049,7 @@ export function createExperimentRecord(db, spec, baseSha) {
     JSON.stringify(spec.judge),
     JSON.stringify(storedSource),
     JSON.stringify(spec.arena || { enabled: false }),
-    'queued',
+    initialStatus,
     '',
     now
   );
@@ -1062,15 +1063,16 @@ export function createExperimentRecord(db, spec, baseSha) {
 }
 
 export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } = {}) {
-  const existing = db.prepare('SELECT id FROM experiments WHERE id=?').get(id);
+  const existing = db.prepare('SELECT id, status FROM experiments WHERE id=?').get(id);
   if (!existing) return null;
 
   const now = Date.now();
+  const rebuildRuns = rerun || existing.status === 'draft';
   const storedSource = spec.mode === 'replay' ? { ...spec.source } : {};
   let refPatch = storedSource.diffPatch || '';
   delete storedSource.diffPatch;
 
-  if (rerun && spec.mode === 'replay' && !refPatch) {
+  if (rebuildRuns && spec.mode === 'replay' && !refPatch) {
     const prevRef = db
       .prepare(
         'SELECT diff_patch FROM experiment_runs WHERE experiment_id=? AND is_reference=1 LIMIT 1'
@@ -1102,15 +1104,16 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
 
   db.exec('BEGIN');
   try {
-    if (rerun) {
+    if (rebuildRuns) {
+      const nextStatus = rerun ? 'queued' : 'draft';
       db.prepare(
         `UPDATE experiments
          SET name=?, mode=?, repo=?, base_ref=?, base_sha=?, prompt=?, setup_cmd=?, verify_cmd=?,
              repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, keep_worktrees=?,
              variants_json=?, judge_json=?, source_json=?, arena_config_json=?,
-             arena_result_json=NULL, status='queued', cancel_requested=0, error='', finished_at=NULL
+             arena_result_json=NULL, status=?, cancel_requested=0, error='', finished_at=NULL
          WHERE id=?`
-      ).run(...cols);
+      ).run(...cols.slice(0, -1), nextStatus, id);
       db.prepare('DELETE FROM experiment_runs WHERE experiment_id=?').run(id);
       insertExperimentRuns(db, id, spec, { now, refPatch });
     } else {
@@ -1132,6 +1135,76 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
 
   if (spec.setupCmd || spec.verifyCmd) {
     saveRepoPrefs(db, spec.repo, { setupCmd: spec.setupCmd, verifyCmd: spec.verifyCmd });
+  }
+
+  return getExperiment(db, id);
+}
+
+export function startExperimentRecord(db, id, { reset = false } = {}) {
+  const exp = getExperiment(db, id);
+  if (!exp) return null;
+  if (exp.status === 'running' || exp.status === 'queued') {
+    const err = new Error(`Experiment is already ${exp.status}`);
+    err.status = 409;
+    throw err;
+  }
+  if (exp.status !== 'draft' && !reset) {
+    const err = new Error(`Experiment is ${exp.status}, not a draft (pass reset to re-run)`);
+    err.status = 409;
+    throw err;
+  }
+
+  const now = Date.now();
+  const rebuild = reset || !exp.runs.some((r) => r.status === 'queued');
+  let refPatch = '';
+  if (rebuild && exp.mode === 'replay') {
+    const prevRef = db
+      .prepare(
+        'SELECT diff_patch FROM experiment_runs WHERE experiment_id=? AND is_reference=1 LIMIT 1'
+      )
+      .get(id);
+    if (prevRef?.diff_patch) refPatch = prevRef.diff_patch;
+  }
+
+  db.exec('BEGIN');
+  try {
+    db.prepare(
+      `UPDATE experiments
+       SET status='queued', cancel_requested=0, error='', finished_at=NULL${rebuild ? ', arena_result_json=NULL' : ''}
+       WHERE id=?`
+    ).run(id);
+    if (rebuild) {
+      db.prepare('DELETE FROM experiment_runs WHERE experiment_id=?').run(id);
+      insertExperimentRuns(
+        db,
+        id,
+        {
+          name: exp.name,
+          mode: exp.mode || 'ab',
+          repo: exp.repo,
+          baseRef: exp.base_ref,
+          prompt: exp.prompt,
+          setupCmd: exp.setup_cmd,
+          verifyCmd: exp.verify_cmd,
+          repeats: exp.repeats,
+          concurrency: exp.concurrency,
+          verifyRetries: exp.verify_retries,
+          timeoutSec: exp.timeout_sec,
+          keepWorktrees: exp.keep_worktrees,
+          variants: exp.variants || [],
+          judge: exp.judge || { enabled: false },
+          source: exp.source || {},
+          arena: exp.arena || { enabled: false }
+        },
+        { now, refPatch }
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
+    throw err;
   }
 
   return getExperiment(db, id);
@@ -5041,7 +5114,7 @@ export function createExperimentRunner(
       await active.promise.catch(() => {});
       return true;
     }
-    return false;
+    return requestExperimentCancel(db, experimentId);
   }
 
   async function judgeExperiment(experimentId, overrideJudge = null) {

@@ -46,15 +46,19 @@ token-lab inspect . --json
 token-lab caps --json
 token-lab schema                       # JSON Schema with two example specs
 token-lab validate experiment.json --json
+token-lab create experiment.json --json     # validate & save as draft (shows live in UI)
+token-lab update <id> experiment.json --json
+token-lab start <id> [--reset] --json       # run a saved draft (or reset & re-run)
 token-lab run experiment.json --json
 token-lab list --json
 token-lab status <id> --json
+token-lab debug <id|runId> [--diff --trace] --json
 token-lab results <id> --json          # alias: show
 token-lab cancel <id> --json
 ```
 
 - Resolve relative `repo` paths from the calling directory, not the spec file. Use the `baseSha` from `inspect` as `baseRef` to pin a commit. Local config overlays are captured at run time.
-- `validate` (equivalent to `run --dry-run`) checks the spec, Git ref, required binaries and selected skills/MCP servers without saving an experiment, creating worktrees or running the task. Review setup and verification commands before execution: they run as your user. Worktrees are not sandboxes.
+- `validate` (equivalent to `run --dry-run`) checks the spec, Git ref, required binaries and selected skills/MCP servers without saving an experiment, creating worktrees or running the task. `create` runs the same checks and saves a `draft` experiment into `~/.token-lab/usage.sqlite` so it appears immediately in an open Token Lab UI (with a **Start Experiment** button) without spending credits. Review setup and verification commands before execution: they run as your user. Worktrees are not sandboxes.
 - `scheduledRuns` counts variant runs. `maxAgentAttempts` includes verification retries (default **3 retries** with a verification command); set `verifyRetries: 0` for one attempt per run. Optional judge and arena calls are extra.
 - `run --json` writes the experiment ID to stderr on creation and one JSON result to stdout on completion. Monitor or request cancellation from another terminal sharing the same `TOKEN_LAB_DATA`. Confirm cancellation with `status`; the owning runner must still be alive.
 - Invalid input, cancellation and runner failures produce nonzero exits. Verification failures are benchmark data, not CLI failures. Check `verificationConfigured`, `passedRuns` and individual `verifyExitCode` values; `done` alone does not imply correctness.

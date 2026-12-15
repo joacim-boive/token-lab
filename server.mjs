@@ -34,6 +34,7 @@ import {
   rateExperimentRun,
   resolveBaseCommit,
   resolveBinaries,
+  startExperimentRecord,
   updateExperimentRecord
 } from './runner.mjs';
 import {
@@ -158,7 +159,8 @@ export async function createApp({
   ],
   cursorState = null,
   watchPublic = false,
-  publicDir = path.join(root, 'public')
+  publicDir = path.join(root, 'public'),
+  dbSyncIntervalMs = 1000
 } = {}) {
   const source = [
     sources.map((s) => `${s.provider}: ${s.dir}`).join(' | '),
@@ -168,7 +170,7 @@ export async function createApp({
     .join(' | ');
   await mkdir(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'usage.sqlite'));
-  db.exec(`PRAGMA journal_mode=WAL;
+  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, file TEXT, project TEXT, started INTEGER, modified REAL, size INTEGER, events TEXT, quotas TEXT, warnings INTEGER, turns INTEGER, provider TEXT NOT NULL DEFAULT 'codex', title TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, outcome TEXT, revision TEXT);`);
   try {
@@ -632,12 +634,15 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         } catch (err) {
           return json(res, { error: err.message }, 400);
         }
-        const exp = createExperimentRecord(db, spec, baseSha);
+        const shouldStart = raw.start !== false && raw.draft !== true;
+        const exp = createExperimentRecord(db, spec, baseSha, {
+          status: shouldStart ? 'queued' : 'draft'
+        });
         broadcast('experiment', {
           kind: 'experiment_created',
           experimentId: exp.id
         });
-        void expRunner.enqueue(exp.id);
+        if (shouldStart) void expRunner.enqueue(exp.id);
         return json(res, { experiment: exp }, 201);
       }
       const runRateMatch = /^\/api\/experiments\/runs\/([^/]+)\/rate$/.exec(u.pathname);
@@ -672,13 +677,27 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
         if (!run) return json(res, { error: 'Unknown run' }, 404);
         return json(res, { run });
       }
-      const expActionMatch = /^\/api\/experiments\/([^/]+)\/(cancel|rerun|judge|arena)$/.exec(
+      const expActionMatch = /^\/api\/experiments\/([^/]+)\/(start|cancel|rerun|judge|arena)$/.exec(
         u.pathname
       );
       if (req.method === 'POST' && expActionMatch) {
         const expId = decodeURIComponent(expActionMatch[1]);
         const action = expActionMatch[2];
         if (!getExperiment(db, expId)) return json(res, { error: 'Unknown experiment' }, 404);
+        if (action === 'start') {
+          const b = await readJsonBody(req, 20000);
+          try {
+            const exp = startExperimentRecord(db, expId, { reset: Boolean(b?.reset) });
+            broadcast('experiment', {
+              kind: 'experiment_queued',
+              experimentId: expId
+            });
+            void expRunner.enqueue(expId);
+            return json(res, { experiment: exp });
+          } catch (err) {
+            return json(res, { error: err.message }, err.status || 400);
+          }
+        }
         if (action === 'cancel') {
           const cancelled = await expRunner.cancel(expId);
           return json(res, { ok: true, cancelled });
@@ -843,6 +862,22 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
     }
   });
 
+  let lastDataVersion = db.prepare('PRAGMA data_version').get()?.data_version ?? 0;
+  const dbSyncTimer =
+    dbSyncIntervalMs > 0
+      ? setInterval(() => {
+          if (!sseClients.size) return;
+          try {
+            const dv = db.prepare('PRAGMA data_version').get()?.data_version ?? 0;
+            if (dv !== lastDataVersion) {
+              lastDataVersion = dv;
+              broadcast('experiment', { kind: 'external_sync' });
+            }
+          } catch {}
+        }, dbSyncIntervalMs)
+      : null;
+  dbSyncTimer?.unref();
+
   let tick = 0;
   const pollTimer = setInterval(() => {
     tick++;
@@ -863,6 +898,7 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
   pingTimer.unref();
 
   async function close() {
+    if (dbSyncTimer) clearInterval(dbSyncTimer);
     clearInterval(pollTimer);
     clearInterval(pingTimer);
     clearTimeout(reloadTimer);

@@ -169,6 +169,282 @@ test('CLI cancellation reaches a runner in another process via the shared databa
   assert.equal(appendRepeatRound(db, exp.id).cancel_requested, 0);
 });
 
+test('CLI creates draft, updates, starts, reports per-run status, and debugs errors and verify failures', async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-cli-draft-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const repo = await initTempRepo(tmp);
+  const bin = await writeStub(
+    tmp,
+    'copilot',
+    `
+    import { writeFileSync } from 'node:fs';
+    if (process.argv.includes('--version')) { console.log('stub 1'); process.exit(0); }
+    const modelIdx = process.argv.indexOf('--model');
+    const model = modelIdx !== -1 ? process.argv[modelIdx + 1] : '';
+    if (model === 'good') {
+      writeFileSync('app.js', 'export const add = (a, b) => a + b;\\n');
+      console.log(JSON.stringify({ type: 'assistant.message', data: { content: 'Fixed add()' } }));
+      console.log(JSON.stringify({ type: 'session.usage_record', data: { usage: { inputTokens: 120, outputTokens: 30, model: 'good' } } }));
+      process.exit(0);
+    }
+    if (model === 'crash') {
+      console.log(JSON.stringify({ type: 'session.error', data: { message: 'Model "crash" unavailable' } }));
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ type: 'assistant.message', data: { content: 'Left bug untouched' } }));
+    console.log(JSON.stringify({ type: 'session.usage_record', data: { usage: { inputTokens: 100, outputTokens: 20, model: 'bad' } } }));
+  `
+  );
+  const env = {
+    ...process.env,
+    HOME: tmp,
+    COPILOT_HOME: path.join(tmp, 'home'),
+    TOKEN_LAB_DATA: tmp,
+    TOKEN_LAB_COPILOT_BIN: bin,
+    TOKEN_LAB_CLAUDE_BIN: path.join(tmp, 'missing'),
+    TOKEN_LAB_CODEX_BIN: path.join(tmp, 'missing'),
+    TOKEN_LAB_FREEHAND_BIN: path.join(tmp, 'missing'),
+    TOKEN_LAB_RTK_BIN: path.join(tmp, 'missing')
+  };
+  const benchPath = path.resolve(import.meta.dirname, '../bench.mjs');
+  const cli = async (...args) => {
+    const { stdout } = await execFileAsync(process.execPath, [benchPath, ...args, '--json'], {
+      cwd: repo,
+      env
+    });
+    return JSON.parse(stdout);
+  };
+
+  const verifyCmd =
+    "node -e \"import('./app.js').then(({add})=>{if(add(2,3)!==5){console.error('Expected 5 got '+add(2,3));process.exit(1)}})\"";
+  const specFile = path.join(tmp, 'draft.json');
+  await writeFile(
+    specFile,
+    JSON.stringify({
+      name: 'Draft A/B',
+      repo: '.',
+      prompt: 'Fix add()',
+      verifyCmd,
+      verifyRetries: 0,
+      variants: [
+        { label: 'Bad', model: 'bad', isBaseline: true },
+        { label: 'Good', model: 'good' }
+      ]
+    })
+  );
+
+  // 1. create saves draft without running
+  const draft = await cli('create', specFile);
+  assert.equal(draft.status, 'draft');
+  assert.equal(draft.scheduledRuns, 2);
+  assert.equal(draft.runs.length, 2);
+  assert.equal((await cli('list'))[0].status, 'draft');
+
+  // 2. update edits draft in place and rebuilds runs
+  await writeFile(
+    specFile,
+    JSON.stringify({
+      name: 'Draft A/B/Crash',
+      repo: '.',
+      prompt: 'Fix add()',
+      verifyCmd,
+      verifyRetries: 0,
+      variants: [
+        { label: 'Bad', model: 'bad', isBaseline: true },
+        { label: 'Good', model: 'good' },
+        { label: 'Crash', model: 'crash' }
+      ]
+    })
+  );
+  const updated = await cli('update', draft.id, specFile);
+  assert.equal(updated.id, draft.id);
+  assert.equal(updated.status, 'draft');
+  assert.equal(updated.runs.length, 3);
+
+  // 3. start executes draft; exit code 1 because Crash run fails
+  let startOut;
+  await assert.rejects(cli('start', draft.id), (err) => {
+    startOut = JSON.parse(err.stdout);
+    return err.code === 1;
+  });
+  assert.equal(startOut.status, 'done');
+
+  // 4. status reports per-run progress, pass/fail/error counts
+  const st = await cli('status', draft.id);
+  assert.equal(st.passedRuns, 1);
+  assert.equal(st.failedVerifyRuns, 1);
+  assert.equal(st.erroredRuns, 1);
+  assert.equal(st.runs.length, 3);
+  const badRun = st.runs.find((r) => r.variantLabel === 'Bad');
+  const goodRun = st.runs.find((r) => r.variantLabel === 'Good');
+  const crashRun = st.runs.find((r) => r.variantLabel === 'Crash');
+  assert.equal(goodRun.verifyExitCode, 0);
+  assert.notEqual(badRun.verifyExitCode, 0);
+  assert.equal(crashRun.status, 'failed');
+
+  // 5. start without --reset rejects completed experiment
+  await assert.rejects(cli('start', draft.id), (err) => {
+    assert.match(JSON.parse(err.stdout).error, /not a draft/);
+    return err.code === 1;
+  });
+
+  // 6. debug on experiment ID returns only failing/errored runs by default, and supports run ID with diff + trace
+  const expDbg = await cli('debug', draft.id);
+  assert.equal(expDbg.shownRuns, 2);
+  const badDbg = expDbg.runs.find((r) => r.runId === badRun.id);
+  const crashDbg = expDbg.runs.find((r) => r.runId === crashRun.id);
+  assert.match(badDbg.verifyOutput, /Assertion|ERR|Expected|fail/i);
+  assert.match(crashDbg.error, /Model "crash" unavailable/);
+  assert.ok(crashDbg.errorEvents.length > 0);
+
+  const goodDbg = await cli('debug', goodRun.id, '--trace');
+  assert.equal(goodDbg.runId, goodRun.id);
+  assert.match(goodDbg.diffPatch, /a \+ b/);
+  assert.ok(Array.isArray(goodDbg.trace));
+  assert.equal(goodDbg.finalResponse, 'Fixed add()');
+
+  // 7. update to fix failing variant + start --reset re-runs cleanly
+  await writeFile(
+    specFile,
+    JSON.stringify({
+      name: 'Draft Fixed',
+      repo: '.',
+      prompt: 'Fix add()',
+      verifyCmd,
+      verifyRetries: 0,
+      variants: [{ label: 'Good', model: 'good', isBaseline: true }]
+    })
+  );
+  await cli('update', draft.id, specFile);
+  const resetRes = await cli('start', draft.id, '--reset');
+  assert.equal(resetRes.status, 'done');
+  assert.equal(resetRes.passedRuns, 1);
+});
+
+test('HTTP draft/start API and SSE external_sync immediately push CLI-created drafts to connected clients', async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-draft-sse-'));
+  const dataDir = path.join(tmp, 'data');
+  const repo = await initTempRepo(tmp);
+  const bin = await writeStub(
+    tmp,
+    'copilot',
+    `
+    import { writeFileSync } from 'node:fs';
+    if (process.argv.includes('--version')) { console.log('stub 1'); process.exit(0); }
+    writeFileSync('app.js', 'export const add = (a, b) => a + b;\\n');
+    console.log(JSON.stringify({ type: 'session.usage_record', data: { usage: { inputTokens: 80, outputTokens: 20, model: 'stub' } } }));
+  `
+  );
+  const app = await createApp({
+    dataDir,
+    sources: [],
+    watchPublic: false,
+    dbSyncIntervalMs: 50,
+    runnerBins: {
+      copilot: bin,
+      claude: '/nonexistent/x',
+      codex: '/nonexistent/y',
+      rtk: '/nonexistent/z'
+    }
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+
+  // 1. Open SSE stream and create a draft externally via CLI -> must push external_sync without page refresh
+  const sseAbort = new AbortController();
+  t.after(() => sseAbort.abort());
+  const sseRes = await fetch(`${base}/api/events`, { signal: sseAbort.signal });
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  let sseBuf = '';
+  const waitForExternalSync = (async () => {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error('SSE closed before external_sync');
+      sseBuf += dec.decode(value, { stream: true });
+      if (sseBuf.includes('event: experiment') && sseBuf.includes('"external_sync"')) return;
+    }
+  })();
+
+  const specFile = path.join(tmp, 'cli-draft.json');
+  await writeFile(
+    specFile,
+    JSON.stringify({
+      name: 'CLI External Draft',
+      repo,
+      prompt: 'Fix add()',
+      verifyCmd: 'node check.mjs',
+      verifyRetries: 0,
+      variants: [{ label: 'Base', model: 'stub', isBaseline: true }]
+    })
+  );
+  const { stdout: createOut } = await execFileAsync(
+    process.execPath,
+    [path.resolve(import.meta.dirname, '../bench.mjs'), 'create', specFile, '--json'],
+    {
+      cwd: repo,
+      env: {
+        ...process.env,
+        HOME: tmp,
+        COPILOT_HOME: path.join(tmp, 'home'),
+        TOKEN_LAB_DATA: dataDir,
+        TOKEN_LAB_COPILOT_BIN: bin,
+        TOKEN_LAB_CLAUDE_BIN: path.join(tmp, 'missing'),
+        TOKEN_LAB_CODEX_BIN: path.join(tmp, 'missing'),
+        TOKEN_LAB_FREEHAND_BIN: path.join(tmp, 'missing'),
+        TOKEN_LAB_RTK_BIN: path.join(tmp, 'missing')
+      }
+    }
+  );
+  const cliDraft = JSON.parse(createOut);
+  assert.equal(cliDraft.status, 'draft');
+
+  await Promise.race([
+    waitForExternalSync,
+    new Promise((_, rej) =>
+      setTimeout(() => rej(new Error('Timed out waiting for external_sync SSE')), 3000)
+    )
+  ]);
+  sseAbort.abort();
+
+  // 2. Draft is immediately visible via GET /api/experiments and can be started via POST /api/experiments/:id/start
+  const listBefore = await (await fetch(`${base}/api/experiments`)).json();
+  const found = listBefore.experiments.find((e) => e.id === cliDraft.id);
+  assert.equal(found?.status, 'draft');
+
+  const startRes = await fetch(`${base}/api/experiments/${cliDraft.id}/start`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({})
+  });
+  assert.equal(startRes.status, 200);
+  await app.runner.waitForIdle();
+
+  const after = (await (await fetch(`${base}/api/experiments/${cliDraft.id}`)).json()).experiment;
+  assert.equal(after.status, 'done');
+  assert.equal(after.runs[0].verify_exit_code, 0);
+
+  // 3. POST /api/experiments with start: false also saves a draft without running
+  const httpDraftRes = await fetch(`${base}/api/experiments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'HTTP Draft',
+      repo,
+      prompt: 'Fix add()',
+      start: false,
+      variants: [{ label: 'Base', agent: 'copilot', model: 'stub', isBaseline: true }]
+    })
+  });
+  assert.equal(httpDraftRes.status, 201);
+  const httpDraft = (await httpDraftRes.json()).experiment;
+  assert.equal(httpDraft.status, 'draft');
+});
+
 test('full A/B runner isolates RTK/MCP/instructions, strips harness diff, verifies, judges blindly, cleans worktrees', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-runner-test-'));
   const db = new DatabaseSync(path.join(tmp, 'test.sqlite'));
