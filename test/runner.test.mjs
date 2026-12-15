@@ -3664,3 +3664,58 @@ test('freehand harness parses models, stream events, telemetry, and isolates FRE
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('captureWorktreeDiff restores untracked files out of index before verifyCmd runs', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-untracked-verify-'));
+  const repo = await initTempRepo(tmp);
+  const db = new DatabaseSync(path.join(tmp, 'lab.sqlite'));
+  initExperimentSchema(db);
+  try {
+    const baseSha = await resolveBaseCommit(repo, 'HEAD');
+    const fakeCopilot = await writeStub(
+      tmp,
+      'untracked-copilot',
+      `
+      import { writeFileSync } from 'node:fs';
+      import path from 'node:path';
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      writeFileSync(path.join(process.cwd(), 'PROPOSAL.md'), '# Proposal\\n');
+      writeFileSync(path.join(process.cwd(), '[id].md'), 'bracketed\\n');
+      process.exit(0);
+      `
+    );
+
+    const runner = createExperimentRunner(db, {
+      bins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+      killGraceMs: 100
+    });
+
+    const spec = normalizeExperimentSpec({
+      name: 'Untracked index cleanup',
+      repo,
+      baseRef: baseSha,
+      prompt: 'Write PROPOSAL.md without modifying tracked files',
+      verifyCmd:
+        'git diff --quiet && test "$(git status --porcelain | sort)" = "$(printf \'?? PROPOSAL.md\\n?? [id].md\')"',
+      verifyRetries: 0,
+      variants: [{ id: 'v-1', label: 'a', agent: 'copilot', model: 'm-1' }]
+    });
+    const exp = createExperimentRecord(db, spec, baseSha);
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+
+    const done = getExperiment(db, exp.id);
+    const run = getExperimentRun(db, done.runs[0].id);
+    assert.equal(run.status, 'done');
+    assert.equal(run.verify_exit_code, 0, `expected verify pass, got: ${run.verify_output}`);
+    assert.equal(run.verify_attempts, 1);
+    assert.equal(run.diff_files, 2);
+    assert.equal(run.diff_added, 2);
+    assert.match(run.diff_patch, /PROPOSAL\.md/);
+    assert.match(run.diff_patch, /\[id\]\.md/);
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

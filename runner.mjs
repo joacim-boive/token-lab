@@ -2185,16 +2185,21 @@ async function captureWorktreeDiff(
   ignoreUntracked = new Set(),
   excludePaths = null
 ) {
+  let agentNew = [];
   try {
     // Mark only agent-created untracked files with intent-to-add so setup_cmd artifacts stay out of the diff.
     const untracked = await listUntracked(wtDir, gitBin);
-    const agentNew = [...untracked].filter(
+    agentNew = [...untracked].filter(
       (f) => !ignoreUntracked.has(f) && !(excludePaths && excludePaths.has(f))
     );
     if (agentNew.length) {
-      await execFileAsync(gitBin, ['-C', wtDir, 'add', '-N', '--', ...agentNew], {
-        timeout: 10000
-      });
+      await execFileAsync(
+        gitBin,
+        ['--literal-pathspecs', '-C', wtDir, 'add', '-N', '--', ...agentNew],
+        {
+          timeout: 10000
+        }
+      );
     }
     const pathspecArgs =
       excludePaths && excludePaths.size
@@ -2236,6 +2241,24 @@ async function captureWorktreeDiff(
     };
   } catch {
     return { files: 0, added: 0, deleted: 0, changedFiles: [], patch: '' };
+  } finally {
+    if (agentNew.length) {
+      await execFileAsync(
+        gitBin,
+        [
+          '--literal-pathspecs',
+          '-C',
+          wtDir,
+          'rm',
+          '--cached',
+          '--ignore-unmatch',
+          '-q',
+          '--',
+          ...agentNew
+        ],
+        { timeout: 10000 }
+      ).catch(() => {});
+    }
   }
 }
 
