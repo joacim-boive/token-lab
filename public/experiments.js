@@ -70,6 +70,14 @@ export function variantColorAt(index) {
   return `hsl(${hue} 74% 68%)`;
 }
 
+export function renderExperimentProgress({ totalRuns, completedRuns, runningRuns, passedRuns }) {
+  const queued = totalRuns - completedRuns - runningRuns;
+  const failed = completedRuns - passedRuns;
+  const percent = totalRuns ? Math.round((completedRuns / totalRuns) * 100) : 0;
+  return `<span>${completedRuns}/${totalRuns} finished (${percent}%) · ${runningRuns} active · ${queued} queued · <span${failed ? ' class="negative"' : ''}>${failed} failed</span></span>
+    <progress aria-label="Runs finished" value="${completedRuns}" max="${totalRuns || 1}"></progress>`;
+}
+
 export function buildVariantColorMap(variants = []) {
   const map = new Map();
   variants.forEach((v, i) => {
@@ -1397,6 +1405,7 @@ export function createReplayWizardController({
     syncModalModeUi();
     syncHarnessUi();
     syncConcurrencyWarning();
+    syncRetryWarning();
     renderModelsList();
     renderInspectedSummary();
 
@@ -1429,6 +1438,11 @@ export function createReplayWizardController({
     } catch {}
   }
 
+  function syncRetryWarning() {
+    const retries = document.getElementById('replayform').elements.verifyRetries;
+    document.getElementById('replay-retries-warn').hidden = retries.valueAsNumber !== 0;
+  }
+
   function syncConcurrencyWarning() {
     const form = document.getElementById('replayform');
     const warn = document.getElementById('replay-concurrency-warn');
@@ -1440,6 +1454,9 @@ export function createReplayWizardController({
     const dlg = replayModalEl();
     if (!dlg) return;
     const replayConc = document.getElementById('replayform')?.elements?.concurrency;
+    document
+      .getElementById('replayform')
+      .elements.verifyRetries.addEventListener('input', syncRetryWarning);
     replayConc?.addEventListener('input', syncConcurrencyWarning);
     replayConc?.addEventListener('change', syncConcurrencyWarning);
 

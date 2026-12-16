@@ -695,15 +695,12 @@ export function normalizeExperimentSpec(raw) {
 
 export function buildRunSchedule(variants, repeats = 1) {
   const schedule = [];
-  let orderIndex = 0;
-  for (let rep = 0; rep < repeats; rep++) {
-    const offset = variants.length ? rep % variants.length : 0;
-    for (let i = 0; i < variants.length; i++) {
-      const v = variants[(i + offset) % variants.length];
+  for (const variant of variants) {
+    for (let repeatIndex = 0; repeatIndex < repeats; repeatIndex++) {
       schedule.push({
-        variant: v,
-        repeatIndex: rep,
-        orderIndex: orderIndex++
+        variant,
+        repeatIndex,
+        orderIndex: schedule.length
       });
     }
   }
@@ -1817,18 +1814,7 @@ export async function applyVariantHarness(
       graphifyDirCreated = true;
     }
 
-    if (variant.agent === 'copilot') {
-      if (!customInstrDir) {
-        customInstrDir = path.join(runTmp, 'custom-instructions');
-      }
-      const ghInstrDir = path.join(customInstrDir, '.github', 'instructions');
-      await mkdir(ghInstrDir, { recursive: true });
-      await writeFile(
-        path.join(ghInstrDir, 'graphify.instructions.md'),
-        `---\napplyTo: '**'\n---\n${GRAPHIFY_INSTRUCTIONS_BLOCK}\n`,
-        'utf8'
-      );
-    } else if (variant.agent === 'codex' || variant.agent === 'freehand') {
+    if (variant.agent === 'copilot' || variant.agent === 'codex' || variant.agent === 'freehand') {
       const agentsPath = path.join(wtDir, 'AGENTS.md');
       let existing = '';
       try {
@@ -1836,6 +1822,21 @@ export async function applyVariantHarness(
       } catch {}
       const block = `\n${HARNESS_START}\n${GRAPHIFY_INSTRUCTIONS_BLOCK}\n${HARNESS_END}\n`;
       await writeFile(agentsPath, existing + block, 'utf8');
+      if (before.get('AGENTS.md')?.existed) {
+        await execFileAsync(
+          gitBin,
+          [
+            '--literal-pathspecs',
+            '-C',
+            wtDir,
+            'update-index',
+            '--assume-unchanged',
+            '--',
+            'AGENTS.md'
+          ],
+          { timeout: 10000 }
+        ).catch(() => {});
+      }
     }
   }
 
@@ -1867,6 +1868,15 @@ export async function applyVariantHarness(
     }
   }
 
+  const stripSet = new Set(stripPaths);
+  const assumeUnchangedSet = new Set(stripPaths);
+  if (
+    variant.graphify === 'on' &&
+    (variant.agent === 'copilot' || variant.agent === 'codex' || variant.agent === 'freehand') &&
+    before.get('AGENTS.md')?.existed
+  ) {
+    assumeUnchangedSet.add('AGENTS.md');
+  }
   const after = await snapshotFiles(wtDir, candidatePaths);
   const harnessRecords = [];
   for (const rel of candidatePaths) {
@@ -1878,18 +1888,20 @@ export async function applyVariantHarness(
         existed: true,
         originalBytes: b.bytes,
         postSetupHash: null,
-        deletedByHarness: true
+        deletedByHarness: true,
+        assumeUnchanged: assumeUnchangedSet.has(rel)
       });
       continue;
     }
     if (!a.existed) continue;
-    if (!b.existed || b.hash !== a.hash) {
+    if (!b.existed || b.hash !== a.hash || stripSet.has(rel)) {
       harnessRecords.push({
         rel,
         existed: b.existed,
         originalBytes: b.bytes,
         postSetupHash: a.hash,
-        deletedByHarness: false
+        deletedByHarness: false,
+        assumeUnchanged: assumeUnchangedSet.has(rel)
       });
     }
   }
@@ -1948,6 +1960,7 @@ export async function restoreHarnessFiles(wtDir, harnessRecords, gitBin = 'git')
       restoredDeleted.push(rec.rel);
       continue;
     }
+    if (rec.assumeUnchanged) restoredDeleted.push(rec.rel);
     let curBuf;
     try {
       curBuf = await readFile(abs);
@@ -4041,9 +4054,45 @@ export function requestExperimentCancel(db, id) {
   );
 }
 
+function preventIdleSleep() {
+  const commands = {
+    darwin: ['/usr/bin/caffeinate', '-i', '/bin/cat'],
+    linux: ['systemd-inhibit', '--what=sleep', '--why=Token Lab experiment', 'cat'],
+    win32: [
+      'powershell.exe',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Add-Type -Name Power -Namespace TokenLab -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
+       if (![TokenLab.Power]::SetThreadExecutionState(2147483649)) { exit 1 }
+       [Console]::ReadLine() | Out-Null`
+    ]
+  };
+  const command = commands[process.platform];
+  if (!command) return () => {};
+  const helper = spawn(command[0], command.slice(1), {
+    stdio: ['pipe', 'ignore', 'ignore'],
+    windowsHide: true
+  });
+  let released = false;
+  helper.once('error', (err) => console.warn(`Cannot prevent idle sleep: ${err.message}`));
+  helper.once('exit', () => {
+    if (!released) console.warn('Token Lab sleep prevention stopped unexpectedly.');
+  });
+  return () => {
+    released = true;
+    helper.stdin.end();
+  };
+}
+
 export function createExperimentRunner(
   db,
-  { emit = () => {}, bins: binOverrides = {}, killGraceMs = 4000 } = {}
+  {
+    emit = () => {},
+    bins: binOverrides = {},
+    killGraceMs = 4000,
+    keepAwake = preventIdleSleep
+  } = {}
 ) {
   const bins = resolveBinaries(binOverrides);
   const queue = [];
@@ -5445,7 +5494,8 @@ export function createExperimentRunner(
 
     const queuedRuns = db
       .prepare(
-        "SELECT * FROM experiment_runs WHERE experiment_id=? AND status='queued' ORDER BY order_index ASC"
+        `SELECT * FROM experiment_runs WHERE experiment_id=? AND status='queued'
+         ORDER BY MIN(order_index) OVER (PARTITION BY variant_id), repeat_index, order_index`
       )
       .all(experimentId);
 
@@ -5540,6 +5590,7 @@ export function createExperimentRunner(
         }
       }
     }, 500);
+    const release = keepAwake();
     const promise = runExperiment(experimentId, abortController)
       .catch((err) => {
         db.prepare('UPDATE experiments SET status=?, error=?, finished_at=? WHERE id=?').run(
@@ -5552,6 +5603,7 @@ export function createExperimentRunner(
       })
       .finally(() => {
         clearInterval(poll);
+        release();
         active = null;
         pump();
       });

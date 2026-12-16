@@ -53,6 +53,7 @@ import {
   isNearBottom,
   renderArenaSection,
   renderExperimentScatter,
+  renderExperimentProgress,
   renderReplaySourceBar,
   resolveActivityScroll,
   resolveArenaConfig,
@@ -300,12 +301,12 @@ function persistTableSorts() {
   writeTableSorts(getStorage(), ui.sorts);
 }
 
-function sortTh(table, key, label, { num = true, title = '' } = {}) {
+function sortTh(table, key, label, { num = true, title = '', colspan = 1 } = {}) {
   const cur = ui.sorts[table];
   const active = cur?.key === key;
   const arrow = active ? (cur.dir === -1 ? ' ↓' : ' ↑') : '';
   const ariaSort = active ? (cur.dir === 1 ? 'ascending' : 'descending') : 'none';
-  return `<th class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-tsort="${table}" data-tkey="${key}" aria-sort="${ariaSort}"${title ? ` title="${esc(title)}"` : ''}>${label}${arrow}</th>`;
+  return `<th${colspan > 1 ? ` colspan="${colspan}"` : ''} class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-tsort="${table}" data-tkey="${key}" aria-sort="${ariaSort}"${title ? ` title="${esc(title)}"` : ''}>${label}${arrow}</th>`;
 }
 
 function setTab(tab, { persist = true } = {}) {
@@ -1290,16 +1291,15 @@ function fmtDeltaBadge(pct, { invertGood = true } = {}) {
 
 function statusPill(status) {
   const cls =
-    status === 'done'
-      ? 'copilot'
-      : status === 'running'
-        ? 'running'
-        : status === 'failed' || status === 'error' || status === 'timeout'
-          ? 'fail'
-          : status === 'cancelled' || status === 'draft'
-            ? 'warn'
-            : '';
-  return `<span class="pill-badge ${cls}">${esc(status)}</span>`;
+    status === 'done' || status === 'running'
+      ? status
+      : status === 'failed' || status === 'error' || status === 'timeout'
+        ? 'fail'
+        : status === 'cancelled' || status === 'draft'
+          ? 'warn'
+          : '';
+  const dot = status === 'running' ? '<i class="pulse-dot inline" aria-hidden="true"></i>' : '';
+  return `<span class="pill-badge ${cls}">${dot}${status === 'running' ? 'active' : esc(status)}</span>`;
 }
 
 function renderCapsPills(caps) {
@@ -1421,76 +1421,10 @@ function renderLiveAgentStrip(exp, sum) {
       : '';
   }
 
-  const runs = (exp.runs || []).filter((r) => !r.is_reference || r.status === 'running');
-  const activeCount = runs.filter((r) => r.status === 'running' || ui.expLiveRuns.has(r.id)).length;
-  const conc = exp.concurrency || 1;
-
-  const cards = runs
-    .map((r) => {
-      const live = ui.expLiveRuns.get(r.id) || null;
-      const running = r.status === 'running' || Boolean(live);
-      const phase = live?.phase || r.status;
-      const elapsedMs = live?.startedAt
-        ? Math.max(0, Date.now() - live.startedAt)
-        : r.duration_ms != null
-          ? r.duration_ms
-          : r.started_at && running
-            ? Math.max(0, Date.now() - r.started_at)
-            : null;
-      const calls = live?.counters?.toolCalls ?? r.tool_calls ?? 0;
-      const turns = live?.counters?.turns ?? r.turns ?? 0;
-      const tokens = live?.counters?.total ?? r.total_tokens ?? 0;
-      const cost = live?.counters?.estCostUsd ?? r.est_cost_usd ?? 0;
-      const diffFiles = live?.diffStats?.files ?? r.diff_files ?? 0;
-      const diffAdded = live?.diffStats?.added ?? r.diff_added ?? 0;
-      const diffDeleted = live?.diffStats?.deleted ?? r.diff_deleted ?? 0;
-      const summary =
-        live?.latestSummary ||
-        (r.status === 'queued'
-          ? 'Queued for parallel slot…'
-          : r.status === 'done'
-            ? `Completed${r.verify_exit_code === 0 ? ' · verify PASS' : r.verify_exit_code != null ? ` · verify FAIL (${r.verify_exit_code})` : ''}`
-            : r.error || r.status);
-      const isSelected = ui.drawerRunId === r.id;
-
-      return `<button type="button" class="live-agent-card ${running ? 'is-running' : `is-${esc(r.status)}`} ${isSelected ? 'is-inspecting' : ''}" data-live-card="${esc(r.id)}" data-inspect-run="${esc(r.id)}">
-        <div class="live-agent-head">
-          <div class="live-agent-name">
-            ${running ? '<i class="pulse-dot"></i>' : ''}
-            <strong>${esc(r.variant_label)}</strong>
-            ${exp.repeats > 1 ? `<small class="muted">#${r.repeat_index + 1}</small>` : ''}
-          </div>
-          <span class="pill-badge ${running ? (phase === 'verify_queued' ? 'warn' : 'running') : r.status === 'done' ? 'copilot' : r.status === 'failed' || r.status === 'timeout' ? 'fail' : ''}" data-live-phase="${esc(r.id)}">${esc(phaseLabel(phase))}</span>
-        </div>
-        <div class="live-agent-stats mono" data-live-stats="${esc(r.id)}">
-          <span data-live-elapsed="${esc(r.id)}" data-started-at="${live?.startedAt || (running && r.started_at) || ''}">${elapsedMs != null ? esc(fmtDur(elapsedMs)) : '—'}</span>
-          <span>${calls} calls${turns ? ` · ${turns}t` : ''}</span>
-          ${tokens > 0 ? `<span>${esc(compact(tokens))} tok${cost > 0 ? ` · ${esc(usd(cost))}` : ''}</span>` : ''}
-          <span>${diffFiles ? `${diffFiles}f +${diffAdded}/-${diffDeleted}` : '0 files'}</span>
-        </div>
-        <div class="live-agent-tail" data-live-summary="${esc(r.id)}">${esc(summary)}</div>
-        <div class="live-agent-foot">
-          <span class="muted mono">${esc(r.config?.agent || 'agent')}${r.config?.model ? ` · ${esc(r.config.model)}` : ''} · ${esc(r.id)}</span>
-          <span class="xray-cta">X-Ray →</span>
-        </div>
-      </button>`;
-    })
-    .join('');
-
   return `<div class="live-strip-wrap" id="exp-live-banner">
-    <div class="live-strip-head">
-      <div>
-        <span class="live-pill active" style="margin-right:8px"><i class="dot"></i>${esc(!isRunning && arenaLive ? 'ARENA' : exp.status.toUpperCase())}</span>
-        <strong>${activeCount}</strong> active · parallel cap <strong>${conc}</strong> ·
-        <span class="muted">${sum.completedRuns}/${sum.totalRuns} runs finished</span>
-      </div>
-      ${
-        arenaLive
-          ? `<div class="exp-live-tail" id="exp-live-tail">${esc(arenaLive.phase || 'arena')}: ${esc(arenaLive.tail || '')}</div>`
-          : '<div class="muted" style="font-size:11.5px">Click any agent card to open live X-Ray (calls, changed files &amp; diff)</div>'
-      }
-    </div>
-    ${cards ? `<div class="live-agent-grid">${cards}</div>` : ''}
+    <span class="live-pill connected" title="Parallel cap: ${esc(exp.concurrency || 1)}"><i class="dot"></i>${esc(!isRunning && arenaLive ? 'ARENA' : exp.status.toUpperCase())}</span>
+    ${renderExperimentProgress(sum)}
+    ${arenaLive ? `<div class="exp-live-tail" id="exp-live-tail">${esc(arenaLive.phase || 'arena')}: ${esc(arenaLive.tail || '')}</div>` : ''}
   </div>`;
 }
 
@@ -1524,66 +1458,73 @@ function renderSelectedExperiment(exp) {
     return cmp || (variantOrder.get(a.variantId) ?? 0) - (variantOrder.get(b.variantId) ?? 0);
   });
 
-  const matrixRows = sortedVariants
-    .map((v) => {
-      const hid = registerHud({
-        title: v.label,
-        subtitle: `Median across ${v.completedRuns} completed run${v.completedRuns === 1 ? '' : 's'}`,
-        stats: {
-          uncached: Math.max(0, (v.medianInput || 0) - (v.medianCached || 0)),
-          cached: v.medianCached || 0,
-          input: v.medianInput || 0,
-          cacheRate: v.cacheRate || 0,
-          visibleOutput: Math.max(0, (v.medianOutput || 0) - (v.medianReasoning || 0)),
-          reasoning: v.medianReasoning || 0,
-          total: v.medianTokens || 0
-        },
-        foot:
-          v.medianTokPerSec !== null
-            ? `${v.medianTokPerSec.toFixed(1)} out tok/s · ${v.medianTurns ?? 0} turns · ${v.medianToolCalls ?? 0} tool calls`
-            : `${v.medianTurns ?? 0} turns · ${v.medianToolCalls ?? 0} tool calls`
-      });
-      const rtkCell =
-        v.rtkSavedTokens !== null
-          ? `<span class="positive">-${compact(v.rtkSavedTokens)}</span><span class="delta-sub">${(v.rtkSavedPct || 0).toFixed(0)}% · ${Math.round(v.rtkCommands || 0)} cmds</span>`
-          : '—';
-      const qualParts = [];
-      if (v.medianDiffFiles !== null) {
-        qualParts.push(
-          `<span class="mono">+${Math.round(v.medianDiffAdded || 0)}/-${Math.round(v.medianDiffDeleted || 0)} · ${Math.round(v.medianDiffFiles)}f${v.medianDiffOverlapPct != null && !v.isReference ? ` · ${v.medianDiffOverlapPct.toFixed(0)}% match` : ''}</span>`
-        );
-      }
-      if (v.judgeScore !== null) {
-        qualParts.push(
-          `<span class="pill-badge copilot" title="Blind LLM judge">AI ${v.judgeScore.toFixed(1)}/5</span>`
-        );
-      }
-      if (v.qualityPerDollar !== null) {
-        qualParts.push(
-          `<span class="pill-badge" title="Quality score per USD">${v.qualityPerDollar.toFixed(1)}/$</span>`
-        );
-      }
-      if (v.humanScore !== null) {
-        qualParts.push(
-          `<span class="pill-badge" title="Manual score">★ ${v.humanScore.toFixed(1)}/5</span>`
-        );
-      }
-      const toolSubParts = [];
-      if (v.medianToolErrors != null) toolSubParts.push(`${Math.round(v.medianToolErrors)} err`);
-      if (v.medianDuplicateCalls != null) {
-        toolSubParts.push(`${Math.round(v.medianDuplicateCalls)} dup`);
-      }
-      if (v.medianFirstEditMs != null) {
-        toolSubParts.push(`1st edit ${fmtDur(v.medianFirstEditMs)}`);
-      }
-      const toolCell =
-        v.medianToolCalls === null
-          ? '—'
-          : `${Math.round(v.medianToolCalls)}${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaToolCallsPct)}${toolSubParts.length ? `<span class="delta-sub">${esc(toolSubParts.join(' · '))}</span>` : ''}`;
-      const color = variantColors.get(v.variantId) || 'var(--accent)';
-      return `<tr class="exp-variant-row" data-scatter-variant="${esc(v.variantId)}" style="--variant-color:${color}">
-        <td>
+  const renderVariantRows = (v) => {
+    const hid = registerHud({
+      title: v.label,
+      subtitle: `Median across ${v.completedRuns} completed run${v.completedRuns === 1 ? '' : 's'}`,
+      stats: {
+        uncached: Math.max(0, (v.medianInput || 0) - (v.medianCached || 0)),
+        cached: v.medianCached || 0,
+        input: v.medianInput || 0,
+        cacheRate: v.cacheRate || 0,
+        visibleOutput: Math.max(0, (v.medianOutput || 0) - (v.medianReasoning || 0)),
+        reasoning: v.medianReasoning || 0,
+        total: v.medianTokens || 0
+      },
+      foot:
+        v.medianTokPerSec !== null
+          ? `${v.medianTokPerSec.toFixed(1)} out tok/s · ${v.medianTurns ?? 0} turns · ${v.medianToolCalls ?? 0} tool calls`
+          : `${v.medianTurns ?? 0} turns · ${v.medianToolCalls ?? 0} tool calls`
+    });
+    const rtkCell =
+      v.rtkSavedTokens !== null
+        ? `<span class="positive">-${compact(v.rtkSavedTokens)}</span><span class="delta-sub">${(v.rtkSavedPct || 0).toFixed(0)}% · ${Math.round(v.rtkCommands || 0)} cmds</span>`
+        : '—';
+    const qualParts = [];
+    if (v.medianDiffFiles !== null) {
+      qualParts.push(
+        `<span class="mono">+${Math.round(v.medianDiffAdded || 0)}/-${Math.round(v.medianDiffDeleted || 0)} · ${Math.round(v.medianDiffFiles)}f${v.medianDiffOverlapPct != null && !v.isReference ? ` · ${v.medianDiffOverlapPct.toFixed(0)}% match` : ''}</span>`
+      );
+    }
+    if (v.judgeScore !== null) {
+      qualParts.push(
+        `<span class="pill-badge copilot" title="Blind LLM judge">AI ${v.judgeScore.toFixed(1)}/5</span>`
+      );
+    }
+    if (v.qualityPerDollar !== null) {
+      qualParts.push(
+        `<span class="pill-badge" title="Quality score per USD">${v.qualityPerDollar.toFixed(1)}/$</span>`
+      );
+    }
+    if (v.humanScore !== null) {
+      qualParts.push(
+        `<span class="pill-badge" title="Manual score">★ ${v.humanScore.toFixed(1)}/5</span>`
+      );
+    }
+    const toolSubParts = [];
+    if (v.medianToolErrors != null) toolSubParts.push(`${Math.round(v.medianToolErrors)} err`);
+    if (v.medianDuplicateCalls != null) {
+      toolSubParts.push(`${Math.round(v.medianDuplicateCalls)} dup`);
+    }
+    if (v.medianFirstEditMs != null) {
+      toolSubParts.push(`1st edit ${fmtDur(v.medianFirstEditMs)}`);
+    }
+    const toolCell =
+      v.medianToolCalls === null
+        ? '—'
+        : `${Math.round(v.medianToolCalls)}${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaToolCallsPct)}${toolSubParts.length ? `<span class="delta-sub">${esc(toolSubParts.join(' · '))}</span>` : ''}`;
+    const color = variantColors.get(v.variantId) || 'var(--accent)';
+    const runsId = `variant-runs-${variantOrder.get(v.variantId)}`;
+    const key = `variant-runs:${exp.id}:${v.variantId}`;
+    const open = ui.detailsOpen.get(key) || false;
+    const queued = isRunning ? v.totalRuns - v.completedRuns - v.runningRuns : 0;
+    return `<tbody><tr class="exp-variant-row${queued && queued === v.totalRuns ? ' muted' : ''}" data-scatter-variant="${esc(v.variantId)}" style="--variant-color:${color}">
+        <td colspan="4">
+          ${v.totalRuns ? `<button type="button" class="mini-btn" data-toggle-runs="${esc(key)}" aria-expanded="${open}" aria-controls="${runsId}" aria-label="Runs for ${esc(v.label)}">${v.totalRuns} run${v.totalRuns === 1 ? '' : 's'}</button>` : ''}
           <span class="variant-id-cell"><span class="variant-color-dot${v.isEffectiveBaseline ? ' is-baseline' : ''}" aria-hidden="true"></span><strong>${esc(v.label)}</strong></span> ${v.isReference ? '<span class="pill-badge">Original</span>' : ''}
+          ${v.runningRuns ? `<span class="pill-badge running"><i class="pulse-dot inline" aria-hidden="true"></i>${v.runningRuns} running</span>` : ''}
+          ${queued ? `<span class="muted mono">${queued} queued</span>` : ''}
+          ${v.failedRuns ? `<span class="pill-badge fail">${v.failedRuns} failed</span>` : ''}
           ${renderSettingChips(v.config, v.isEffectiveBaseline, {
             skillActivation: v.skillActivation,
             mcpActivation: v.mcpActivation
@@ -1618,10 +1559,10 @@ function renderSelectedExperiment(exp) {
         </td>
         <td class="num">${toolCell}</td>
         <td class="num">${rtkCell}</td>
-        <td>${qualParts.length ? qualParts.join(' ') : '<span class="muted">—</span>'}</td>
-      </tr>`;
-    })
-    .join('');
+        <td colspan="4">${qualParts.length ? qualParts.join(' ') : '<span class="muted">—</span>'}</td>
+      </tr></tbody>
+      ${v.totalRuns ? `<tbody id="${runsId}" class="variant-runs" aria-label="Runs for ${esc(v.label)}"${open ? '' : ' hidden'}>${renderRunRows(v)}</tbody>` : ''}`;
+  };
 
   const runSort = ui.sorts.expRuns;
   const runMetricOf = (r) => {
@@ -1666,7 +1607,7 @@ function renderSelectedExperiment(exp) {
       verifyRank
     };
   };
-  const sortedRunMetrics = (exp.runs || []).map(runMetricOf).toSorted((a, b) => {
+  const compareRuns = (a, b) => {
     const { key, dir } = runSort;
     let cmp = 0;
     if (key === 'id') cmp = compareText(a.r.id, b.r.id, dir);
@@ -1687,62 +1628,83 @@ function renderSelectedExperiment(exp) {
     else if (key === 'human') cmp = compareNullable(a.r.human_score, b.r.human_score, dir);
     else cmp = ((a.r.order_index ?? 0) - (b.r.order_index ?? 0)) * dir;
     return cmp || (a.r.order_index ?? 0) - (b.r.order_index ?? 0);
-  });
+  };
 
-  const runRows = sortedRunMetrics
-    .map(
-      ({
-        r,
-        live,
-        isRunActive,
-        liveStartedAt,
-        elapsed: liveElapsed,
-        output: liveOutput,
-        speedMs,
-        speed: runTokPerSec,
-        tokens: liveTokens,
-        cost: liveCost,
-        credits: liveCredits,
-        files: liveFiles,
-        added: liveAdded,
-        deleted: liveDeleted
-      }) => {
-        const ok = runPassed(r, exp);
-        const showLiveCost = liveCost != null && (!isRunActive || liveTokens > 0 || liveCost > 0);
-        const showLiveCredits =
-          liveCredits != null && (!isRunActive || liveTokens > 0 || liveCredits > 0);
-        const triesSuffix = r.verify_attempts > 1 ? ` · ${r.verify_attempts} tries` : '';
-        const verifyBadge = !exp.verify_cmd
-          ? '<span class="muted">n/a</span>'
-          : r.verify_exit_code === null
-            ? live?.phase === 'verify_queued'
-              ? '<span class="pill-badge warn">QUEUED</span>'
-              : live?.phase === 'verify'
-                ? '<span class="pill-badge running">VERIFYING</span>'
-                : '<span class="muted">—</span>'
-            : r.verify_exit_code === 0
-              ? `<span class="pill-badge copilot">PASS${triesSuffix}</span>`
-              : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})${triesSuffix}</span>`;
-        const variantColor = variantColors.get(r.variant_id) || '';
-        return `<tr class="session-row ${isRunActive ? 'is-active' : ''}" data-inspect-run="${esc(r.id)}" data-live-run-row="${esc(r.id)}" data-scatter-variant="${esc(r.variant_id)}"${variantColor ? ` style="--variant-color:${variantColor}"` : ''}>
+  const renderRunRow = ({
+    r,
+    live,
+    isRunActive,
+    liveStartedAt,
+    elapsed: liveElapsed,
+    output: liveOutput,
+    speedMs,
+    speed: runTokPerSec,
+    tokens: liveTokens,
+    cost: liveCost,
+    credits: liveCredits,
+    files: liveFiles,
+    added: liveAdded,
+    deleted: liveDeleted
+  }) => {
+    const ok = runPassed(r, exp);
+    const showLiveCost = liveCost != null && (!isRunActive || liveTokens > 0 || liveCost > 0);
+    const showLiveCredits =
+      liveCredits != null && (!isRunActive || liveTokens > 0 || liveCredits > 0);
+    const triesSuffix = r.verify_attempts > 1 ? ` · ${r.verify_attempts} tries` : '';
+    const verifyBadge = !exp.verify_cmd
+      ? '<span class="muted">n/a</span>'
+      : r.verify_exit_code === null
+        ? live?.phase === 'verify_queued'
+          ? '<span class="pill-badge warn">QUEUED</span>'
+          : live?.phase === 'verify'
+            ? '<span class="pill-badge running">VERIFYING</span>'
+            : '<span class="muted">—</span>'
+        : r.verify_exit_code === 0
+          ? `<span class="pill-badge copilot">PASS${triesSuffix}</span>`
+          : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})${triesSuffix}</span>`;
+    const variantColor = variantColors.get(r.variant_id) || '';
+    return `<tr class="session-row ${isRunActive ? 'is-active' : ''}" data-inspect-run="${esc(r.id)}" data-live-run-row="${esc(r.id)}" data-scatter-variant="${esc(r.variant_id)}"${variantColor ? ` style="--variant-color:${variantColor}"` : ''}>
         <td class="num">${r.order_index + 1}</td>
         <td><button type="button" class="mini-btn run-id-btn" data-copy="${esc(r.id)}" title="Copy run ID ${esc(r.id)}">${esc(r.id)}</button></td>
-        <td><strong>${esc(r.variant_label)}</strong> <small class="muted">#${r.repeat_index + 1}</small></td>
+        <td class="num">#${r.repeat_index + 1}</td>
         <td data-live-row-status="${esc(r.id)}">${isRunActive && live?.phase ? `<span class="pill-badge ${live.phase === 'verify_queued' ? 'warn' : 'running'}">${esc(phaseLabel(live.phase))}</span>` : statusPill(r.status)}</td>
-        <td data-live-row-verify="${esc(r.id)}" data-has-verify="${exp.verify_cmd ? '1' : '0'}">${verifyBadge}</td>
+        <td class="num" data-live-row-verify="${esc(r.id)}" data-has-verify="${exp.verify_cmd ? '1' : '0'}">${verifyBadge}</td>
         <td class="num" ${isRunActive ? `data-live-elapsed="${esc(r.id)}" data-started-at="${liveStartedAt || ''}"` : ''}>${liveElapsed != null ? fmtDur(liveElapsed) : '—'}</td>
         <td class="num" ${isRunActive ? `data-live-speed="${esc(r.id)}"` : ''} title="${runTokPerSec != null ? `${fmt(liveOutput)} out tok / ${fmtDur(speedMs)}` : 'Output tokens per second (agent wall time, incl. tools)'}">${fmtSpeed(runTokPerSec)}</td>
         <td class="num" data-live-row-tokens="${esc(r.id)}">${liveTokens ? fmt(liveTokens) : '—'}</td>
+        <td></td>
         <td class="num" data-live-row-credits="${esc(r.id)}">${showLiveCredits ? esc(fmtCredits(liveCredits)) : '—'}</td>
         <td class="num" data-live-row-cost="${esc(r.id)}">${showLiveCost ? usd(liveCost) : '—'}</td>
-        <td class="num" data-live-row-diff="${esc(r.id)}">${liveFiles ? `+${liveAdded}/-${liveDeleted} (${liveFiles}f)` : '—'}</td>
+        <td class="num" data-live-row-tools>${live?.counters?.toolCalls ?? r.tool_calls ?? '—'}</td>
+        <td class="num">${r.rtk_stats?.savedTokens != null ? `-${compact(r.rtk_stats.savedTokens)}` : '—'}</td>
+        <td class="mono" data-live-row-diff="${esc(r.id)}">${liveFiles ? `+${liveAdded}/-${liveDeleted} (${liveFiles}f)` : '—'}</td>
         <td class="num">${r.judge_score != null ? `${r.judge_score.toFixed(1)}/5` : '—'}</td>
         <td class="num">${r.human_score != null ? `★ ${r.human_score}/5` : '—'}</td>
-        <td><button type="button" class="mini-btn ${isRunActive ? 'accent' : ''}" data-inspect-run="${esc(r.id)}">${isRunActive ? 'Live X-Ray →' : ok ? 'X-Ray / Diff →' : 'Inspect →'}</button></td>
+        <td><button type="button" class="mini-btn ${isRunActive ? 'accent' : ''}" data-inspect-run="${esc(r.id)}">${isRunActive ? 'Live X-Ray →' : ok ? 'X-Ray / Diff →' : 'X-Ray →'}</button></td>
       </tr>`;
-      }
-    )
-    .join('');
+  };
+
+  const renderRunRows = (v) => `
+            <tr>
+              ${sortTh('expRuns', 'order', '#')}
+              ${sortTh('expRuns', 'id', 'Run ID', { num: false })}
+              ${sortTh('expRuns', 'variant', 'Repeat')}
+              ${sortTh('expRuns', 'status', 'Status', { num: false })}
+              ${sortTh('expRuns', 'verify', 'Verify')}
+              ${sortTh('expRuns', 'duration', 'Time')}
+              ${sortTh('expRuns', 'speed', 'Speed', { title: 'Output tokens per second (agent wall time, incl. tools)' })}
+              ${sortTh('expRuns', 'tokens', 'Tokens')}
+              <th></th>
+              ${sortTh('expRuns', 'credits', 'Credits', { title: 'Copilot plan credits reported by Copilot CLI' })}
+              ${sortTh('expRuns', 'cost', 'Est. $')}
+              <th class="num">Tools</th>
+              <th class="num">RTK saved</th>
+              ${sortTh('expRuns', 'diff', 'Diff', { num: false })}
+              ${sortTh('expRuns', 'judge', 'AI Judge')}
+              ${sortTh('expRuns', 'human', 'Human')}
+              <th></th>
+            </tr>
+          ${v.runs.map(runMetricOf).toSorted(compareRuns).map(renderRunRow).join('')}`;
 
   const shortSha = (exp.base_sha || '').slice(0, 8);
   const baseMeta =
@@ -1791,55 +1753,28 @@ function renderSelectedExperiment(exp) {
     ${liveBanner}
 
     <div class="scroll">
-      <table>
+      <table id="variant-matrix">
         <thead>
           <tr>
-            ${sortTh('expVariants', 'label', 'Variant &amp; Settings', { num: false })}
-            ${sortTh('expVariants', 'passed', 'Passed')}
+            ${sortTh('expVariants', 'label', 'Variant &amp; Settings', { num: false, colspan: 4 })}
+            ${sortTh('expVariants', 'passed', 'Passed', { title: 'Passed / completed runs. While runs are pending, the total scheduled appears in parentheses. Example: 1/1 (3) means 1 run finished and passed, with 2 still running or queued.' })}
             ${sortTh('expVariants', 'duration', 'Time (med)')}
             ${sortTh('expVariants', 'speed', 'Speed (med)', { title: 'Median output tokens per second (agent wall time, incl. tools)' })}
             ${sortTh('expVariants', 'tokens', 'Tokens (med)')}
             ${sortTh('expVariants', 'tokensPerPass', 'Tokens / pass*')}
-            ${sortTh('expVariants', 'credits', 'Credits', { title: 'Median Copilot plan credits reported by Copilot CLI' })}
-            ${sortTh('expVariants', 'cost', 'Est. $')}
-            ${sortTh('expVariants', 'tools', 'Tools', { title: 'Median tool calls, errors, duplicate calls, and time to first edit' })}
+            ${sortTh('expVariants', 'credits', 'Credits (med)', { title: 'Median Copilot plan credits reported by Copilot CLI' })}
+            ${sortTh('expVariants', 'cost', 'Est. $ (med)')}
+            ${sortTh('expVariants', 'tools', 'Tools (med)', { title: 'Median tool calls, errors, duplicate calls, and time to first edit' })}
             ${sortTh('expVariants', 'rtk', 'RTK saved')}
-            ${sortTh('expVariants', 'quality', 'Quality &amp; Diff', { num: false })}
+            ${sortTh('expVariants', 'quality', 'Quality &amp; Diff', { num: false, colspan: 4 })}
           </tr>
         </thead>
-        <tbody>${matrixRows}</tbody>
+        ${sortedVariants.map(renderVariantRows).join('')}
       </table>
     </div>
-    <p class="muted" style="margin-top:8px">*Failed runs charge their tokens to the variant. Hover Med Tokens for fresh/cached/output/reasoning breakdown. Click any run below to inspect diff, check logs, judge rubric, and add manual 1–5 rating.</p>
+    <p class="muted" style="margin-top:8px">Medians use completed runs per variant. *Tokens per pass includes tokens spent on failed runs.</p>
 
     ${renderExperimentScatter(sum, { colorMap: variantColors, registerHud })}
-
-    <div class="drawer-section">
-      <h3>Individual runs (${(exp.runs || []).length})</h3>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              ${sortTh('expRuns', 'order', '#')}
-              ${sortTh('expRuns', 'id', 'Run ID', { num: false })}
-              ${sortTh('expRuns', 'variant', 'Variant', { num: false })}
-              ${sortTh('expRuns', 'status', 'Status', { num: false })}
-              ${sortTh('expRuns', 'verify', 'Verify', { num: false })}
-              ${sortTh('expRuns', 'duration', 'Time')}
-              ${sortTh('expRuns', 'speed', 'Speed', { title: 'Output tokens per second (agent wall time, incl. tools)' })}
-              ${sortTh('expRuns', 'tokens', 'Tokens')}
-              ${sortTh('expRuns', 'credits', 'Credits', { title: 'Copilot plan credits reported by Copilot CLI' })}
-              ${sortTh('expRuns', 'cost', 'Est. $')}
-              ${sortTh('expRuns', 'diff', 'Diff')}
-              ${sortTh('expRuns', 'judge', 'AI Judge')}
-              ${sortTh('expRuns', 'human', 'Human')}
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>${runRows}</tbody>
-        </table>
-      </div>
-    </div>
 
     ${renderArenaSection(exp, ui, runDetailCache, {
       capabilities: expState.capabilities,
@@ -3332,7 +3267,10 @@ function renderRunDrawer() {
       }
     </div>`;
 
-  const diffTabHtml = ui.runDrawerTab !== 'diff' ? '' : `<div class="xray-diff-toolbar">
+  const diffTabHtml =
+    ui.runDrawerTab !== 'diff'
+      ? ''
+      : `<div class="xray-diff-toolbar">
       <span class="muted mono" style="font-size:11.5px">${isLive ? 'Live read-only worktree snapshot (auto-updates on file edits)' : `Captured diff · ${diffFilesCount} file${diffFilesCount === 1 ? '' : 's'}`}</span>
       <div class="exp-presets">
         ${isLive ? `<button type="button" class="mini-btn" data-refresh-live-diff="${esc(runId)}">↻ Refresh diff</button>` : ''}
@@ -3681,6 +3619,19 @@ function renderDrawer() {
   if (!preview) void loadSessionPreview(session);
 }
 
+// Horizontal overflow traps CSS sticky inside the scroller, not the viewport.
+function pinVariantHeader() {
+  const table = $('variant-matrix');
+  if (!table) return;
+  const { top, height } = table.getBoundingClientRect();
+  const header = table.tHead;
+  const offset = Math.max(0, Math.min(-top, height - header.offsetHeight));
+  header.style.transform = offset ? `translateY(${offset}px)` : '';
+}
+
+window.addEventListener('scroll', pinVariantHeader, { passive: true });
+new ResizeObserver(pinVariantHeader).observe($('content'));
+
 function render({ reveal = false } = {}) {
   const activeId = document.activeElement?.id;
   const searchFocused =
@@ -3712,6 +3663,20 @@ function render({ reveal = false } = {}) {
             ? highscoresView(filters.project)
             : sessionsView(sel);
   restoreDetailsState(contentEl, savedDetailsScrolls);
+  if (ui.tab === 'experiments') {
+    const matrix = $('variant-matrix');
+    if (matrix) {
+      const variantSort = matrix.tHead.querySelector('th.sorted');
+      for (const group of matrix.tBodies) {
+        const header = group.classList.contains('variant-runs')
+          ? group.querySelector('th.sorted')
+          : variantSort;
+        if (!header) continue;
+        for (const row of group.rows) row.cells[header.cellIndex].classList.add('sorted');
+      }
+      pinVariantHeader();
+    }
+  }
 
   if (searchFocused) {
     const inp = $(activeId);
@@ -4461,6 +4426,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
   syncExpModalModeUi();
   syncExpHarnessUi();
   syncExpConcurrencyWarning();
+  syncExpRetryWarning();
   renderDraftVariants();
   $('exp-modal').showModal();
   void loadExpRepoScripts(f.elements.repo.value, { preserveValue: Boolean(sourceExp) });
@@ -4680,6 +4646,8 @@ function patchLiveRunRow(d) {
     }
     const tokEl = row.querySelector(`[data-live-row-tokens="${idEsc}"]`);
     if (tokEl) tokEl.textContent = tok ? fmt(tok) : '—';
+    const toolsEl = row.querySelector('[data-live-row-tools]');
+    if (toolsEl && d.counters.toolCalls != null) toolsEl.textContent = d.counters.toolCalls;
     const credits = d.counters.credits;
     const creditsEl = row.querySelector(`[data-live-row-credits="${idEsc}"]`);
     if (creditsEl) {
@@ -4701,51 +4669,14 @@ function patchLiveRunRow(d) {
   return true;
 }
 
-function patchLiveAgentCard(d) {
-  if (!d?.runId || d.experimentId !== ui.selectedExpId) return false;
-  patchLiveRunRow(d);
-  const card = document.querySelector(`[data-live-card="${CSS.escape(d.runId)}"]`);
-  if (!card) return false;
-  const phaseEl = card.querySelector(`[data-live-phase="${CSS.escape(d.runId)}"]`);
-  if (phaseEl && d.phase) {
-    phaseEl.textContent = phaseLabel(d.phase);
-    phaseEl.className = `pill-badge ${d.phase === 'verify_queued' ? 'warn' : 'running'}`;
-  }
-  const summaryEl = card.querySelector(`[data-live-summary="${CSS.escape(d.runId)}"]`);
-  if (summaryEl && d.latestSummary) summaryEl.textContent = d.latestSummary;
-  const statsEl = card.querySelector(`[data-live-stats="${CSS.escape(d.runId)}"]`);
-  if (statsEl && d.counters) {
-    const elapsedMs = d.startedAt ? Math.max(0, Date.now() - d.startedAt) : d.elapsedMs;
-    const calls = d.counters.toolCalls || 0;
-    const turns = d.counters.turns || 0;
-    const tokens = d.counters.total || 0;
-    const cost = d.counters.estCostUsd || 0;
-    const df = d.diffStats?.files || 0;
-    const da = d.diffStats?.added || 0;
-    const dd = d.diffStats?.deleted || 0;
-    statsEl.innerHTML = `<span data-live-elapsed="${esc(d.runId)}" data-started-at="${d.startedAt || ''}">${elapsedMs != null ? esc(fmtDur(elapsedMs)) : '—'}</span>
-      <span>${calls} calls${turns ? ` · ${turns}t` : ''}</span>
-      ${tokens > 0 ? `<span>${esc(compact(tokens))} tok${cost > 0 ? ` · ${esc(usd(cost))}` : ''}</span>` : ''}
-      <span>${df ? `${df}f +${da}/-${dd}` : '0 files'}</span>`;
-  }
+function patchArenaBanner(ev) {
+  const text = `${ev.phase || 'arena'}: ${ev.tail || ''}`;
+  const noteEl = document.querySelector(`[data-arena-live-note="${CSS.escape(ev.experimentId)}"]`);
+  if (noteEl) noteEl.textContent = text;
+  const tailEl = $('exp-live-tail');
+  if (!tailEl || ev.experimentId !== ui.selectedExpId) return false;
+  tailEl.textContent = text;
   return true;
-}
-
-function patchLiveBanner(ev) {
-  if (ev.kind === 'arena_progress') {
-    const text = `${ev.phase || 'arena'}: ${ev.tail || ''}`;
-    const noteEl = document.querySelector(
-      `[data-arena-live-note="${CSS.escape(ev.experimentId)}"]`
-    );
-    if (noteEl) noteEl.textContent = text;
-    const tailEl = $('exp-live-tail');
-    if (tailEl && ev.experimentId === ui.selectedExpId) {
-      tailEl.textContent = text;
-      return true;
-    }
-    return false;
-  }
-  return patchLiveAgentCard(ev);
 }
 
 function hotSwapCss() {
@@ -4867,7 +4798,7 @@ function connectStream() {
             if (d.events?.length) snap.events = mergeTraceEvents(snap.events, d.events);
           }
 
-          const patchedCard = patchLiveAgentCard(summary);
+          const patchedRow = patchLiveRunRow(summary);
           if (ui.drawerRunId === d.runId) {
             patchOpenRunDrawerActivity(d.runId, d.events || []);
             const hasFileEvent = (d.events || []).some((e) => traceMatchesFilter(e, 'files'));
@@ -4875,7 +4806,7 @@ function connectStream() {
               scheduleLiveDiffRefresh(d.runId);
             }
           }
-          if (!patchedCard && ui.tab === 'experiments' && d.experimentId === ui.selectedExpId) {
+          if (!patchedRow && ui.tab === 'experiments' && d.experimentId === ui.selectedExpId) {
             if (!ui.drawerRunId) render();
           }
           return;
@@ -4891,13 +4822,13 @@ function connectStream() {
               cur.agentElapsedMs = d.elapsedMs;
             }
             if (d.tail) cur.latestSummary = d.tail;
-            patchLiveAgentCard(cur);
+            patchLiveRunRow(cur);
           }
           return;
         }
         if (d.kind === 'arena_progress') {
           ui.expArenaProgress = { ...ui.expArenaProgress, ...d };
-          if (!patchLiveBanner(d) && ui.tab === 'experiments') render();
+          if (!patchArenaBanner(d) && ui.tab === 'experiments') render();
           return;
         }
         if (d.kind === 'run_started') {
@@ -5680,6 +5611,16 @@ document.addEventListener('click', (e) => {
     return;
   }
 
+  const toggle = e.target.closest?.('[data-toggle-runs]');
+  if (toggle) {
+    const row = $(toggle.getAttribute('aria-controls'));
+    const open = row.hidden;
+    row.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    ui.detailsOpen.set(toggle.dataset.toggleRuns, open);
+    return;
+  }
+
   const inspectRun = e.target.closest?.('[data-inspect-run]');
   if (inspectRun) {
     e.stopPropagation();
@@ -6147,6 +6088,12 @@ $('drawer').addEventListener(
   },
   true
 );
+
+function syncExpRetryWarning() {
+  $('exp-retries-warn').hidden = $('expform').elements.verifyRetries.valueAsNumber !== 0;
+}
+
+$('expform').elements.verifyRetries.addEventListener('input', syncExpRetryWarning);
 
 function syncExpConcurrencyWarning() {
   const f = $('expform');

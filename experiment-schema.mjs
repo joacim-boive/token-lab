@@ -52,7 +52,7 @@ export const experimentSchema = {
     verifyCmd: { ...string, maxLength: 2000 },
     repeats: integer(1, 10),
     concurrency: integer(1, 8),
-    verifyRetries: integer(0, 10),
+    verifyRetries: { ...integer(0, 10), default: 3 },
     timeoutSec: integer(15, 3600),
     idleTimeoutSec: integer(0, 3600),
     keepWorktrees: boolean,
@@ -93,7 +93,7 @@ export const experimentSchema = {
       repo: '.',
       prompt: 'Fix the failing unit test without modifying tests.',
       verifyCmd: 'node --test',
-      verifyRetries: 0,
+      verifyRetries: 3,
       variants: [
         { label: 'HEAD', instructions: 'project', isBaseline: true },
         { label: 'Local', instructions: 'working-tree' }
@@ -104,7 +104,7 @@ export const experimentSchema = {
       repo: '.',
       prompt: 'Fix the failing unit test without modifying tests.',
       verifyCmd: 'node --test',
-      verifyRetries: 0,
+      verifyRetries: 3,
       variants: [
         { label: 'Low', effort: 'low' },
         { label: 'High', effort: 'high' }

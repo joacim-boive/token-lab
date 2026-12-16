@@ -405,6 +405,9 @@
           <label
             >Test retries on fail
             <input name="verifyRetries" type="number" min="0" max="10" value="3" />
+            <span id="exp-retries-warn" class="warning" role="status" hidden
+              >Retries disabled. Agents cannot fix failed checks.</span
+            >
           </label>
         </div>
 
@@ -673,6 +676,9 @@
             <label
               >Test retries on fail
               <input name="verifyRetries" type="number" min="0" max="10" value="3" />
+              <span id="replay-retries-warn" class="warning" role="status" hidden
+                >Retries disabled. Agents cannot fix failed checks.</span
+              >
             </label>
           </div>
           <div class="filter-field" style="margin-top: 8px">

@@ -29,7 +29,7 @@ token-lab schema
 
 Write a JSON spec to a temporary file outside the target repository (for example `/tmp/token-lab-spec.json`). Keep prompt, `baseRef`, model, effort, and verification identical except for the variable under test.
 
-- Use an objective `verifyCmd` whenever testing correctness. Default `verifyRetries` is `3` when `verifyCmd` is set; explicitly set `"verifyRetries": 0` for single-attempt benchmarks.
+- Use an objective `verifyCmd` when testing correctness. Keep `verifyRetries` at 3 unless the user requests otherwise. Before starting, check the saved limit with `token-lab status <id> --json`. Warn if zero: agents cannot fix failed checks. `repeats` controls independent runs, not repairs.
 - Avoid extra judge or arena calls unless requested.
 - Use Copilot (`"agent": "copilot"`) for instruction and skill overlays. Check `dirtyFiles` first. Vary `"instructions": "working-tree"` for uncommitted instruction edits and `"skills": { "useWorkingTree": true }` for uncommitted skill edits. Working-tree overlays only apply config/skill files, not uncommitted source or test edits.
 
@@ -42,7 +42,7 @@ Example spec (replace `baseRef`, `prompt`, `verifyCmd`, and `MODEL` with real va
   "baseRef": "<baseSha from inspect>",
   "prompt": "Fix the failing date parser test without modifying tests.",
   "verifyCmd": "node --test test/dates.test.mjs",
-  "verifyRetries": 0,
+  "verifyRetries": 3,
   "repeats": 3,
   "variants": [
     { "label": "HEAD", "model": "MODEL", "instructions": "project", "isBaseline": true },

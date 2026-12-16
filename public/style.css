@@ -2660,9 +2660,22 @@ body.is-marquee-selecting * {
   background: rgba(243, 154, 133, 0.14);
   color: var(--coral);
 }
+.exp-card-meta > span:first-child {
+  overflow-wrap: anywhere;
+}
+.exp-card-meta > .pill-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .pill-badge.running {
+  display: inline-flex;
+  align-items: center;
   background: rgba(143, 232, 173, 0.16);
   color: var(--accent);
+}
+.pill-badge.done {
+  background: color-mix(in srgb, var(--muted) 16%, transparent);
+  color: var(--muted);
 }
 
 tr.exp-variant-row {
@@ -2676,6 +2689,30 @@ tr.session-row.is-scatter-linked {
 tr.exp-variant-row.is-scatter-linked td:first-child,
 tr.session-row.is-scatter-linked td:first-child {
   box-shadow: inset 2.5px 0 0 var(--variant-color, var(--accent));
+}
+[data-toggle-runs] {
+  margin-right: 8px;
+}
+[data-toggle-runs]::before {
+  content: '▸ ';
+}
+[data-toggle-runs][aria-expanded='true']::before {
+  content: '▾ ';
+}
+#variant-matrix {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+#variant-matrix thead {
+  position: relative;
+  z-index: 1;
+  background: var(--panel);
+}
+#variant-matrix .sorted {
+  background-color: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.variant-runs {
+  background: var(--bg);
 }
 .variant-id-cell {
   display: inline-flex;
@@ -3474,106 +3511,24 @@ button.scatter-dot.is-highlighted {
   width: 100%;
 }
 
-/* Live Multi-Agent Strip & Agent X-Ray Drawer */
+/* Experiment progress & Agent X-Ray Drawer */
 .live-strip-wrap {
   border: 1px solid rgba(143, 232, 173, 0.35);
   background: rgba(143, 232, 173, 0.05);
   border-radius: 10px;
-  padding: 12px 14px;
+  padding: 10px 14px;
   margin-bottom: 14px;
-}
-.live-strip-head {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   flex-wrap: wrap;
-  margin-bottom: 10px;
   font-size: 12.5px;
 }
-.live-agent-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-  gap: 10px;
-}
-.live-agent-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text);
-  cursor: pointer;
-  transition:
-    border-color 0.15s ease,
-    background 0.15s ease,
-    transform 0.12s ease;
-}
-.live-agent-card:hover {
-  border-color: var(--accent);
-  background: rgba(143, 232, 173, 0.06);
-}
-.live-agent-card.is-running {
-  border-color: rgba(143, 232, 173, 0.45);
-}
-.live-agent-card.is-inspecting {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px rgba(143, 232, 173, 0.35);
-}
-.live-agent-card.is-queued {
-  opacity: 0.78;
-}
-.live-agent-card.is-failed,
-.live-agent-card.is-timeout {
-  border-color: rgba(243, 154, 133, 0.45);
-}
-.live-agent-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-.live-agent-name {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: 12.5px;
-}
-.live-agent-name strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.live-agent-stats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--muted);
-}
-.live-agent-tail {
-  font: 400 11.5px/1.35 var(--font-mono);
-  color: var(--text);
-  opacity: 0.88;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.live-agent-foot {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  margin-top: 2px;
-}
-.xray-cta {
-  color: var(--accent);
-  font: 600 11px/1 var(--font-mono);
+.live-strip-wrap progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+  color-scheme: dark;
 }
 
 .pulse-dot {

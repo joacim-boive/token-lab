@@ -52,6 +52,7 @@ import { parseCopilot, walk } from '../collector.mjs';
 import { buildComboEntries, renderComboHtml, resolveComboDisplay } from '../public/combo.js';
 import {
   isNearBottom,
+  renderExperimentProgress,
   resolveActivityScroll,
   shouldRefreshRunDrawer
 } from '../public/experiments.js';
@@ -1227,6 +1228,18 @@ test('server emits bootId on ready and broadcasts SSE reload on public asset edi
   }
 });
 
+test('experiment progress counts failed runs as finished, not queued', () => {
+  const summary = computeExperimentSummary({}, [
+    { variant_id: 'a', status: 'done' },
+    { variant_id: 'b', status: 'failed' },
+    { variant_id: 'a', status: 'running' },
+    { variant_id: 'a', status: 'queued' }
+  ]);
+  const html = renderExperimentProgress(summary);
+  assert.match(html, /2\/4 finished \(50%\).*1 active.*1 queued.*1 failed/);
+  assert.match(html, /<progress .*value="2" max="4"/);
+});
+
 test('computeExperimentSummary aggregates speed, tokens/success, RTK savings and quality deltas', () => {
   const experiment = {
     id: 'exp-1',
@@ -1319,6 +1332,13 @@ test('computeExperimentSummary aggregates speed, tokens/success, RTK savings and
   assert.equal(sum.completedRuns, 4);
 
   const [base, rtk, failVar] = sum.variants;
+  const repeated = computeExperimentSummary(experiment, [
+    ...runs,
+    { ...runs[3], id: 'r5', repeat_index: 2, duration_ms: 900000, total_tokens: 900000 }
+  ]);
+  assert.equal(repeated.variants.length, 3);
+  assert.equal(repeated.variants[2].medianDurationMs, 25000);
+  assert.equal(repeated.variants[2].medianTokens, 30000);
   assert.equal(base.tokensPerSuccess, 100000);
   assert.equal(rtk.tokensPerSuccess, 60000);
   assert.equal(Math.round(rtk.deltaTokensPerSuccessPct), -40);

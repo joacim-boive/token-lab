@@ -13,6 +13,8 @@ The process prints a localhost URL. It binds 127.0.0.1:4317, or the next free po
 
 ## Automated A/B Experiments (`Experiments` tab & `bench.mjs`)
 
+During execution, a progress bar summarizes all runs. **Variant & Settings** shows running, queued and failed counts per configuration. Expand a row to compare individual runs and open X-Ray for a specific run. Run metrics line up with their summary columns, and the header stays visible until you scroll past the table.
+
 Run the same coding prompt across multiple configurations (`copilot` CLI by default — switching models via `--model`, reasoning effort, RTK `off`/`on`/`ultra`, custom instructions, and MCP `off`/`default`, plus an **Advanced: CLI harness** option and **Harnesses (CLI)** preset to compare `copilot`/`claude`/`codex`) in isolated detached `git worktree`s pinned to one commit SHA:
 
 - **Web UI**: Open **Experiments** → click **Replay PR / Branch** to select an existing Azure DevOps (`az`), GitHub (`gh`), or local `git` branch/PR, recreate it with 1+ models from the base commit, either pre-load the PR's failing test files (TDD mode, restored before verification) or overlay them after the run for blind acceptance testing against your configurable test command (e.g. `pnpm pw:wm`, remembered per repo), and run a blind 2-model **Adversarial Review & Battle** resolved by a Final Judge in an interactive report (with Blind Mode toggle, side-by-side diffs/logs, and standalone HTML export). Or click **+ New A/B Experiment** for custom prompts/presets (e.g. _RTK Off / On / Ultra_, _Model A vs B_, _Effort Low vs High_). Live progress streams over SSE; click any run to inspect its `git diff`, verify log, judge breakdown, and add manual `1–5` ratings.

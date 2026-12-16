@@ -104,6 +104,8 @@ test('agent CLI inspects, previews and compares HEAD vs local instructions from 
   assert.equal(ctx.baseSha, await resolveBaseCommit(repo));
   assert.equal(ctx.dirtyFiles[0].relPath, 'AGENTS.md');
   const spec = (await cli('schema')).examples[0];
+  assert.equal(spec.verifyRetries, 3);
+  spec.verifyRetries = 0;
   const file = path.join(tmp, 'spec.json');
   spec.verifyCmd = 'node check.mjs';
   await writeFile(file, JSON.stringify({ ...spec, repeats: 11 }));
@@ -114,6 +116,7 @@ test('agent CLI inspects, previews and compares HEAD vs local instructions from 
   await writeFile(file, JSON.stringify(spec));
   const plan = await cli('validate', file);
   assert.equal(plan.maxAgentAttempts, 2);
+  assert.match(plan.warnings.join(' '), /Verification retries disabled/);
   assert.deepEqual(await cli('run', file, '--dry-run'), plan);
   assert.deepEqual(await cli('list'), []);
   const result = await cli('run', file);
@@ -145,7 +148,10 @@ test('CLI cancellation reaches a runner in another process via the shared databa
   const spec = normalizeExperimentSpec({ name: 'Stop', repo, prompt: 'Wait', variants: [{}] });
   const exp = createExperimentRecord(db, spec, await resolveBaseCommit(repo));
   const started = Promise.withResolvers();
+  const release = t.mock.fn();
+  const keepAwake = t.mock.fn(() => release);
   const runner = createExperimentRunner(db, {
+    keepAwake,
     bins: { copilot: bin },
     emit: (ev) => {
       if (ev.kind === 'run_started') started.resolve();
@@ -158,6 +164,8 @@ test('CLI cancellation reaches a runner in another process via the shared databa
   });
   const done = runner.enqueue(exp.id);
   await Promise.race([started.promise, done]);
+  assert.equal(keepAwake.mock.callCount(), 1);
+  assert.equal(release.mock.callCount(), 0);
   const { stdout } = await execFileAsync(
     process.execPath,
     ['bench.mjs', 'cancel', exp.id, '--json'],
@@ -168,6 +176,7 @@ test('CLI cancellation reaches a runner in another process via the shared databa
   );
   assert.equal(JSON.parse(stdout).cancelRequested, true);
   await done;
+  assert.equal(release.mock.callCount(), 1);
   assert.equal(getExperiment(db, exp.id).status, 'cancelled');
   assert.equal(appendRepeatRound(db, exp.id).cancel_requested, 0);
 });
@@ -774,7 +783,7 @@ test('cancellation aborts active process group, cancels queued runs and removes 
   }
 });
 
-test('preflight fails fast on missing binary and schedule rotates across repeats', async () => {
+test('preflight fails fast on missing binary and schedule groups repeats by variant', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-preflight-test-'));
   const db = new DatabaseSync(path.join(tmp, 'test.sqlite'));
   initExperimentSchema(db);
@@ -791,10 +800,10 @@ test('preflight fails fast on missing binary and schedule rotates across repeats
         { id: 'b', label: 'B', agent: 'codex' }
       ]
     });
-    const schedule = buildRunSchedule(spec.variants, 2);
+    const schedule = buildRunSchedule(spec.variants, 3);
     assert.deepEqual(
       schedule.map((x) => `${x.repeatIndex}:${x.variant.id}`),
-      ['0:a', '0:b', '1:b', '1:a']
+      ['0:a', '1:a', '2:a', '0:b', '1:b', '2:b']
     );
 
     const exp = createExperimentRecord(db, spec, await resolveBaseCommit(repo));
@@ -4080,13 +4089,11 @@ test('graphify variant stages graphify-out and instructions then restores cleanl
       await readFile(path.join(wtDir, 'graphify-out', 'graph.json'), 'utf8'),
       '{"nodes":[],"edges":[]}'
     );
-    assert.ok(applied.customInstrDir);
-    const instrText = await readFile(
-      path.join(applied.customInstrDir, '.github', 'instructions', 'graphify.instructions.md'),
-      'utf8'
-    );
-    assert.match(instrText, /applyTo: '\*\*'/);
+    const instrText = await readFile(path.join(wtDir, 'AGENTS.md'), 'utf8');
     assert.match(instrText, /graphify query/);
+    // Staged AGENTS.md edit should be invisible to git diff/status during the run
+    const { stdout: midDiff } = await execFileAsync('git', ['-C', wtDir, 'diff', '--name-only']);
+    assert.equal(midDiff.trim(), '');
 
     // Claude receives Graphify instructions via --append-system-prompt
     const claudeInv = await buildAgentInvocation(

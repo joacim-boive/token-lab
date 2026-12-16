@@ -105,6 +105,7 @@ function statusDetail(exp) {
     finishedAt: exp.finished_at || null,
     setupCmd: exp.setup_cmd || '',
     verifyCmd: exp.verify_cmd || '',
+    verifyRetries: exp.verify_retries,
     passedRuns,
     failedVerifyRuns,
     erroredRuns,
@@ -144,6 +145,7 @@ function formatRunDebug(
     credits: run.credits ?? null,
     setupCmd: exp?.setup_cmd || '',
     verifyCmd: exp?.verify_cmd || '',
+    verifyRetries: exp?.verify_retries,
     verifyExitCode: run.verify_exit_code ?? null,
     verifyAttempts: run.verify_attempts || 0,
     verifyDurationMs: run.verify_duration_ms ?? null,
@@ -277,11 +279,16 @@ async function loadValidatedSpec(file) {
 
 const PARALLEL_CONCURRENCY_WARNING =
   'Parallel agents (concurrency > 1) can trigger API rate limits, upstream stalls, and noisier timing.';
+const NO_RETRIES_WARNING =
+  'Verification retries disabled. Agents get no chance to fix failed checks.';
 
 function buildPlan(spec, baseSha, ctx) {
   const scheduledRuns = spec.variants.length * spec.repeats;
   const retries = spec.verifyCmd ? spec.verifyRetries : 0;
   const warnings = spec.concurrency > 1 ? [PARALLEL_CONCURRENCY_WARNING] : [];
+  if (spec.verifyCmd && retries === 0) {
+    warnings.push(NO_RETRIES_WARNING);
+  }
   return {
     valid: true,
     name: spec.name,
@@ -297,18 +304,27 @@ function buildPlan(spec, baseSha, ctx) {
     arena: spec.arena,
     setupCmd: spec.setupCmd,
     verifyCmd: spec.verifyCmd,
+    verifyRetries: spec.verifyRetries,
     dirtyFiles: ctx?.dirtyFiles || [],
     ...(warnings.length ? { warnings } : {})
   };
 }
 
 async function executeExperiment(db, exp) {
-  if (json) console.error(JSON.stringify({ experimentId: exp.id }));
+  const disabled = exp.verify_cmd && exp.verify_retries === 0;
+  if (json)
+    console.error(
+      JSON.stringify({
+        experimentId: exp.id,
+        ...(disabled ? { warnings: [NO_RETRIES_WARNING] } : {})
+      })
+    );
   else {
     console.log(
       `Running experiment ${exp.id}: "${exp.name}" (${exp.runs.length} runs @ ${exp.base_sha.slice(0, 8)})`
     );
     if ((exp.concurrency || 1) > 1) console.warn(`Warning: ${PARALLEL_CONCURRENCY_WARNING}`);
+    if (disabled) console.warn(`Warning: ${NO_RETRIES_WARNING}`);
   }
 
   const runner = createExperimentRunner(db, {
