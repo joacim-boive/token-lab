@@ -39,8 +39,13 @@ import {
   DEFAULT_PERIOD,
   VALID_TABS,
   SELECTION_STORAGE_KEY,
+  TABLE_SORTS_STORAGE_KEY,
   readSelections,
-  writeSelections
+  writeSelections,
+  readTableSorts,
+  writeTableSorts,
+  toggleTableSort,
+  sumEvents
 } from '../public/analytics.js';
 import { createApp } from '../server.mjs';
 import { parseCopilot, walk } from '../collector.mjs';
@@ -1817,7 +1822,7 @@ test('shouldRefreshRunDrawer skips full rebuild when unrelated agent runs update
     human_notes: ''
   };
 
-  // Unchanged completed run only patches switcher pills when sibling agent updates
+  // Unchanged completed run skips rebuild when sibling agent updates
   assert.equal(
     shouldRefreshRunDrawer({
       wasRendered: true,
@@ -1827,7 +1832,7 @@ test('shouldRefreshRunDrawer skips full rebuild when unrelated agent runs update
       cached: completed,
       summaryRun: { ...completed }
     }),
-    'switcher'
+    'none'
   );
 
   // Already-rendered live run with snapshot also skips full rebuild on sibling update
@@ -1840,7 +1845,7 @@ test('shouldRefreshRunDrawer skips full rebuild when unrelated agent runs update
       cached: null,
       summaryRun: { status: 'running' }
     }),
-    'switcher'
+    'none'
   );
 
   // Completed run with invalidated cache or changed judge/rating reloads in background
@@ -2163,4 +2168,207 @@ test('analyzeRunTrace computes tool metrics, categories, activation, and separat
   assert.ok(localEntry);
   assert.ok(localEntry.settingsTags.some((t) => t.startsWith('skills:')));
   assert.ok(localEntry.settingsTags.some((t) => t.startsWith('mcp:')));
+});
+
+test('credits aggregate across events, branches, experiments, and highscores with null-safe sorting', () => {
+  // sumEvents returns null when no event reports credits, and exact sum when reported
+  assert.equal(sumEvents([{ model: 'gpt-5', input: 1000, output: 200 }]).credits, null);
+  assert.equal(
+    sumEvents([
+      { model: 'claude-sonnet-5.5', input: 1000, output: 200, credits: 1.5 },
+      { model: 'claude-sonnet-5.5', input: 1000, output: 200, credits: 2.25 }
+    ]).credits,
+    3.75
+  );
+
+  // Branches aggregate credits & creditsPerSession
+  const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const sel = selectData(
+    [
+      {
+        id: 's1',
+        provider: 'copilot',
+        project: '/repo/a',
+        branch: 'feat/credits',
+        started: now - 1000,
+        turns: 2,
+        events: [
+          {
+            time: now - 500,
+            model: 'claude-sonnet-5.5',
+            input: 10000,
+            cached: 0,
+            output: 500,
+            credits: 4.5
+          }
+        ]
+      },
+      {
+        id: 's2',
+        provider: 'codex',
+        project: '/repo/a',
+        branch: 'feat/no-credits',
+        started: now - 2000,
+        turns: 1,
+        events: [{ time: now - 1500, model: 'gpt-5.3-codex', input: 10000, cached: 0, output: 500 }]
+      }
+    ],
+    { period: '0' },
+    now
+  );
+  const br = computeBranchCosts(sel.sessions);
+  const withCr = br.items.find((b) => b.branch === 'feat/credits');
+  const withoutCr = br.items.find((b) => b.branch === 'feat/no-credits');
+  assert.equal(withCr.credits, 4.5);
+  assert.equal(withCr.creditsPerSession, 4.5);
+  assert.equal(withoutCr.credits, null);
+  assert.equal(br.totalCredits, 4.5);
+
+  // Experiment summary & Highscores compute credits/pass and sort nulls last
+  const exps = [
+    {
+      id: 'exp-cr',
+      mode: 'ab',
+      repo: '/repo/a',
+      verify_cmd: 'pnpm test',
+      variants: [
+        {
+          id: 'v1',
+          label: 'Sonnet',
+          isBaseline: true,
+          agent: 'copilot',
+          model: 'claude-sonnet-5.5'
+        },
+        {
+          id: 'v2',
+          label: 'Haiku',
+          isBaseline: false,
+          agent: 'copilot',
+          model: 'claude-haiku-5.5'
+        },
+        { id: 'v3', label: 'Codex', isBaseline: false, agent: 'codex', model: 'gpt-5.3-codex' }
+      ],
+      runs: [
+        {
+          id: 'r1',
+          variant_id: 'v1',
+          variant_label: 'Sonnet',
+          status: 'done',
+          verify_exit_code: 0,
+          duration_ms: 10000,
+          total_tokens: 20000,
+          est_cost_usd: 0.2,
+          credits: 12,
+          config: { agent: 'copilot', model: 'claude-sonnet-5.5' }
+        },
+        {
+          id: 'r2',
+          variant_id: 'v2',
+          variant_label: 'Haiku',
+          status: 'done',
+          verify_exit_code: 0,
+          duration_ms: 8000,
+          total_tokens: 15000,
+          est_cost_usd: 0.05,
+          credits: 2.5,
+          config: { agent: 'copilot', model: 'claude-haiku-5.5' }
+        },
+        {
+          id: 'r3',
+          variant_id: 'v3',
+          variant_label: 'Codex',
+          status: 'done',
+          verify_exit_code: 0,
+          duration_ms: 9000,
+          total_tokens: 18000,
+          est_cost_usd: 0.1,
+          credits: null,
+          config: { agent: 'codex', model: 'gpt-5.3-codex' }
+        }
+      ]
+    }
+  ];
+  const sum = computeExperimentSummary(exps[0], exps[0].runs);
+  assert.equal(sum.variants.find((v) => v.variantId === 'v2').medianCredits, 2.5);
+  assert.equal(sum.variants.find((v) => v.variantId === 'v3').medianCredits, null);
+
+  const asc = computeExperimentHighscores(exps, { sort: { key: 'credits', dir: 1 } });
+  assert.deepEqual(
+    asc.entries.map((e) => e.model),
+    ['claude-haiku-5.5', 'claude-sonnet-5.5', 'gpt-5.3-codex']
+  );
+  const desc = computeExperimentHighscores(exps, { sort: { key: 'credits', dir: -1 } });
+  assert.deepEqual(
+    desc.entries.map((e) => e.model),
+    ['claude-sonnet-5.5', 'claude-haiku-5.5', 'gpt-5.3-codex']
+  );
+});
+
+test('table sort settings toggle, validate, and persist via storage', () => {
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v))
+  };
+
+  const defaults = readTableSorts(storage);
+  assert.deepEqual(defaults.sessions, { key: 'started', dir: -1 });
+  assert.deepEqual(defaults.highscores, { key: 'score', dir: -1 });
+  assert.deepEqual(defaults.expVariants, { key: 'order', dir: 1 });
+
+  // First click on credits in sessions -> desc; second click -> asc
+  let next = toggleTableSort(defaults, 'sessions', 'credits');
+  assert.deepEqual(next.sessions, { key: 'credits', dir: -1 });
+  next = toggleTableSort(next, 'sessions', 'credits');
+  assert.deepEqual(next.sessions, { key: 'credits', dir: 1 });
+
+  // First click on credits in highscores -> asc (lower credits/pass is better)
+  next = toggleTableSort(next, 'highscores', 'credits');
+  assert.deepEqual(next.highscores, { key: 'credits', dir: 1 });
+
+  // Persist and restore cleanly
+  writeTableSorts(storage, next);
+  assert.ok(mem.has(TABLE_SORTS_STORAGE_KEY));
+  const restored = readTableSorts(storage);
+  assert.deepEqual(restored.sessions, { key: 'credits', dir: 1 });
+  assert.deepEqual(restored.highscores, { key: 'credits', dir: 1 });
+
+  // Invalid stored keys/directions fall back to defaults
+  storage.setItem(
+    TABLE_SORTS_STORAGE_KEY,
+    JSON.stringify({ sessions: { key: 'nonexistent', dir: 99 }, branches: 'bad' })
+  );
+  const sanitized = readTableSorts(storage);
+  assert.deepEqual(sanitized.sessions, { key: 'started', dir: -1 });
+  assert.deepEqual(sanitized.branches, { key: 'cost', dir: -1 });
+});
+
+test('analyzeRunTrace computes maxTurnGapMs and stallCount while ignoring setup/verify phases', () => {
+  const trace = [
+    { kind: 'phase', tool: 'setup', elapsedMs: 1000 },
+    { kind: 'phase', tool: 'agent', elapsedMs: 90_000 },
+    {
+      kind: 'tool_call',
+      tool: 'view',
+      summary: 'a.ts',
+      status: 'ok',
+      elapsedMs: 95_000,
+      durationMs: 2_000
+    },
+    {
+      kind: 'tool_call',
+      tool: 'view',
+      summary: 'b.ts',
+      status: 'error',
+      elapsedMs: 290_000,
+      durationMs: 100
+    },
+    { kind: 'phase', tool: 'verify', elapsedMs: 400_000 },
+    { kind: 'phase', tool: 'agent', elapsedMs: 405_000 },
+    { kind: 'message', tool: '', summary: 'retry', status: 'ok', elapsedMs: 470_000 }
+  ];
+  const m = analyzeRunTrace(trace, {});
+  // Gap 1: 95s - 90s = 5s; Gap 2: 290s - (95s + 2s) = 193s (stall); Gap 3: 470s - 405s = 65s (stall)
+  assert.equal(m.maxTurnGapMs, 193_000);
+  assert.equal(m.stallCount, 2);
 });

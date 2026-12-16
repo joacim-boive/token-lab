@@ -16,6 +16,7 @@ import {
   createExperimentRecord,
   createExperimentRunner,
   detectCapabilities,
+  extractCopilotLogDiagnostics,
   extractTelemetryFromLines,
   getExperiment,
   getExperimentRun,
@@ -30,7 +31,9 @@ import {
   rateExperimentRun,
   resolveBaseCommit,
   restoreHarnessFiles,
-  runReadOnlyPrompt
+  runPool,
+  runReadOnlyPrompt,
+  spawnManaged
 } from '../runner.mjs';
 import { extractJsonObject } from '../arena.mjs';
 import { createApp } from '../server.mjs';
@@ -1950,6 +1953,12 @@ test('live X-Ray endpoint serves active tool calls, live files & diff (excluding
     const listData = await (await fetch(`${base}/api/experiments`)).json();
     assert.ok(listData.liveRuns.some((r) => r.runId === runId));
 
+    const activity = await (
+      await fetch(`${base}/api/experiments/runs/${runId}/live?diff=0`)
+    ).json();
+    assert.ok(activity.events.some((e) => e.kind === 'tool_call' && e.tool === 'edit'));
+    assert.equal(activity.diff.patch, '');
+
     // /api/experiments/runs/:id/live returns live trace + changed files + diff excluding harness
     const liveRes = await fetch(`${base}/api/experiments/runs/${runId}/live`);
     assert.equal(liveRes.status, 200);
@@ -2776,7 +2785,7 @@ test('copilot live tokens and per-model cost stream incrementally from session-s
     appendFileSync(evFile, JSON.stringify({
       type: 'session.usage_record',
       timestamp: '2026-12-10T16:00:01.000Z',
-      data: { usage: { model: 'claude-sonnet-5.5', inputTokens: 100000, cacheReadTokens: 80000, outputTokens: 2000, reasoningTokens: 0 } }
+      data: { usage: { model: 'claude-sonnet-5.5', inputTokens: 100000, cacheReadTokens: 80000, outputTokens: 2000, reasoningTokens: 0, copilotUsage: { totalNanoAiu: 3250000000 } } }
     }) + '\\n');
     console.log(JSON.stringify({ type: 'assistant.turn_end', data: { turnId: '0' } }));
     writeFileSync(${JSON.stringify(step1Ready)}, '1');
@@ -2788,7 +2797,7 @@ test('copilot live tokens and per-model cost stream incrementally from session-s
         appendFileSync(evFile, JSON.stringify({
           type: 'session.usage_record',
           timestamp: '2026-12-10T16:00:05.000Z',
-          data: { usage: { model: 'gpt-6.1-sol', inputTokens: 50000, cacheReadTokens: 40000, outputTokens: 1000, reasoningTokens: 0 } }
+          data: { usage: { model: 'gpt-6.1-sol', inputTokens: 50000, cacheReadTokens: 40000, outputTokens: 1000, reasoningTokens: 0, copilotUsage: { totalNanoAiu: 1750000000 } } }
         }) + '\\n');
         console.log(JSON.stringify({ type: 'assistant.turn_end', data: { turnId: '1' } }));
         writeFileSync(${JSON.stringify(step2Ready)}, '2');
@@ -2833,6 +2842,10 @@ test('copilot live tokens and per-model cost stream incrementally from session-s
       Math.abs(live1.counters.estCostUsd - 0.114) < 1e-6,
       `turn 1 cost=${live1.counters.estCostUsd}`
     );
+    assert.ok(
+      Math.abs(live1.counters.credits - 3.25) < 1e-6,
+      `turn 1 credits=${live1.counters.credits}`
+    );
 
     // Wait for debounced SSE flush and verify run_activity carries live tokens & cost
     await new Promise((r) => setTimeout(r, 380));
@@ -2859,10 +2872,19 @@ test('copilot live tokens and per-model cost stream incrementally from session-s
       Math.abs(live2.counters.estCostUsd - 0.159) < 1e-6,
       `turn 2 cost=${live2.counters.estCostUsd}`
     );
+    assert.ok(
+      Math.abs(live2.counters.credits - 5.0) < 1e-6,
+      `turn 2 credits=${live2.counters.credits}`
+    );
 
     await writeFile(releaseFile, 'done', 'utf8');
     await runPromise;
     await runner.waitForIdle();
+    const savedExp = getExperiment(db, exp.id);
+    assert.ok(
+      Math.abs(savedExp.runs[0].credits - 5.0) < 1e-6,
+      `persisted run credits=${savedExp.runs[0].credits}`
+    );
 
     const finalRun = getExperimentRun(db, runId);
     assert.equal(finalRun.total_tokens, 153000);
@@ -3716,6 +3738,303 @@ test('captureWorktreeDiff restores untracked files out of index before verifyCmd
     assert.match(run.diff_patch, /\[id\]\.md/);
   } finally {
     db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('per-variant baseRef isolates commits and instructions="none" + skills="none" strips files on disk then restores cleanly', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-variant-baseref-'));
+  const repo = await initTempRepo(tmp);
+  const db = new DatabaseSync(path.join(tmp, 'lab.sqlite'));
+  initExperimentSchema(db);
+  try {
+    // Commit 1 (pre-opt): nested AGENTS.md + README.md + skill, no helper tool
+    await mkdir(path.join(repo, 'apps', 'web'), { recursive: true });
+    await mkdir(path.join(repo, 'apps', 'web', '.agents', 'skills', 'demo'), { recursive: true });
+    await writeFile(path.join(repo, 'apps', 'web', 'AGENTS.md'), '# Web rules\n');
+    await writeFile(path.join(repo, 'apps', 'web', 'README.md'), '# Web readme\n');
+    await writeFile(
+      path.join(repo, 'apps', 'web', '.agents', 'skills', 'demo', 'SKILL.md'),
+      '# Skill\n'
+    );
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, 'commit', '-m', 'pre-opt']);
+    const preSha = await resolveBaseCommit(repo, 'HEAD');
+
+    // Commit 2 (after-opt): root AGENTS.md + helper CLI
+    await writeFile(path.join(repo, 'AGENTS.md'), '# Root rules\n');
+    await mkdir(path.join(repo, 'bin'), { recursive: true });
+    await writeFile(path.join(repo, 'bin', 'helper.js'), 'console.log("ok");\n');
+    await execFileAsync('git', ['-C', repo, 'add', '.']);
+    await execFileAsync('git', ['-C', repo, 'commit', '-m', 'after-opt']);
+    const afterSha = await resolveBaseCommit(repo, 'HEAD');
+
+    const fakeCopilot = await writeStub(
+      tmp,
+      'inspect-copilot',
+      `
+      import { existsSync, writeFileSync } from 'node:fs';
+      import { execFileSync } from 'node:child_process';
+      import path from 'node:path';
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      const cwd = process.cwd();
+      const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+      const status = execFileSync('git', ['status', '--porcelain'], { cwd, encoding: 'utf8' }).trim();
+      const seen = {
+        head,
+        status,
+        hasRootAgents: existsSync(path.join(cwd, 'AGENTS.md')),
+        hasNestedAgents: existsSync(path.join(cwd, 'apps/web/AGENTS.md')),
+        hasReadme: existsSync(path.join(cwd, 'apps/web/README.md')),
+        hasSkill: existsSync(path.join(cwd, 'apps/web/.agents/skills/demo/SKILL.md')),
+        hasHelper: existsSync(path.join(cwd, 'bin/helper.js'))
+      };
+      writeFileSync(path.join(cwd, 'OUT.json'), JSON.stringify(seen));
+      process.exit(0);
+      `
+    );
+
+    const runner = createExperimentRunner(db, {
+      bins: { copilot: fakeCopilot, claude: '/nonexistent/x', codex: '/nonexistent/y' },
+      killGraceMs: 100
+    });
+
+    const spec = normalizeExperimentSpec({
+      name: 'Zero-leak 3-variant test',
+      repo,
+      baseRef: preSha,
+      prompt: 'Inspect worktree',
+      verifyCmd:
+        'git diff HEAD --quiet -- :!OUT.json && test -f apps/web/AGENTS.md && test -f apps/web/README.md',
+      verifyRetries: 0,
+      variants: [
+        {
+          id: 'v-blank',
+          label: 'Blank',
+          baseRef: preSha,
+          agent: 'copilot',
+          model: 'm-1',
+          instructions: 'none',
+          skills: { mode: 'none' },
+          isBaseline: true
+        },
+        {
+          id: 'v-pre',
+          label: 'Pre-opt',
+          baseRef: preSha,
+          agent: 'copilot',
+          model: 'm-1',
+          instructions: 'project',
+          skills: { mode: 'default' }
+        },
+        {
+          id: 'v-after',
+          label: 'After-opt',
+          baseRef: afterSha,
+          agent: 'copilot',
+          model: 'm-1',
+          instructions: 'project',
+          skills: { mode: 'default' }
+        }
+      ]
+    });
+    const exp = createExperimentRecord(db, spec, preSha);
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+
+    const done = getExperiment(db, exp.id);
+    const parseOut = (vid) => {
+      const r = getExperimentRun(db, done.runs.find((x) => x.variant_id === vid).id);
+      assert.equal(r.verify_exit_code, 0, `${vid} verify failed: ${r.verify_output}`);
+      assert.equal(r.diff_files, 1, `${vid} should only have OUT.json in diff`);
+      const line = r.diff_patch
+        .split('\n')
+        .find((l) => l.startsWith('+{'))
+        .slice(1);
+      return { run: r, seen: JSON.parse(line) };
+    };
+
+    const blank = parseOut('v-blank');
+    assert.equal(blank.seen.head, preSha);
+    assert.equal(blank.seen.status, '', 'stripped files must not appear deleted in git status');
+    assert.equal(blank.seen.hasRootAgents, false);
+    assert.equal(blank.seen.hasNestedAgents, false);
+    assert.equal(blank.seen.hasReadme, false);
+    assert.equal(blank.seen.hasSkill, false);
+    assert.equal(blank.seen.hasHelper, false);
+
+    const pre = parseOut('v-pre');
+    assert.equal(pre.seen.head, preSha);
+    assert.equal(pre.seen.hasRootAgents, false);
+    assert.equal(pre.seen.hasNestedAgents, true);
+    assert.equal(pre.seen.hasReadme, true);
+    assert.equal(pre.seen.hasSkill, true);
+    assert.equal(pre.seen.hasHelper, false);
+
+    const after = parseOut('v-after');
+    assert.equal(after.seen.head, afterSha);
+    assert.equal(after.seen.hasRootAgents, true);
+    assert.equal(after.seen.hasNestedAgents, true);
+    assert.equal(after.seen.hasHelper, true);
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runPool serializes same-key items while overlapping distinct keys', async () => {
+  const items = [
+    { id: 'n1', model: 'neon' },
+    { id: 'n2', model: 'neon' },
+    { id: 'a1', model: 'astra' },
+    { id: 's1', model: 'sol' }
+  ];
+  const activeByModel = new Map();
+  let maxNeonActive = 0;
+  let maxTotalActive = 0;
+  let totalActive = 0;
+
+  await runPool(
+    items,
+    3,
+    async (item) => {
+      totalActive++;
+      maxTotalActive = Math.max(maxTotalActive, totalActive);
+      const cur = (activeByModel.get(item.model) || 0) + 1;
+      activeByModel.set(item.model, cur);
+      if (item.model === 'neon') maxNeonActive = Math.max(maxNeonActive, cur);
+      await new Promise((r) => setTimeout(r, 80));
+      activeByModel.set(item.model, activeByModel.get(item.model) - 1);
+      totalActive--;
+    },
+    { keyOf: (item) => item.model }
+  );
+
+  assert.equal(maxNeonActive, 1, 'same-model runs must not overlap');
+  assert.equal(maxTotalActive, 3, 'distinct models should still fill concurrency pool');
+});
+
+test('spawnManaged idleTimeoutMs aborts wedged stream and resets on output', async () => {
+  // Silent process gets killed by idle watchdog before overall timeoutMs
+  const wedged = await spawnManaged(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+    timeoutMs: 5000,
+    idleTimeoutMs: 120,
+    killGraceMs: 50
+  });
+  assert.equal(wedged.idleTimedOut, true);
+  assert.equal(wedged.timedOut, true);
+
+  // Process emitting periodic chunks survives longer than idleTimeoutMs
+  const active = await spawnManaged(
+    process.execPath,
+    [
+      '-e',
+      'let n = 0; const t = setInterval(() => { console.log("tick", ++n); if (n >= 4) { clearInterval(t); } }, 60);'
+    ],
+    {
+      timeoutMs: 5000,
+      idleTimeoutMs: 180,
+      killGraceMs: 50
+    }
+  );
+  assert.equal(active.idleTimedOut, false);
+  assert.equal(active.timedOut, false);
+  assert.equal(active.exitCode, 0);
+});
+
+test('extractCopilotLogDiagnostics captures retry/rate-limit lines and filters startup noise', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-cplog-'));
+  try {
+    const logsDir = path.join(tmp, 'logs');
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(
+      path.join(logsDir, 'process-1.log'),
+      [
+        '2026-12-16T06:34:00.000Z [WARNING] [rust:rt_auth_org_policy] forceLoginOrgs: ad-hoc TLS',
+        '2026-12-16T06:34:01.000Z [INFO] [rust:rt_managed_settings_ingest] confirmed no policy',
+        '2026-12-16T06:34:46.100Z [WARNING] [rust:http] request failed with status 429 Too Many Requests, retrying in 60s',
+        '2026-12-16T06:35:46.200Z [ERROR] [rust:stream] upstream timeout while reading SSE chunk'
+      ].join('\n')
+    );
+
+    const diag = await extractCopilotLogDiagnostics(tmp);
+    assert.ok(diag);
+    assert.equal(diag.matchedCount, 2);
+    assert.equal(diag.lines.length, 2);
+    assert.match(diag.lines[0], /429/);
+    assert.match(diag.lines[1], /upstream timeout/);
+
+    // Clean log with only startup noise returns null unless includeTailOnEmpty is set
+    await writeFile(
+      path.join(logsDir, 'process-1.log'),
+      '2026-12-16T06:34:00.000Z [INFO] [rust:rt_managed_settings_ingest] ok\n'
+    );
+    assert.equal(await extractCopilotLogDiagnostics(tmp), null);
+    const tail = await extractCopilotLogDiagnostics(tmp, { includeTailOnEmpty: true });
+    assert.ok(tail);
+    assert.equal(tail.matchedCount, 0);
+    assert.equal(tail.lines.length, 1);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('concurrency defaults to 1 and CLI validate warns when concurrency > 1', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-conc-default-'));
+  try {
+    const repo = await initTempRepo(tmp);
+    const defaultSpec = normalizeExperimentSpec({
+      name: 'Default concurrency',
+      repo,
+      prompt: 'Fix add()',
+      variants: [{ label: 'A', agent: 'copilot' }]
+    });
+    assert.equal(defaultSpec.concurrency, 1);
+
+    const env = { ...process.env, TOKEN_LAB_DATA: path.join(tmp, 'data') };
+    const bench = path.resolve(import.meta.dirname, '../bench.mjs');
+
+    const defaultFile = path.join(tmp, 'default.json');
+    await writeFile(
+      defaultFile,
+      JSON.stringify({
+        name: 'Default concurrency',
+        repo,
+        prompt: 'Fix add()',
+        variants: [{ label: 'A', agent: 'copilot' }]
+      })
+    );
+    const { stdout: defaultOut } = await execFileAsync(
+      process.execPath,
+      [bench, 'validate', defaultFile, '--json'],
+      { cwd: repo, env }
+    );
+    const defaultPlan = JSON.parse(defaultOut);
+    assert.equal(defaultPlan.concurrency, 1);
+    assert.equal(defaultPlan.warnings, undefined);
+
+    const parallelFile = path.join(tmp, 'parallel.json');
+    await writeFile(
+      parallelFile,
+      JSON.stringify({
+        name: 'Parallel concurrency',
+        repo,
+        prompt: 'Fix add()',
+        concurrency: 2,
+        variants: [{ label: 'A', agent: 'copilot' }]
+      })
+    );
+    const { stdout: parallelOut } = await execFileAsync(
+      process.execPath,
+      [bench, 'validate', parallelFile, '--json'],
+      { cwd: repo, env }
+    );
+    const parallelPlan = JSON.parse(parallelOut);
+    assert.equal(parallelPlan.concurrency, 2);
+    assert.equal(parallelPlan.warnings?.length, 1);
+    assert.match(parallelPlan.warnings[0], /rate limits/i);
+  } finally {
     await rm(tmp, { recursive: true, force: true });
   }
 });

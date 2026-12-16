@@ -7,6 +7,8 @@ import {
   calcTokPerSec,
   collectExperimentModels,
   collectProjectOptions,
+  compareNullable,
+  compareText,
   computeBranchCosts,
   computeBranchTotalForSession,
   computeBreakdowns,
@@ -28,6 +30,7 @@ import {
   modelsForAgent,
   projectName,
   readSelections,
+  readTableSorts,
   rectsIntersect,
   runPassed,
   sameProjectPath,
@@ -35,17 +38,21 @@ import {
   selectExperimentRange,
   sessionDrawerSignature,
   stripTrailingSlashes,
+  toggleTableSort,
   VALID_TABS,
-  writeSelections
+  writeSelections,
+  writeTableSorts
 } from './analytics.js';
 import { createCombo, initCombo, setComboOptions, setComboValue, syncCombo } from './combo.js';
 
 import {
   buildStandaloneReportHtml,
+  buildVariantColorMap,
   createReplayWizardController,
   formatArenaConfigSummary,
   isNearBottom,
   renderArenaSection,
+  renderExperimentScatter,
   renderReplaySourceBar,
   resolveActivityScroll,
   resolveArenaConfig,
@@ -65,6 +72,13 @@ const usd = (x) => {
   if (x < 1) return '$' + x.toFixed(2);
   if (x < 100) return '$' + x.toFixed(2);
   return '$' + Math.round(x).toLocaleString();
+};
+const fmtCredits = (x) => {
+  if (x === null || x === undefined || !Number.isFinite(x)) return '—';
+  if (x === 0) return '0';
+  if (x < 10) return x.toFixed(2);
+  if (x < 1000) return x.toFixed(1);
+  return Math.round(x).toLocaleString();
 };
 const esc = (x) =>
   String(x ?? '').replace(
@@ -155,10 +169,8 @@ const ui = {
   runActivityFilter: 'all',
   xrayMode: 'turn',
   sessionSearch: '',
-  sessionSort: { key: 'started', dir: -1 },
   branchSearch: '',
   hideDefaultBranches: false,
-  branchSort: { key: 'cost', dir: -1 },
   selectedExpId: null,
   selectedExpIds: new Set(),
   expAnchorId: null,
@@ -172,7 +184,7 @@ const ui = {
   hsAgent: '',
   hsMinRuns: 1,
   hsScoredOnly: false,
-  hsSort: { key: 'score', dir: -1 },
+  sorts: readTableSorts(null),
   expLiveRuns: new Map(),
   expArenaProgress: null,
   manualCrossModel: false,
@@ -284,6 +296,18 @@ function persistSelections() {
   });
 }
 
+function persistTableSorts() {
+  writeTableSorts(getStorage(), ui.sorts);
+}
+
+function sortTh(table, key, label, { num = true, title = '' } = {}) {
+  const cur = ui.sorts[table];
+  const active = cur?.key === key;
+  const arrow = active ? (cur.dir === -1 ? ' ↓' : ' ↑') : '';
+  const ariaSort = active ? (cur.dir === 1 ? 'ascending' : 'descending') : 'none';
+  return `<th class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-tsort="${table}" data-tkey="${key}" aria-sort="${ariaSort}"${title ? ` title="${esc(title)}"` : ''}>${label}${arrow}</th>`;
+}
+
 function setTab(tab, { persist = true } = {}) {
   ui.tab = VALID_TABS.has(tab) ? tab : 'overview';
   document
@@ -294,6 +318,7 @@ function setTab(tab, { persist = true } = {}) {
 }
 
 const savedSelections = readSelections(getStorage());
+ui.sorts = readTableSorts(getStorage());
 setTab(savedSelections.tab, { persist: false });
 ui.customDay = savedSelections.customDay;
 
@@ -907,29 +932,60 @@ function renderTelemetryBar(kpis, sel) {
 
 function strategyTable(sessions) {
   const groups = Map.groupBy(sessions, (s) => s.strategy || 'Untagged');
-  const rowsHtml = [...groups]
-    .toSorted(
-      ([, a], [, b]) =>
-        b.reduce((n, s) => n + s.visibleStats.total, 0) -
-        a.reduce((n, s) => n + s.visibleStats.total, 0)
+  const rows = [...groups].map(([name, ss]) => {
+    const tot = ss.reduce((n, s) => n + s.visibleStats.total, 0);
+    const med = median(ss.map((s) => s.visibleStats.total));
+    const cacheInp = ss.reduce((n, s) => n + s.visibleStats.cacheInput, 0);
+    const cached = ss.reduce((n, s) => n + s.visibleStats.cached, 0);
+    const cost = ss.reduce((n, s) => n + s.visibleStats.cost, 0);
+    const creditSessions = ss.filter((s) => s.visibleStats.credits !== null);
+    const credits = creditSessions.length
+      ? creditSessions.reduce((n, s) => n + s.visibleStats.credits, 0)
+      : null;
+    return {
+      name,
+      sessions: ss.length,
+      tot,
+      med,
+      cacheRate: cacheInp ? (cached / cacheInp) * 100 : null,
+      credits,
+      cost
+    };
+  });
+  const { key, dir } = ui.sorts.strategy;
+  const sorted = rows.toSorted((a, b) => {
+    let cmp = 0;
+    if (key === 'strategy') cmp = compareText(a.name, b.name, dir);
+    else if (key === 'sessions') cmp = (a.sessions - b.sessions) * dir;
+    else if (key === 'median') cmp = compareNullable(a.med, b.med, dir);
+    else if (key === 'cache') cmp = compareNullable(a.cacheRate, b.cacheRate, dir);
+    else if (key === 'credits') cmp = compareNullable(a.credits, b.credits, dir);
+    else if (key === 'cost') cmp = (a.cost - b.cost) * dir;
+    else cmp = (a.tot - b.tot) * dir;
+    return cmp || b.tot - a.tot || compareText(a.name, b.name, 1);
+  });
+  const rowsHtml = sorted
+    .map(
+      (r) => `<tr>
+        <td>${esc(r.name)}</td>
+        <td class="num">${r.sessions}</td>
+        <td class="num">${fmt(r.tot)}</td>
+        <td class="num">${fmt(r.med)}</td>
+        <td class="num">${r.cacheRate !== null ? r.cacheRate.toFixed(1) + '%' : '—'}</td>
+        <td class="num">${esc(fmtCredits(r.credits))}</td>
+        <td class="num">${esc(usd(r.cost))}</td>
+      </tr>`
     )
-    .map(([name, ss]) => {
-      const tot = ss.reduce((n, s) => n + s.visibleStats.total, 0);
-      const med = median(ss.map((s) => s.visibleStats.total));
-      const cacheInp = ss.reduce((n, s) => n + s.visibleStats.cacheInput, 0);
-      const cached = ss.reduce((n, s) => n + s.visibleStats.cached, 0);
-      const cost = ss.reduce((n, s) => n + s.visibleStats.cost, 0);
-      return `<tr>
-        <td>${esc(name)}</td>
-        <td class="num">${ss.length}</td>
-        <td class="num">${fmt(tot)}</td>
-        <td class="num">${fmt(med)}</td>
-        <td class="num">${cacheInp ? ((cached / cacheInp) * 100).toFixed(1) + '%' : '—'}</td>
-        <td class="num">${esc(usd(cost))}</td>
-      </tr>`;
-    })
     .join('');
-  return `<div class="scroll"><table><thead><tr><th>Strategy</th><th class="num">Sessions</th><th class="num">Tokens</th><th class="num">Median / session</th><th class="num">Cache hit</th><th class="num">Est. API equiv.</th></tr></thead><tbody>${rowsHtml || '<tr><td colspan="6">No sessions yet.</td></tr>'}</tbody></table></div>
+  return `<div class="scroll"><table><thead><tr>
+    ${sortTh('strategy', 'strategy', 'Strategy', { num: false })}
+    ${sortTh('strategy', 'sessions', 'Sessions')}
+    ${sortTh('strategy', 'tokens', 'Tokens')}
+    ${sortTh('strategy', 'median', 'Median / session')}
+    ${sortTh('strategy', 'cache', 'Cache hit')}
+    ${sortTh('strategy', 'credits', 'Credits', { title: 'Copilot plan credits reported by VS Code / Copilot CLI' })}
+    ${sortTh('strategy', 'cost', 'Est. API equiv.')}
+  </tr></thead><tbody>${rowsHtml || '<tr><td colspan="7">No sessions yet.</td></tr>'}</tbody></table></div>
     <p class="muted">Observational totals only. Use Experiments tab for matched task comparisons.</p>`;
 }
 
@@ -1000,7 +1056,10 @@ function overviewView(sel, filters, reveal) {
         title: cmp
       }),
       sparkHtml: sparklineSvg(kpis.sparklines.total, 'var(--accent)', 'tot'),
-      footLeft: `<strong>${esc(usd(kpis.curr.cost))}</strong> est. API equiv.`,
+      footLeft:
+        kpis.curr.credits !== null
+          ? `<strong>${esc(fmtCredits(kpis.curr.credits))} cr</strong> · ${esc(usd(kpis.curr.cost))}`
+          : `<strong>${esc(usd(kpis.curr.cost))}</strong> est. API equiv.`,
       footRight: esc(fmt(kpis.curr.total)),
       revealDelay: reveal ? 0 : null
     })}
@@ -1114,24 +1173,32 @@ function sortedFilteredBranches(items) {
       b.topModels.some((m) => m.toLowerCase().includes(q))
     );
   });
-  const { key, dir } = ui.branchSort;
-  const val = (b) => {
-    if (key === 'saved') return b.cacheSaved;
-    if (key === 'tokens') return b.total;
-    if (key === 'sessions') return b.sessions;
-    if (key === 'turns') return b.turns;
-    if (key === 'perSession') return b.costPerSession;
-    if (key === 'cache') return b.cacheRate ?? -1;
-    if (key === 'last') return b.lastTime;
-    return b.cost;
-  };
-  return filtered.toSorted((a, b) => (val(a) - val(b)) * dir);
+  const { key, dir } = ui.sorts.branches;
+  return filtered.toSorted((a, b) => {
+    let cmp = 0;
+    if (key === 'branch')
+      cmp = compareText(a.branch, b.branch, dir) || compareText(a.projectName, b.projectName, dir);
+    else if (key === 'credits') cmp = compareNullable(a.credits, b.credits, dir);
+    else if (key === 'saved')
+      cmp = compareNullable(
+        a.cacheRate !== null ? a.cacheSaved : null,
+        b.cacheRate !== null ? b.cacheSaved : null,
+        dir
+      );
+    else if (key === 'tokens') cmp = (a.total - b.total) * dir;
+    else if (key === 'sessions') cmp = (a.sessions - b.sessions) * dir;
+    else if (key === 'turns') cmp = (a.turns - b.turns) * dir;
+    else if (key === 'perSession') cmp = (a.costPerSession - b.costPerSession) * dir;
+    else if (key === 'cache') cmp = compareNullable(a.cacheRate, b.cacheRate, dir);
+    else cmp = (a.cost - b.cost) * dir;
+    return cmp || b.cost - a.cost || compareText(a.branch, b.branch, 1);
+  });
 }
 
 function renderBranchRows(items) {
   const list = sortedFilteredBranches(items);
   if (!list.length)
-    return '<tr><td colspan="10" class="empty">No matching branches in this period.</td></tr>';
+    return '<tr><td colspan="11" class="empty">No matching branches in this period.</td></tr>';
   const maxCost = Math.max(0.01, ...list.map((b) => b.cost));
   return list
     .map((b) => {
@@ -1143,6 +1210,7 @@ function renderBranchRows(items) {
       return `<tr class="session-row" ${clickAttr} title="${b.sessions === 1 ? 'Click to open Session X-Ray' : 'Click to view sessions on this branch'}">
       <td class="path mono" style="max-width:260px" title="${esc(b.branch)}">⎇ ${esc(b.branch)}<span class="sess-sub">${esc(b.projectName)} · ${esc(b.topModels.join(', '))}</span></td>
       <td><span class="cost-bar-mini"><i style="width:${pct.toFixed(1)}%"></i></span></td>
+      <td class="num cost-strong">${esc(fmtCredits(b.credits))}</td>
       <td class="num cost-strong">${esc(usd(b.cost))}</td>
       <td class="num positive">${b.cacheRate !== null ? esc(usd(b.cacheSaved)) : '—'}</td>
       <td class="num">${esc(compact(b.total))}</td>
@@ -1165,12 +1233,6 @@ function branchesView(sel) {
   const avgBranch = shown.length ? shownCost / shown.length : 0;
   const top = shown[0];
 
-  const sortHeader = (k, label, num = true) => {
-    const active = ui.branchSort.key === k;
-    const arrow = active ? (ui.branchSort.dir === -1 ? ' ↓' : ' ↑') : '';
-    return `<th class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-bsort="${k}">${label}${arrow}</th>`;
-  };
-
   return `<div class="grid">
       <div class="metric"><div class="metric-head"><span class="metric-label">Branch est. cost</span></div><div class="metric-mid"><div class="value">${esc(usd(shownCost))}</div></div><div class="metric-foot"><span><strong>${esc(usd(shownSaved))}</strong> saved by cache</span><span>API-equiv.</span></div></div>
       <div class="metric"><div class="metric-head"><span class="metric-label">Tracked branches</span></div><div class="metric-mid"><div class="value">${fmt(shown.length)}</div></div><div class="metric-foot"><span><strong>${fmt(shownSessions)}</strong> sessions</span><span>${ui.hideDefaultBranches ? 'feature only' : 'incl. main/dev'}</span></div></div>
@@ -1191,15 +1253,16 @@ function branchesView(sel) {
       <div class="scroll">
         <table>
           <thead><tr>
-            <th>Branch / Repo</th>
+            ${sortTh('branches', 'branch', 'Branch / Repo', { num: false })}
             <th>Cost</th>
-            ${sortHeader('cost', 'Est. $')}
-            ${sortHeader('saved', 'Saved $')}
-            ${sortHeader('tokens', 'Tokens')}
-            ${sortHeader('sessions', 'Sess')}
-            ${sortHeader('turns', 'Turns')}
-            ${sortHeader('perSession', '$/Sess')}
-            ${sortHeader('cache', 'Cache')}
+            ${sortTh('branches', 'credits', 'Credits', { title: 'Copilot plan credits reported by VS Code / Copilot CLI' })}
+            ${sortTh('branches', 'cost', 'Est. $')}
+            ${sortTh('branches', 'saved', 'Saved $')}
+            ${sortTh('branches', 'tokens', 'Tokens')}
+            ${sortTh('branches', 'sessions', 'Sess')}
+            ${sortTh('branches', 'turns', 'Turns')}
+            ${sortTh('branches', 'perSession', '$/Sess')}
+            ${sortTh('branches', 'cache', 'Cache')}
             <th></th>
           </tr></thead>
           <tbody id="branches-tbody">${renderBranchRows(data.items)}</tbody>
@@ -1287,6 +1350,11 @@ function renderActivationChips(skillActivation = [], mcpActivation = []) {
 function renderSettingChips(cfg = {}, isBase = false, { skillActivation, mcpActivation } = {}) {
   const chips = [];
   if (isBase) chips.push('<span class="setting-chip base">BASE</span>');
+  if (cfg.baseRef) {
+    chips.push(
+      `<span class="setting-chip" title="Variant baseRef: ${esc(cfg.baseRef)}">ref:${esc(cfg.baseRef.slice(0, 10))}</span>`
+    );
+  }
   if (cfg.agent) chips.push(`<span class="setting-chip">${esc(cfg.agent)}</span>`);
   if (cfg.model) chips.push(`<span class="setting-chip">${esc(cfg.model)}</span>`);
   if (cfg.effort && cfg.effort !== 'default') {
@@ -1328,71 +1396,6 @@ function renderSettingChips(cfg = {}, isBase = false, { skillActivation, mcpActi
   return `<div class="setting-chips">${chips.join('')}</div>`;
 }
 
-function renderExperimentScatter(summary) {
-  const pts = summary.variants
-    .map((v) => ({
-      v,
-      x: v.tokensPerSuccess ?? v.medianTokens,
-      y: v.medianDurationMs
-    }))
-    .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.y) && p.y >= 0);
-  if (pts.length < 2) return '';
-
-  const W = 720;
-  const H = 210;
-  const pad = { l: 64, r: 24, t: 18, b: 32 };
-  const maxX = Math.max(...pts.map((p) => p.x)) * 1.15;
-  const maxY = Math.max(...pts.map((p) => p.y), 1000) * 1.15;
-  const sx = (x) => pad.l + (x / maxX) * (W - pad.l - pad.r);
-  const sy = (y) => H - pad.b - (y / maxY) * (H - pad.t - pad.b);
-
-  const circles = pts
-    .map((p) => {
-      const cx = sx(p.x);
-      const cy = sy(p.y);
-      const q = p.v.humanScore ?? p.v.judgeScore ?? 3.5;
-      const r = 6 + Math.max(0, Math.min(5, q)) * 1.3;
-      const fill =
-        p.v.passRate === 100 ? 'var(--accent)' : p.v.passRate > 0 ? 'var(--amber)' : 'var(--coral)';
-      const hid = registerHud({
-        title: p.v.label,
-        subtitle: `Pass ${p.v.passedRuns}/${p.v.completedRuns} · ${fmtDur(p.y)}${p.v.judgeScore ? ` · Judge ${p.v.judgeScore.toFixed(1)}/5` : ''}`,
-        stats: {
-          uncached: Math.max(0, (p.v.medianInput || 0) - (p.v.medianCached || 0)),
-          cached: p.v.medianCached || 0,
-          input: p.v.medianInput || 0,
-          cacheRate: p.v.cacheRate || 0,
-          visibleOutput: Math.max(0, (p.v.medianOutput || 0) - (p.v.medianReasoning || 0)),
-          reasoning: p.v.medianReasoning || 0,
-          total: p.v.medianTokens || 0
-        },
-        foot: `Est. ${usd(p.v.medianCostUsd)} · Tok/pass ${p.v.tokensPerSuccess ? fmt(p.v.tokensPerSuccess) : '—'}`
-      });
-      return `<g data-hud="${hid}" style="cursor:pointer">
-        ${p.v.isEffectiveBaseline ? `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${(r + 4).toFixed(1)}" fill="none" stroke="var(--blue)" stroke-width="1.5" stroke-dasharray="3 2" />` : ''}
-        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="${fill}" fill-opacity="0.82" stroke="var(--bg)" stroke-width="1.5" />
-        <text x="${(cx + r + 5).toFixed(1)}" y="${(cy + 4).toFixed(1)}" fill="var(--text)" font-size="11" font-family="var(--font-mono)">${esc(p.v.label)}</text>
-      </g>`;
-    })
-    .join('');
-
-  return `<div class="exp-scatter">
-    <div class="panel-head" style="margin-bottom:6px">
-      <h3>Time vs Tokens trade-off</h3>
-      <span class="muted">Lower-left = faster &amp; fewer tokens · dot size = quality · dashed ring = baseline</span>
-    </div>
-    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
-      <line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${H - pad.b}" stroke="var(--border-hi)" />
-      <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="var(--border-hi)" />
-      <text x="${pad.l - 8}" y="${pad.t + 6}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">${esc(fmtDur(maxY))}</text>
-      <text x="${pad.l - 8}" y="${H - pad.b + 3}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">0s</text>
-      <text x="${W - pad.r}" y="${H - 8}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">${esc(compact(maxX))} tok/pass →</text>
-      <text x="${pad.l}" y="${H - 8}" text-anchor="start" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">0</text>
-      ${circles}
-    </svg>
-  </div>`;
-}
-
 function phaseLabel(phase) {
   if (phase === 'verify_queued') return 'waiting verify';
   if (phase === 'setup') return 'setup';
@@ -1417,7 +1420,7 @@ function renderLiveAgentStrip(exp, sum) {
 
   const runs = (exp.runs || []).filter((r) => !r.is_reference || r.status === 'running');
   const activeCount = runs.filter((r) => r.status === 'running' || ui.expLiveRuns.has(r.id)).length;
-  const conc = exp.concurrency || 3;
+  const conc = exp.concurrency || 1;
 
   const cards = runs
     .map((r) => {
@@ -1490,11 +1493,35 @@ function renderLiveAgentStrip(exp, sum) {
 
 function renderSelectedExperiment(exp) {
   const sum = computeExperimentSummary(exp, exp.runs || []);
+  const variantColors = buildVariantColorMap(sum.variants);
   const isRunning = exp.status === 'running' || exp.status === 'queued';
   const arenaElig = assessArenaEligibility(exp.runs || [], exp);
   const liveBanner = renderLiveAgentStrip(exp, sum);
 
-  const matrixRows = sum.variants
+  const variantOrder = new Map(sum.variants.map((v, i) => [v.variantId, i]));
+  const vSort = ui.sorts.expVariants;
+  const sortedVariants = sum.variants.toSorted((a, b) => {
+    const { key, dir } = vSort;
+    let cmp = 0;
+    if (key === 'label') cmp = compareText(a.label, b.label, dir);
+    else if (key === 'passed')
+      cmp = compareNullable(a.passRate, b.passRate, dir) || (a.passedRuns - b.passedRuns) * dir;
+    else if (key === 'duration') cmp = compareNullable(a.medianDurationMs, b.medianDurationMs, dir);
+    else if (key === 'speed') cmp = compareNullable(a.medianTokPerSec, b.medianTokPerSec, dir);
+    else if (key === 'tokens') cmp = compareNullable(a.medianTokens, b.medianTokens, dir);
+    else if (key === 'tokensPerPass')
+      cmp = compareNullable(a.tokensPerSuccess, b.tokensPerSuccess, dir);
+    else if (key === 'credits') cmp = compareNullable(a.medianCredits, b.medianCredits, dir);
+    else if (key === 'cost') cmp = compareNullable(a.medianCostUsd, b.medianCostUsd, dir);
+    else if (key === 'tools') cmp = compareNullable(a.medianToolCalls, b.medianToolCalls, dir);
+    else if (key === 'rtk') cmp = compareNullable(a.rtkSavedTokens, b.rtkSavedTokens, dir);
+    else if (key === 'quality')
+      cmp = compareNullable(a.judgeScore ?? a.humanScore, b.judgeScore ?? b.humanScore, dir);
+    else cmp = ((variantOrder.get(a.variantId) ?? 0) - (variantOrder.get(b.variantId) ?? 0)) * dir;
+    return cmp || (variantOrder.get(a.variantId) ?? 0) - (variantOrder.get(b.variantId) ?? 0);
+  });
+
+  const matrixRows = sortedVariants
     .map((v) => {
       const hid = registerHud({
         title: v.label,
@@ -1550,9 +1577,10 @@ function renderSelectedExperiment(exp) {
         v.medianToolCalls === null
           ? '—'
           : `${Math.round(v.medianToolCalls)}${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaToolCallsPct)}${toolSubParts.length ? `<span class="delta-sub">${esc(toolSubParts.join(' · '))}</span>` : ''}`;
-      return `<tr>
+      const color = variantColors.get(v.variantId) || 'var(--accent)';
+      return `<tr class="exp-variant-row" data-scatter-variant="${esc(v.variantId)}" style="--variant-color:${color}">
         <td>
-          <strong>${esc(v.label)}</strong> ${v.isReference ? '<span class="pill-badge">Original</span>' : ''}
+          <span class="variant-id-cell"><span class="variant-color-dot${v.isEffectiveBaseline ? ' is-baseline' : ''}" aria-hidden="true"></span><strong>${esc(v.label)}</strong></span> ${v.isReference ? '<span class="pill-badge">Original</span>' : ''}
           ${renderSettingChips(v.config, v.isEffectiveBaseline, {
             skillActivation: v.skillActivation,
             mcpActivation: v.mcpActivation
@@ -1578,6 +1606,10 @@ function renderSelectedExperiment(exp) {
           ${v.isEffectiveBaseline ? '<span class="delta-sub">baseline</span>' : fmtDeltaBadge(v.deltaTokensPerSuccessPct)}
         </td>
         <td class="num">
+          ${esc(fmtCredits(v.medianCredits))}
+          ${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaCreditsPct)}
+        </td>
+        <td class="num">
           ${v.medianCostUsd === null ? '—' : usd(v.medianCostUsd)}
           ${v.isEffectiveBaseline ? '' : fmtDeltaBadge(v.deltaCostPct)}
         </td>
@@ -1588,37 +1620,108 @@ function renderSelectedExperiment(exp) {
     })
     .join('');
 
-  const runRows = (exp.runs || [])
-    .map((r) => {
-      const ok = runPassed(r, exp);
-      const live = ui.expLiveRuns.get(r.id) || null;
-      const isRunActive = r.status === 'running' || Boolean(live);
-      const liveStartedAt = live?.startedAt || (isRunActive && r.started_at) || null;
-      const liveElapsed = liveStartedAt ? Math.max(0, Date.now() - liveStartedAt) : r.duration_ms;
-      const liveOutput = live?.counters?.output || r.output_tokens || 0;
-      const speedMs = isRunActive
-        ? liveAgentElapsedMs(live, Date.now(), liveStartedAt)
-        : r.duration_ms;
-      const runTokPerSec = calcTokPerSec(liveOutput, speedMs);
-      const liveTokens = live?.counters?.total || r.total_tokens || 0;
-      const liveCost = live?.counters?.estCostUsd ?? r.est_cost_usd;
-      const showLiveCost = liveCost != null && (!isRunActive || liveTokens > 0 || liveCost > 0);
-      const liveFiles = live?.diffStats?.files ?? r.diff_files ?? 0;
-      const liveAdded = live?.diffStats?.added ?? r.diff_added ?? 0;
-      const liveDeleted = live?.diffStats?.deleted ?? r.diff_deleted ?? 0;
-      const triesSuffix = r.verify_attempts > 1 ? ` · ${r.verify_attempts} tries` : '';
-      const verifyBadge = !exp.verify_cmd
-        ? '<span class="muted">n/a</span>'
-        : r.verify_exit_code === null
-          ? live?.phase === 'verify_queued'
-            ? '<span class="pill-badge warn">QUEUED</span>'
-            : live?.phase === 'verify'
-              ? '<span class="pill-badge running">VERIFYING</span>'
-              : '<span class="muted">—</span>'
-          : r.verify_exit_code === 0
-            ? `<span class="pill-badge copilot">PASS${triesSuffix}</span>`
-            : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})${triesSuffix}</span>`;
-      return `<tr class="session-row ${isRunActive ? 'is-active' : ''}" data-inspect-run="${esc(r.id)}" data-live-run-row="${esc(r.id)}">
+  const runSort = ui.sorts.expRuns;
+  const runMetricOf = (r) => {
+    const live = ui.expLiveRuns.get(r.id) || null;
+    const isRunActive = r.status === 'running' || Boolean(live);
+    const liveStartedAt = live?.startedAt || (isRunActive && r.started_at) || null;
+    const elapsed = liveStartedAt ? Math.max(0, Date.now() - liveStartedAt) : r.duration_ms;
+    const output = live?.counters?.output || r.output_tokens || 0;
+    const speedMs = isRunActive
+      ? liveAgentElapsedMs(live, Date.now(), liveStartedAt)
+      : r.duration_ms;
+    const speed = calcTokPerSec(output, speedMs);
+    const tokens = live?.counters?.total || r.total_tokens || 0;
+    const cost = live?.counters?.estCostUsd ?? r.est_cost_usd;
+    const credits = live?.counters?.credits ?? r.credits ?? null;
+    const files = live?.diffStats?.files ?? r.diff_files ?? 0;
+    const added = live?.diffStats?.added ?? r.diff_added ?? 0;
+    const deleted = live?.diffStats?.deleted ?? r.diff_deleted ?? 0;
+    const verifyRank = !exp.verify_cmd
+      ? null
+      : r.verify_exit_code === 0
+        ? 2
+        : r.verify_exit_code !== null
+          ? 0
+          : 1;
+    return {
+      r,
+      live,
+      isRunActive,
+      liveStartedAt,
+      elapsed,
+      output,
+      speedMs,
+      speed,
+      tokens,
+      cost,
+      credits,
+      files,
+      added,
+      deleted,
+      diffChurn: files ? added + deleted : null,
+      verifyRank
+    };
+  };
+  const sortedRunMetrics = (exp.runs || []).map(runMetricOf).toSorted((a, b) => {
+    const { key, dir } = runSort;
+    let cmp = 0;
+    if (key === 'id') cmp = compareText(a.r.id, b.r.id, dir);
+    else if (key === 'variant')
+      cmp =
+        compareText(a.r.variant_label, b.r.variant_label, dir) ||
+        (a.r.repeat_index - b.r.repeat_index) * dir;
+    else if (key === 'status')
+      cmp = compareText(a.live?.phase || a.r.status, b.live?.phase || b.r.status, dir);
+    else if (key === 'verify') cmp = compareNullable(a.verifyRank, b.verifyRank, dir);
+    else if (key === 'duration') cmp = compareNullable(a.elapsed, b.elapsed, dir);
+    else if (key === 'speed') cmp = compareNullable(a.speed, b.speed, dir);
+    else if (key === 'tokens') cmp = compareNullable(a.tokens || null, b.tokens || null, dir);
+    else if (key === 'credits') cmp = compareNullable(a.credits, b.credits, dir);
+    else if (key === 'cost') cmp = compareNullable(a.cost, b.cost, dir);
+    else if (key === 'diff') cmp = compareNullable(a.diffChurn, b.diffChurn, dir);
+    else if (key === 'judge') cmp = compareNullable(a.r.judge_score, b.r.judge_score, dir);
+    else if (key === 'human') cmp = compareNullable(a.r.human_score, b.r.human_score, dir);
+    else cmp = ((a.r.order_index ?? 0) - (b.r.order_index ?? 0)) * dir;
+    return cmp || (a.r.order_index ?? 0) - (b.r.order_index ?? 0);
+  });
+
+  const runRows = sortedRunMetrics
+    .map(
+      ({
+        r,
+        live,
+        isRunActive,
+        liveStartedAt,
+        elapsed: liveElapsed,
+        output: liveOutput,
+        speedMs,
+        speed: runTokPerSec,
+        tokens: liveTokens,
+        cost: liveCost,
+        credits: liveCredits,
+        files: liveFiles,
+        added: liveAdded,
+        deleted: liveDeleted
+      }) => {
+        const ok = runPassed(r, exp);
+        const showLiveCost = liveCost != null && (!isRunActive || liveTokens > 0 || liveCost > 0);
+        const showLiveCredits =
+          liveCredits != null && (!isRunActive || liveTokens > 0 || liveCredits > 0);
+        const triesSuffix = r.verify_attempts > 1 ? ` · ${r.verify_attempts} tries` : '';
+        const verifyBadge = !exp.verify_cmd
+          ? '<span class="muted">n/a</span>'
+          : r.verify_exit_code === null
+            ? live?.phase === 'verify_queued'
+              ? '<span class="pill-badge warn">QUEUED</span>'
+              : live?.phase === 'verify'
+                ? '<span class="pill-badge running">VERIFYING</span>'
+                : '<span class="muted">—</span>'
+            : r.verify_exit_code === 0
+              ? `<span class="pill-badge copilot">PASS${triesSuffix}</span>`
+              : `<span class="pill-badge fail">FAIL (${r.verify_exit_code})${triesSuffix}</span>`;
+        const variantColor = variantColors.get(r.variant_id) || '';
+        return `<tr class="session-row ${isRunActive ? 'is-active' : ''}" data-inspect-run="${esc(r.id)}" data-live-run-row="${esc(r.id)}" data-scatter-variant="${esc(r.variant_id)}"${variantColor ? ` style="--variant-color:${variantColor}"` : ''}>
         <td class="num">${r.order_index + 1}</td>
         <td><button type="button" class="mini-btn run-id-btn" data-copy="${esc(r.id)}" title="Copy run ID ${esc(r.id)}">${esc(r.id)}</button></td>
         <td><strong>${esc(r.variant_label)}</strong> <small class="muted">#${r.repeat_index + 1}</small></td>
@@ -1627,13 +1730,15 @@ function renderSelectedExperiment(exp) {
         <td class="num" ${isRunActive ? `data-live-elapsed="${esc(r.id)}" data-started-at="${liveStartedAt || ''}"` : ''}>${liveElapsed != null ? fmtDur(liveElapsed) : '—'}</td>
         <td class="num" ${isRunActive ? `data-live-speed="${esc(r.id)}"` : ''} title="${runTokPerSec != null ? `${fmt(liveOutput)} out tok / ${fmtDur(speedMs)}` : 'Output tokens per second (agent wall time, incl. tools)'}">${fmtSpeed(runTokPerSec)}</td>
         <td class="num" data-live-row-tokens="${esc(r.id)}">${liveTokens ? fmt(liveTokens) : '—'}</td>
+        <td class="num" data-live-row-credits="${esc(r.id)}">${showLiveCredits ? esc(fmtCredits(liveCredits)) : '—'}</td>
         <td class="num" data-live-row-cost="${esc(r.id)}">${showLiveCost ? usd(liveCost) : '—'}</td>
         <td class="num" data-live-row-diff="${esc(r.id)}">${liveFiles ? `+${liveAdded}/-${liveDeleted} (${liveFiles}f)` : '—'}</td>
         <td class="num">${r.judge_score != null ? `${r.judge_score.toFixed(1)}/5` : '—'}</td>
         <td class="num">${r.human_score != null ? `★ ${r.human_score}/5` : '—'}</td>
         <td><button type="button" class="mini-btn ${isRunActive ? 'accent' : ''}" data-inspect-run="${esc(r.id)}">${isRunActive ? 'Live X-Ray →' : ok ? 'X-Ray / Diff →' : 'Inspect →'}</button></td>
       </tr>`;
-    })
+      }
+    )
     .join('');
 
   const shortSha = (exp.base_sha || '').slice(0, 8);
@@ -1668,7 +1773,7 @@ function renderSelectedExperiment(exp) {
     <details class="exp-meta-details" data-details-key="exp-meta:${esc(exp.id)}"${detailsOpenAttr(`exp-meta:${exp.id}`)}>
       <summary>Experiment details</summary>
       <div class="exp-meta-body mono">
-        <div>${esc(projectName(exp.repo))} · ${esc(baseMeta)} · parallel ×${exp.concurrency || 3}${exp.verify_cmd ? ` · retries ×${exp.verify_retries ?? 3}` : ''}</div>
+        <div>${esc(projectName(exp.repo))} · ${esc(baseMeta)} · parallel ×${exp.concurrency || 1}${exp.verify_cmd ? ` · retries ×${exp.verify_retries ?? 3}` : ''}</div>
         ${exp.verify_cmd ? `<div class="exp-meta-label">Verify command</div><pre>${esc(exp.verify_cmd)}</pre>` : ''}
       </div>
     </details>
@@ -1686,16 +1791,17 @@ function renderSelectedExperiment(exp) {
       <table>
         <thead>
           <tr>
-            <th>Variant &amp; Settings</th>
-            <th class="num">Passed</th>
-            <th class="num">Time (med)</th>
-            <th class="num" title="Median output tokens per second (agent wall time, incl. tools)">Speed (med)</th>
-            <th class="num">Tokens (med)</th>
-            <th class="num">Tokens / pass*</th>
-            <th class="num">Est. $</th>
-            <th class="num" title="Median tool calls, errors, duplicate calls, and time to first edit">Tools</th>
-            <th class="num">RTK saved</th>
-            <th>Quality &amp; Diff</th>
+            ${sortTh('expVariants', 'label', 'Variant &amp; Settings', { num: false })}
+            ${sortTh('expVariants', 'passed', 'Passed')}
+            ${sortTh('expVariants', 'duration', 'Time (med)')}
+            ${sortTh('expVariants', 'speed', 'Speed (med)', { title: 'Median output tokens per second (agent wall time, incl. tools)' })}
+            ${sortTh('expVariants', 'tokens', 'Tokens (med)')}
+            ${sortTh('expVariants', 'tokensPerPass', 'Tokens / pass*')}
+            ${sortTh('expVariants', 'credits', 'Credits', { title: 'Median Copilot plan credits reported by Copilot CLI' })}
+            ${sortTh('expVariants', 'cost', 'Est. $')}
+            ${sortTh('expVariants', 'tools', 'Tools', { title: 'Median tool calls, errors, duplicate calls, and time to first edit' })}
+            ${sortTh('expVariants', 'rtk', 'RTK saved')}
+            ${sortTh('expVariants', 'quality', 'Quality &amp; Diff', { num: false })}
           </tr>
         </thead>
         <tbody>${matrixRows}</tbody>
@@ -1703,7 +1809,7 @@ function renderSelectedExperiment(exp) {
     </div>
     <p class="muted" style="margin-top:8px">*Failed runs charge their tokens to the variant. Hover Med Tokens for fresh/cached/output/reasoning breakdown. Click any run below to inspect diff, check logs, judge rubric, and add manual 1–5 rating.</p>
 
-    ${renderExperimentScatter(sum)}
+    ${renderExperimentScatter(sum, { colorMap: variantColors, registerHud })}
 
     <div class="drawer-section">
       <h3>Individual runs (${(exp.runs || []).length})</h3>
@@ -1711,18 +1817,19 @@ function renderSelectedExperiment(exp) {
         <table>
           <thead>
             <tr>
-              <th class="num">#</th>
-              <th>Run ID</th>
-              <th>Variant</th>
-              <th>Status</th>
-              <th>Verify</th>
-              <th class="num">Time</th>
-              <th class="num" title="Output tokens per second (agent wall time, incl. tools)">Speed</th>
-              <th class="num">Tokens</th>
-              <th class="num">Est. $</th>
-              <th class="num">Diff</th>
-              <th class="num">AI Judge</th>
-              <th class="num">Human</th>
+              ${sortTh('expRuns', 'order', '#')}
+              ${sortTh('expRuns', 'id', 'Run ID', { num: false })}
+              ${sortTh('expRuns', 'variant', 'Variant', { num: false })}
+              ${sortTh('expRuns', 'status', 'Status', { num: false })}
+              ${sortTh('expRuns', 'verify', 'Verify', { num: false })}
+              ${sortTh('expRuns', 'duration', 'Time')}
+              ${sortTh('expRuns', 'speed', 'Speed', { title: 'Output tokens per second (agent wall time, incl. tools)' })}
+              ${sortTh('expRuns', 'tokens', 'Tokens')}
+              ${sortTh('expRuns', 'credits', 'Credits', { title: 'Copilot plan credits reported by Copilot CLI' })}
+              ${sortTh('expRuns', 'cost', 'Est. $')}
+              ${sortTh('expRuns', 'diff', 'Diff')}
+              ${sortTh('expRuns', 'judge', 'AI Judge')}
+              ${sortTh('expRuns', 'human', 'Human')}
               <th></th>
             </tr>
           </thead>
@@ -1743,6 +1850,25 @@ function renderManualCohortsSection(sessions) {
   const cohorts = computeManualCohorts(sessions, {
     crossModel: ui.manualCrossModel
   });
+  const cSort = ui.sorts.cohorts;
+  const sortStats = (stats) =>
+    stats.toSorted((a, b) => {
+      const { key, dir } = cSort;
+      let cmp = 0;
+      if (key === 'runs') cmp = (a.n - b.n) * dir;
+      else if (key === 'passed')
+        cmp =
+          ((a.n ? a.passed / a.n : 0) - (b.n ? b.passed / b.n : 0)) * dir ||
+          (a.passed - b.passed) * dir;
+      else if (key === 'duration') cmp = compareNullable(a.medDurationMs, b.medDurationMs, dir);
+      else if (key === 'tokens') cmp = compareNullable(a.med, b.med, dir);
+      else if (key === 'credits') cmp = compareNullable(a.medCredits, b.medCredits, dir);
+      else if (key === 'cost') cmp = compareNullable(a.medCost, b.medCost, dir);
+      else if (key === 'tokensPerPass') cmp = compareNullable(a.per, b.per, dir);
+      else if (key === 'delta') cmp = compareNullable(a.deltaPct, b.deltaPct, dir);
+      else cmp = compareText(a.name, b.name, dir);
+      return cmp || compareText(a.name, b.name, 1);
+    });
   return `<div class="panel">
     <div class="panel-head">
       <div>
@@ -1767,18 +1893,19 @@ function renderManualCohortsSection(sessions) {
                 <table>
                   <thead>
                     <tr>
-                      <th>Strategy</th>
-                      <th class="num">Runs</th>
-                      <th class="num">Passed</th>
-                      <th class="num">Med Time</th>
-                      <th class="num">Med Tokens</th>
-                      <th class="num">Est. $</th>
-                      <th class="num">Tokens / pass*</th>
-                      <th class="num">vs baseline*</th>
+                      ${sortTh('cohorts', 'strategy', 'Strategy', { num: false })}
+                      ${sortTh('cohorts', 'runs', 'Runs')}
+                      ${sortTh('cohorts', 'passed', 'Passed')}
+                      ${sortTh('cohorts', 'duration', 'Med Time')}
+                      ${sortTh('cohorts', 'tokens', 'Med Tokens')}
+                      ${sortTh('cohorts', 'credits', 'Credits', { title: 'Median Copilot plan credits reported by VS Code / Copilot CLI' })}
+                      ${sortTh('cohorts', 'cost', 'Est. $')}
+                      ${sortTh('cohorts', 'tokensPerPass', 'Tokens / pass*')}
+                      ${sortTh('cohorts', 'delta', 'vs baseline*')}
                     </tr>
                   </thead>
                   <tbody>
-                    ${c.stats
+                    ${sortStats(c.stats)
                       .map(
                         (x) => `<tr>
                         <td>${esc(x.name)}</td>
@@ -1786,6 +1913,7 @@ function renderManualCohortsSection(sessions) {
                         <td class="num">${x.passed}/${x.n}</td>
                         <td class="num">${x.medDurationMs != null ? fmtDur(x.medDurationMs) : '—'}</td>
                         <td class="num">${fmt(x.med)}</td>
+                        <td class="num">${esc(fmtCredits(x.medCredits))}</td>
                         <td class="num">${usd(x.medCost)}</td>
                         <td class="num">${x.per === null ? '—' : fmt(x.per)}</td>
                         <td class="num ${x.deltaPct < 0 ? 'positive' : x.deltaPct > 0 ? 'negative' : ''}">${x.deltaPct === null ? '—' : (x.deltaPct > 0 ? '+' : '') + x.deltaPct.toFixed(1) + '%'}</td>
@@ -1982,19 +2110,13 @@ function highscoresView(project) {
     minRuns: ui.hsMinRuns,
     scoredOnly: ui.hsScoredOnly,
     query: ui.hsSearch,
-    sort: ui.hsSort
+    sort: ui.sorts.highscores
   });
 
   const { entries, totalEntries, totalExperiments, totalRuns, availableAgents, leaders } = board;
   const hasFilters = Boolean(
     ui.hsSearch.trim() || ui.hsMode !== 'all' || ui.hsAgent || ui.hsMinRuns > 1 || ui.hsScoredOnly
   );
-
-  const sortHeader = (k, label, num = true, title = '') => {
-    const active = ui.hsSort.key === k;
-    const arrow = active ? (ui.hsSort.dir === -1 ? ' ↓' : ' ↑') : '';
-    return `<th class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-hsort="${k}"${title ? ` title="${esc(title)}"` : ''}>${label}${arrow}</th>`;
-  };
 
   const agentPills =
     availableAgents.length > 1 || ui.hsAgent
@@ -2132,6 +2254,10 @@ function highscoresView(project) {
           ${e.tokensPerSuccess !== null ? `<span class="delta-sub">${esc(compact(e.tokensPerSuccess))}/pass</span>` : ''}
         </td>
         <td class="num">
+          <span class="cost-strong mono">${esc(fmtCredits(e.creditsPerSuccess))}</span>
+          ${e.medianCredits !== null ? `<span class="delta-sub">${esc(fmtCredits(e.medianCredits))} med</span>` : ''}
+        </td>
+        <td class="num">
           <span class="cost-strong mono">${e.costPerSuccess !== null ? esc(usd(e.costPerSuccess)) : '—'}</span>
           ${e.medianCostUsd !== null ? `<span class="delta-sub">${esc(usd(e.medianCostUsd))} med</span>` : ''}
         </td>
@@ -2157,15 +2283,16 @@ function highscoresView(project) {
             <thead>
               <tr>
                 <th class="num">#</th>
-                ${sortHeader('model', ui.hsGroupBy === 'config' ? 'Model & Settings' : 'Model', false)}
-                ${sortHeader('score', 'Score', true, 'Weighted score: 45% pass rate, 30% quality (Arena/Judge/Stars), 15% arena win rate, 10% efficiency')}
-                ${sortHeader('passRate', 'Pass %')}
-                ${sortHeader('arenaWinRate', 'Arena')}
-                ${sortHeader('quality', 'Quality')}
-                ${sortHeader('duration', 'Time (med)')}
-                ${sortHeader('tokens', 'Tokens (med)')}
-                ${sortHeader('cost', 'Cost / pass')}
-                ${sortHeader('runs', 'Runs')}
+                ${sortTh('highscores', 'model', ui.hsGroupBy === 'config' ? 'Model & Settings' : 'Model', { num: false })}
+                ${sortTh('highscores', 'score', 'Score', { title: 'Weighted score: 45% pass rate, 30% quality (Arena/Judge/Stars), 15% arena win rate, 10% efficiency' })}
+                ${sortTh('highscores', 'passRate', 'Pass %')}
+                ${sortTh('highscores', 'arenaWinRate', 'Arena')}
+                ${sortTh('highscores', 'quality', 'Quality')}
+                ${sortTh('highscores', 'duration', 'Time (med)')}
+                ${sortTh('highscores', 'tokens', 'Tokens (med)')}
+                ${sortTh('highscores', 'credits', 'Credits / pass', { title: 'Copilot plan credits per passing run (median shown below)' })}
+                ${sortTh('highscores', 'cost', 'Cost / pass')}
+                ${sortTh('highscores', 'runs', 'Runs')}
                 <th></th>
               </tr>
             </thead>
@@ -2242,22 +2369,37 @@ function sortedFilteredSessions(sessions) {
       )
     : sessions;
 
-  const { key, dir } = ui.sessionSort;
-  const val = (s) => {
-    if (key === 'tokens') return s.visibleStats.total;
-    if (key === 'cost') return s.visibleStats.cost;
-    if (key === 'turns') return s.visibleTurns;
-    if (key === 'perTurn') return s.visibleTurns ? s.visibleStats.total / s.visibleTurns : 0;
-    if (key === 'cache') return s.visibleStats.cacheRate ?? -1;
-    return s.started || 0;
-  };
-  return filtered.toSorted((a, b) => (val(a) - val(b)) * dir);
+  const { key, dir } = ui.sorts.sessions;
+  return filtered.toSorted((a, b) => {
+    let cmp = 0;
+    if (key === 'provider') cmp = compareText(a.provider || 'codex', b.provider || 'codex', dir);
+    else if (key === 'project')
+      cmp = compareText(projectName(a.project), projectName(b.project), dir);
+    else if (key === 'model') cmp = compareText(modelOf(a), modelOf(b), dir);
+    else if (key === 'tokens') cmp = (a.visibleStats.total - b.visibleStats.total) * dir;
+    else if (key === 'credits')
+      cmp = compareNullable(a.visibleStats.credits, b.visibleStats.credits, dir);
+    else if (key === 'cost') cmp = (a.visibleStats.cost - b.visibleStats.cost) * dir;
+    else if (key === 'turns') cmp = (a.visibleTurns - b.visibleTurns) * dir;
+    else if (key === 'perTurn') {
+      const pa = a.visibleTurns ? a.visibleStats.total / a.visibleTurns : 0;
+      const pb = b.visibleTurns ? b.visibleStats.total / b.visibleTurns : 0;
+      cmp = (pa - pb) * dir;
+    } else if (key === 'cache')
+      cmp = compareNullable(a.visibleStats.cacheRate, b.visibleStats.cacheRate, dir);
+    else if (key === 'strategy')
+      cmp =
+        compareText(a.strategy || 'Untagged', b.strategy || 'Untagged', dir) ||
+        compareText(a.task || '', b.task || '', dir);
+    else cmp = ((a.started || 0) - (b.started || 0)) * dir;
+    return cmp || (b.started || 0) - (a.started || 0);
+  });
 }
 
 function renderSessionRows(sessions) {
   const now = Date.now();
   const list = sortedFilteredSessions(sessions);
-  if (!list.length) return '<tr><td colspan="12" class="empty">No matching sessions.</td></tr>';
+  if (!list.length) return '<tr><td colspan="13" class="empty">No matching sessions.</td></tr>';
   return list
     .map((s) => {
       const prov = s.provider || 'codex';
@@ -2277,6 +2419,7 @@ function renderSessionRows(sessions) {
       <td class="path mono" title="${esc(modelOf(s))}">${esc(modelOf(s))}</td>
       <td>${rowSparkSvg(s.visible)}</td>
       <td class="num">${esc(compact(s.visibleStats.total))}</td>
+      <td class="num cost-strong">${esc(fmtCredits(s.visibleStats.credits))}</td>
       <td class="num cost-strong">${esc(usd(s.visibleStats.cost))}</td>
       <td class="num">${fmt(s.visibleTurns)}</td>
       <td class="num">${esc(compact(perTurn))}</td>
@@ -2289,11 +2432,6 @@ function renderSessionRows(sessions) {
 }
 
 function sessionsView(sel) {
-  const sortHeader = (k, label, num = true) => {
-    const active = ui.sessionSort.key === k;
-    const arrow = active ? (ui.sessionSort.dir === -1 ? ' ↓' : ' ↑') : '';
-    return `<th class="${num ? 'num ' : ''}sortable ${active ? 'sorted' : ''}" data-sort="${k}">${label}${arrow}</th>`;
-  };
   return `<div class="panel">
     <div class="sessions-bar">
       <div>
@@ -2305,17 +2443,18 @@ function sessionsView(sel) {
     <div class="scroll">
       <table>
         <thead><tr>
-          ${sortHeader('started', 'Started', false)}
-          <th>Provider</th>
-          <th>Project</th>
-          <th>Model</th>
+          ${sortTh('sessions', 'started', 'Started', { num: false })}
+          ${sortTh('sessions', 'provider', 'Provider', { num: false })}
+          ${sortTh('sessions', 'project', 'Project', { num: false })}
+          ${sortTh('sessions', 'model', 'Model', { num: false })}
           <th>Shape</th>
-          ${sortHeader('tokens', 'Tokens')}
-          ${sortHeader('cost', 'Est. $')}
-          ${sortHeader('turns', 'Turns')}
-          ${sortHeader('perTurn', 'Tok/Turn')}
-          ${sortHeader('cache', 'Cache')}
-          <th>Strategy / Task</th>
+          ${sortTh('sessions', 'tokens', 'Tokens')}
+          ${sortTh('sessions', 'credits', 'Credits', { title: 'Copilot plan credits reported by VS Code / Copilot CLI' })}
+          ${sortTh('sessions', 'cost', 'Est. $')}
+          ${sortTh('sessions', 'turns', 'Turns')}
+          ${sortTh('sessions', 'perTurn', 'Tok/Turn')}
+          ${sortTh('sessions', 'cache', 'Cache')}
+          ${sortTh('sessions', 'strategy', 'Strategy / Task', { num: false })}
           <th></th>
         </tr></thead>
         <tbody id="sessions-tbody">${renderSessionRows(sel.sessions)}</tbody>
@@ -2689,12 +2828,17 @@ function mergeTraceEvents(existing, incoming) {
   return [...bySeq.values()].toSorted((a, b) => a.seq - b.seq).slice(-400);
 }
 
+const pendingLiveSnapshots = new Set();
+
 async function loadLiveRunSnapshot(runId, { silent = false } = {}) {
+  if (pendingLiveSnapshots.has(runId)) return;
+  pendingLiveSnapshots.add(runId);
   const prev = liveRunSnapshots.get(runId);
-  if (prev?.refreshing) return;
-  if (prev) prev.refreshing = true;
+  const includeDiff = ui.runDrawerTab === 'diff';
   try {
-    const r = await fetch(`/api/experiments/runs/${encodeURIComponent(runId)}/live`);
+    const r = await fetch(
+      `/api/experiments/runs/${encodeURIComponent(runId)}/live${includeDiff ? '' : '?diff=0'}`
+    );
     if (!r.ok) throw Error(`HTTP ${r.status}`);
     const data = await r.json();
     if (data.live) {
@@ -2702,8 +2846,7 @@ async function loadLiveRunSnapshot(runId, { silent = false } = {}) {
       liveRunSnapshots.set(runId, {
         ...data,
         events: mergedEvents,
-        fetchedAt: Date.now(),
-        refreshing: false
+        fetchedAt: Date.now()
       });
       ui.expLiveRuns.set(runId, {
         runId: data.runId,
@@ -2731,10 +2874,19 @@ async function loadLiveRunSnapshot(runId, { silent = false } = {}) {
       if (ui.drawerRunId === runId) renderRunDrawer();
     }
   } catch (err) {
-    if (prev) prev.refreshing = false;
     if (!prev && ui.drawerRunId === runId) {
       runDetailCache.set(runId, { error: err.message });
       renderRunDrawer();
+    }
+  } finally {
+    pendingLiveSnapshots.delete(runId);
+    if (
+      !includeDiff &&
+      ui.drawerRunId === runId &&
+      ui.runDrawerTab === 'diff' &&
+      liveRunSnapshots.has(runId)
+    ) {
+      void loadLiveRunSnapshot(runId, { silent: true });
     }
   }
 }
@@ -2854,47 +3006,6 @@ function restoreDetailsPreScrolls(itemEl, scrolls) {
   }
 }
 
-function renderRunSwitcherHtml(exp, runId) {
-  if (!(exp?.runs?.length > 1)) return '';
-  return `<div class="xray-switcher" role="tablist" aria-label="Switch agent run">
-          ${exp.runs
-            .map((r) => {
-              const rLive = ui.expLiveRuns.has(r.id) || r.status === 'running';
-              const activeCls = r.id === runId ? 'active' : '';
-              const tint = rLive
-                ? 'is-running'
-                : r.status === 'done'
-                  ? runPassed(r, exp)
-                    ? 'is-pass'
-                    : 'is-fail'
-                  : r.status === 'failed' || r.status === 'timeout'
-                    ? 'is-fail'
-                    : '';
-              return `<button type="button" class="xray-switch-pill ${activeCls} ${tint}" data-switch-run="${esc(r.id)}" title="${esc(r.variant_label)} · ${esc(r.id)} (${esc(r.status)})">
-                ${rLive ? '<i class="pulse-dot inline"></i>' : ''}
-                <span>${esc(r.variant_label)}</span>
-                ${exp.repeats > 1 ? `<small>#${r.repeat_index + 1}</small>` : ''}
-              </button>`;
-            })
-            .join('')}
-        </div>`;
-}
-
-function patchOpenRunDrawerSwitcher(runId) {
-  if (ui.drawerRunId !== runId) return;
-  const existing = $('drawer-body')?.querySelector('.xray-switcher');
-  if (!existing) return;
-  const { exp } = findRunSummaryById(runId);
-  const nextHtml = renderRunSwitcherHtml(exp, runId);
-  if (!nextHtml) return;
-  const tmp = document.createElement('div');
-  tmp.innerHTML = nextHtml;
-  const nextEl = tmp.firstElementChild;
-  if (nextEl && existing.outerHTML !== nextEl.outerHTML) {
-    existing.replaceWith(nextEl);
-  }
-}
-
 function syncOpenRunDrawerAfterExperimentsUpdate() {
   const runId = ui.drawerRunId;
   if (!runId) return;
@@ -2915,8 +3026,6 @@ function syncOpenRunDrawerAfterExperimentsUpdate() {
   } else if (action === 'reload') {
     runDetailCache.delete(runId);
     void loadRunDetail(runId);
-  } else {
-    patchOpenRunDrawerSwitcher(runId);
   }
 }
 
@@ -3017,7 +3126,7 @@ function renderRunDrawer() {
         <button type="button" class="mini-btn run-id-btn" data-copy="${esc(runId)}" title="Copy run ID">⌘ ${esc(runId)}</button>
         <button type="button" id="drawer-close">Close</button>
       </div>
-    </div><div class="empty">Loading live agent calls, files &amp; worktree diff…</div>`;
+    </div><div class="empty">${cached?.error ? esc(cached.error) : 'Loading live agent activity…'}</div>`;
     drawer.hidden = false;
     backdrop.hidden = false;
     void loadLiveRunSnapshot(runId);
@@ -3101,8 +3210,6 @@ function renderRunDrawer() {
   const cachedTokens = isLive ? (liveSummary?.counters?.cached ?? 0) : run.cached_tokens || 0;
   const estCostUsd = isLive ? (liveSummary?.counters?.estCostUsd ?? 0) : run.est_cost_usd;
   const curPhase = liveSummary?.phase || liveSnap?.phase || run.status;
-
-  const switcherHtml = renderRunSwitcherHtml(exp, runId);
 
   const judgeHtml = !judge
     ? '<div class="empty">Not judged yet. Click <strong>Run Blind Judge</strong> on the experiment to grade this run with a read-only rubric.</div>'
@@ -3301,8 +3408,6 @@ function renderRunDrawer() {
       </div>
     </div>
 
-    ${switcherHtml}
-
     ${run.error ? `<p class="warning" style="color:var(--coral);margin-bottom:12px">${esc(run.error)}</p>` : ''}
 
     <div class="drawer-kpis">
@@ -3487,7 +3592,7 @@ function renderDrawer() {
     xray.byModel.length > 1
       ? `<div class="drawer-section">
         <h3>Models in session</h3>
-        <div class="scroll"><table><thead><tr><th>Model</th><th class="num">Events</th><th class="num">Tokens</th><th class="num">Cache</th><th class="num">Est. cost</th></tr></thead><tbody>${xray.byModel.map((m) => `<tr><td class="mono">${esc(m.model)}</td><td class="num">${m.count}</td><td class="num">${esc(compact(m.total))}</td><td class="num">${m.cacheRate !== null ? m.cacheRate.toFixed(0) + '%' : '—'}</td><td class="num">${esc(usd(m.cost))}</td></tr>`).join('')}</tbody></table></div>
+        <div class="scroll"><table><thead><tr><th>Model</th><th class="num">Events</th><th class="num">Tokens</th><th class="num">Cache</th><th class="num">Credits</th><th class="num">Est. cost</th></tr></thead><tbody>${xray.byModel.map((m) => `<tr><td class="mono">${esc(m.model)}</td><td class="num">${m.count}</td><td class="num">${esc(compact(m.total))}</td><td class="num">${m.cacheRate !== null ? m.cacheRate.toFixed(0) + '%' : '—'}</td><td class="num">${esc(fmtCredits(m.credits))}</td><td class="num">${esc(usd(m.cost))}</td></tr>`).join('')}</tbody></table></div>
       </div>`
       : '';
 
@@ -3501,6 +3606,7 @@ function renderDrawer() {
     <td class="num">${p.cacheRate !== null ? esc(compact(p.cached)) : '—'}</td>
     <td class="num">${esc(compact(p.output))}</td>
     <td class="num">${p.cacheRate !== null ? p.cacheRate.toFixed(0) + '%' : '—'}</td>
+    <td class="num">${esc(fmtCredits(p.credits))}</td>
     <td class="num">${esc(usd(p.cost))}</td>
   </tr>`
     )
@@ -3523,7 +3629,7 @@ function renderDrawer() {
     ${ideBtns ? `<div class="ide-bar">${ideBtns}</div>` : ''}
 
     <div class="drawer-kpis">
-      <div class="mini-kpi"><div class="k">Total tokens</div><div class="v">${esc(compact(s.total))}</div><div class="s">${esc(usd(s.cost))} est.</div></div>
+      <div class="mini-kpi"><div class="k">Total tokens</div><div class="v">${esc(compact(s.total))}</div><div class="s">${s.credits !== null ? `${esc(fmtCredits(s.credits))} cr · ` : ''}${esc(usd(s.cost))} est.</div></div>
       <div class="mini-kpi"><div class="k">Cache hit</div><div class="v">${s.cacheRate !== null ? s.cacheRate.toFixed(1) + '%' : '—'}</div><div class="s">${s.cacheRate !== null ? `${esc(compact(s.cached))} cached` : 'not reported'}</div></div>
       <div class="mini-kpi"><div class="k">Turns / pace</div><div class="v">${fmt(xray.turns)}</div><div class="s">${esc(compact(xray.avgPerTurn))}/turn</div></div>
       <div class="mini-kpi"><div class="k">Reasoning</div><div class="v">${s.output ? s.reasoningRate.toFixed(0) + '%' : '—'}</div><div class="s">${esc(compact(s.reasoning))} tok</div></div>
@@ -3551,7 +3657,7 @@ function renderDrawer() {
     <div class="drawer-section">
       <h3>Event timeline (${xray.points.length})</h3>
       <div class="event-log">
-        <table><thead><tr><th class="num">#</th><th>Time</th><th>Model</th><th class="num">Fresh in</th><th class="num">Cached</th><th class="num">Out</th><th class="num">Cache</th><th class="num">Est. $</th></tr></thead><tbody>${logRows}</tbody></table>
+        <table><thead><tr><th class="num">#</th><th>Time</th><th>Model</th><th class="num">Fresh in</th><th class="num">Cached</th><th class="num">Out</th><th class="num">Cache</th><th class="num">Credits</th><th class="num">Est. $</th></tr></thead><tbody>${logRows}</tbody></table>
       </div>
     </div>
   `;
@@ -3871,6 +3977,7 @@ function syncDraftVariantsFromDom() {
       id: prev.id || '',
       label: card.querySelector('[data-vf="label"]')?.value || `Variant ${i + 1}`,
       isBaseline: Boolean(card.querySelector('[data-vf="isBaseline"]')?.checked),
+      ...(prev.baseRef ? { baseRef: prev.baseRef } : {}),
       agent: expAdvancedHarness
         ? card.querySelector('[data-vf="agent"]')?.value || fallbackAgent
         : fallbackAgent,
@@ -4290,7 +4397,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
     setComboValue('exp-repo-combo', sourceExp.repo || '');
     f.elements.baseRef.value = sourceExp.base_ref || 'HEAD';
     f.elements.repeats.value = sourceExp.repeats || 1;
-    if (f.elements.concurrency) f.elements.concurrency.value = sourceExp.concurrency || 3;
+    if (f.elements.concurrency) f.elements.concurrency.value = sourceExp.concurrency || 1;
     f.elements.timeoutMin.value = Math.min(
       60,
       Math.max(1, Math.round((sourceExp.timeout_sec || 3600) / 60))
@@ -4320,7 +4427,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
     f.reset();
     f.elements.baseRef.value = 'HEAD';
     f.elements.repeats.value = 1;
-    if (f.elements.concurrency) f.elements.concurrency.value = 3;
+    if (f.elements.concurrency) f.elements.concurrency.value = 1;
     if (f.elements.verifyRetries) f.elements.verifyRetries.value = 3;
     f.elements.timeoutMin.value = 60;
     setComboValue('exp-repo-combo', defaultRepo);
@@ -4333,6 +4440,7 @@ function openExpModal(sourceExp = null, { isEdit = false } = {}) {
   $('exp-judge-fields').style.display = f.elements.judgeEnabled.checked ? '' : 'none';
   syncExpModalModeUi();
   syncExpHarnessUi();
+  syncExpConcurrencyWarning();
   renderDraftVariants();
   $('exp-modal').showModal();
   void loadExpRepoScripts(f.elements.repo.value, { preserveValue: Boolean(sourceExp) });
@@ -4552,6 +4660,12 @@ function patchLiveRunRow(d) {
     }
     const tokEl = row.querySelector(`[data-live-row-tokens="${idEsc}"]`);
     if (tokEl) tokEl.textContent = tok ? fmt(tok) : '—';
+    const credits = d.counters.credits;
+    const creditsEl = row.querySelector(`[data-live-row-credits="${idEsc}"]`);
+    if (creditsEl) {
+      creditsEl.textContent =
+        credits != null && (tok > 0 || credits > 0) ? fmtCredits(credits) : '—';
+    }
     const costEl = row.querySelector(`[data-live-row-cost="${idEsc}"]`);
     if (costEl) costEl.textContent = cost != null && (tok > 0 || cost > 0) ? usd(cost) : '—';
   }
@@ -4989,6 +5103,79 @@ document.addEventListener('pointermove', (e) => {
   const target = e.target.closest?.('[data-hud]');
   if (target) showHud(target.dataset.hud, e.clientX, e.clientY);
   else hideHud();
+  syncScatterHighlight(e.target);
+});
+
+const activeScatterHighlight = { panel: null, variantId: null };
+
+function syncScatterHighlight(eventTarget) {
+  const match = eventTarget?.closest?.('[data-scatter-variant]') || null;
+  const panel = match?.closest?.('.panel') || null;
+  const variantId = match?.dataset.scatterVariant || null;
+  if (panel === activeScatterHighlight.panel && variantId === activeScatterHighlight.variantId) {
+    return;
+  }
+
+  const prevPanel = activeScatterHighlight.panel;
+  if (prevPanel && prevPanel.isConnected) {
+    const prevBox = prevPanel.querySelector('[data-scatter-chart]');
+    prevBox?.classList.remove('has-highlight');
+    prevBox?.querySelectorAll('.scatter-dot.is-highlighted').forEach((el) => {
+      el.classList.remove('is-highlighted');
+    });
+    prevBox?.querySelectorAll('.scatter-crosshair-h, .scatter-crosshair-v').forEach((el) => {
+      el.classList.remove('is-visible');
+    });
+    prevPanel.querySelectorAll('tr.is-scatter-linked').forEach((el) => {
+      el.classList.remove('is-scatter-linked');
+    });
+  }
+
+  activeScatterHighlight.panel = panel;
+  activeScatterHighlight.variantId = variantId;
+  if (!panel || !variantId) return;
+
+  const box = panel.querySelector('[data-scatter-chart]');
+  if (box) {
+    let matchedDot = null;
+    for (const dot of box.querySelectorAll('.scatter-dot')) {
+      if (dot.dataset.scatterVariant === variantId) {
+        matchedDot = dot;
+        break;
+      }
+    }
+    if (matchedDot) {
+      box.classList.add('has-highlight');
+      matchedDot.classList.add('is-highlighted');
+      const color = matchedDot.style.getPropertyValue('--dot-color');
+      const chH = box.querySelector('.scatter-crosshair-h');
+      const chV = box.querySelector('.scatter-crosshair-v');
+      if (chH) {
+        chH.style.top = `${matchedDot.dataset.yPct}%`;
+        chH.style.setProperty('--highlight-color', color);
+        chH.classList.add('is-visible');
+      }
+      if (chV) {
+        chV.style.left = `${matchedDot.dataset.xPct}%`;
+        chV.style.setProperty('--highlight-color', color);
+        chV.classList.add('is-visible');
+      }
+    }
+  }
+
+  for (const row of panel.querySelectorAll('tr[data-scatter-variant]')) {
+    if (row.dataset.scatterVariant === variantId) {
+      row.classList.add('is-scatter-linked');
+    }
+  }
+}
+
+document.addEventListener('pointerleave', () => syncScatterHighlight(null));
+document.addEventListener('focusin', (e) => {
+  if (e.target?.closest?.('.scatter-dot')) syncScatterHighlight(e.target);
+});
+document.addEventListener('focusout', (e) => {
+  if (e.target?.closest?.('.scatter-dot')) syncScatterHighlight(null);
 });
 
 document.addEventListener('pointerup', (e) => {
@@ -5491,18 +5678,6 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  const switchRun = e.target.closest?.('[data-switch-run]');
-  if (switchRun) {
-    const rid = switchRun.dataset.switchRun;
-    const { run: summaryRun } = findRunSummaryById(rid);
-    const isLive = ui.expLiveRuns.has(rid) || summaryRun?.status === 'running';
-    ui.drawerRunId = rid;
-    if (isLive && ui.runDrawerTab === 'judge') ui.runDrawerTab = 'activity';
-    renderDrawer();
-    if (isLive) void loadLiveRunSnapshot(rid);
-    return;
-  }
-
   const actFilterBtn = e.target.closest?.('button[data-activity-filter]');
   if (actFilterBtn) {
     ui.runActivityFilter = actFilterBtn.dataset.activityFilter;
@@ -5619,12 +5794,10 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  const hsortEl = e.target.closest?.('[data-hsort]');
-  if (hsortEl) {
-    const k = hsortEl.dataset.hsort;
-    const ascDefault = k === 'model' || k === 'duration' || k === 'tokens' || k === 'cost';
-    if (ui.hsSort.key === k) ui.hsSort.dir *= -1;
-    else ui.hsSort = { key: k, dir: ascDefault ? 1 : -1 };
+  const tsortEl = e.target.closest?.('[data-tsort]');
+  if (tsortEl) {
+    ui.sorts = toggleTableSort(ui.sorts, tsortEl.dataset.tsort, tsortEl.dataset.tkey);
+    persistTableSorts();
     render();
     return;
   }
@@ -5741,15 +5914,6 @@ document.addEventListener('click', (e) => {
     return;
   }
 
-  const bsortEl = e.target.closest?.('[data-bsort]');
-  if (bsortEl) {
-    const k = bsortEl.dataset.bsort;
-    if (ui.branchSort.key === k) ui.branchSort.dir *= -1;
-    else ui.branchSort = { key: k, dir: -1 };
-    render();
-    return;
-  }
-
   const filterBtn = e.target.closest?.('[data-filter-type]');
   if (filterBtn) {
     const type = filterBtn.dataset.filterType;
@@ -5775,15 +5939,6 @@ document.addEventListener('click', (e) => {
     ui.customDay = ui.customDay === d ? null : d;
     persistSelections();
     connectStream();
-    render();
-    return;
-  }
-
-  const sortEl = e.target.closest?.('[data-sort]');
-  if (sortEl) {
-    const k = sortEl.dataset.sort;
-    if (ui.sessionSort.key === k) ui.sessionSort.dir *= -1;
-    else ui.sessionSort = { key: k, dir: -1 };
     render();
     return;
   }
@@ -5972,6 +6127,16 @@ $('drawer').addEventListener(
   true
 );
 
+function syncExpConcurrencyWarning() {
+  const f = $('expform');
+  const warn = $('exp-concurrency-warn');
+  if (!f || !warn) return;
+  warn.hidden = !(Number(f.elements.concurrency?.value) > 1);
+}
+
+$('expform')?.elements?.concurrency?.addEventListener('input', syncExpConcurrencyWarning);
+$('expform')?.elements?.concurrency?.addEventListener('change', syncExpConcurrencyWarning);
+
 $('expform').addEventListener('submit', async (e) => {
   e.preventDefault();
   syncDraftVariantsFromDom();
@@ -6004,7 +6169,7 @@ $('expform').addEventListener('submit', async (e) => {
       repo: f.elements.repo.value,
       baseRef: f.elements.baseRef.value || 'HEAD',
       repeats: Number(f.elements.repeats.value) || 1,
-      concurrency: Math.min(8, Math.max(1, Number(f.elements.concurrency?.value) || 3)),
+      concurrency: Math.min(8, Math.max(1, Number(f.elements.concurrency?.value) || 1)),
       verifyRetries: Number.isFinite(verifyRetries) ? verifyRetries : 3,
       timeoutSec: Math.round((Number(f.elements.timeoutMin.value) || 60) * 60),
       prompt: f.elements.prompt.value,

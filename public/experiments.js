@@ -29,6 +29,13 @@ const compact = (n) => {
 };
 const usd = (n) =>
   !Number.isFinite(n) ? '—' : n >= 100 ? '$' + Math.round(n).toLocaleString() : '$' + n.toFixed(3);
+const fmtCredits = (x) => {
+  if (x === null || x === undefined || !Number.isFinite(x)) return '—';
+  if (x === 0) return '0';
+  if (x < 10) return x.toFixed(2);
+  if (x < 1000) return x.toFixed(1);
+  return Math.round(x).toLocaleString();
+};
 const fmtDur = (ms) => {
   if (!Number.isFinite(ms) || ms < 0) return '—';
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -37,6 +44,178 @@ const fmtDur = (ms) => {
   const s = Math.round((ms % 60000) / 1000);
   return `${m}m ${s}s`;
 };
+
+const VARIANT_PALETTE = [
+  '#8fe8ad',
+  '#7ab0e4',
+  '#bda2ea',
+  '#e7c079',
+  '#f39a85',
+  '#5cd6d6',
+  '#f28ec2',
+  '#b8e372',
+  '#ffaa6e',
+  '#8c9eff',
+  '#4fd1a5',
+  '#f5d76e',
+  '#e082e0',
+  '#6bc5f8',
+  '#f07c92',
+  '#a5d6ff'
+];
+
+export function variantColorAt(index) {
+  if (index < VARIANT_PALETTE.length) return VARIANT_PALETTE[index];
+  const hue = Math.round(((index - VARIANT_PALETTE.length) * 137.508 + 22) % 360);
+  return `hsl(${hue} 74% 68%)`;
+}
+
+export function buildVariantColorMap(variants = []) {
+  const map = new Map();
+  variants.forEach((v, i) => {
+    const id = v?.variantId ?? v?.id;
+    if (id != null && !map.has(id)) map.set(id, variantColorAt(i));
+  });
+  return map;
+}
+
+function computeAxisBounds(values, minSpanFallback) {
+  const rawMin = Math.min(...values);
+  const rawMax = Math.max(...values);
+  const span = rawMax - rawMin;
+  if (span <= 0) {
+    return {
+      min: 0,
+      max: Math.max(rawMax * 1.15, minSpanFallback)
+    };
+  }
+  const min = rawMin <= rawMax * 0.15 ? 0 : rawMin;
+  return { min, max: rawMax };
+}
+
+export function computeScatterLayout(summary, colorMap = buildVariantColorMap(summary?.variants)) {
+  const pts = (summary?.variants || [])
+    .map((v) => ({
+      v,
+      x: v.tokensPerSuccess ?? v.medianTokens,
+      y: v.medianDurationMs
+    }))
+    .filter((p) => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.y) && p.y >= 0);
+  if (pts.length < 2) return null;
+
+  const xBounds = computeAxisBounds(
+    pts.map((p) => p.x),
+    1
+  );
+  const yBounds = computeAxisBounds(
+    pts.map((p) => p.y),
+    1000
+  );
+  const xSpan = xBounds.max - xBounds.min || 1;
+  const ySpan = yBounds.max - yBounds.min || 1;
+
+  const hasQuality = pts.some(
+    (p) => Number.isFinite(p.v.humanScore) || Number.isFinite(p.v.judgeScore)
+  );
+  const points = pts.map((p, i) => {
+    const rawQ = Number.isFinite(p.v.humanScore)
+      ? p.v.humanScore
+      : Number.isFinite(p.v.judgeScore)
+        ? p.v.judgeScore
+        : null;
+    const isUnrated = hasQuality && rawQ === null;
+    const diameter =
+      rawQ !== null ? (6 + Math.max(0, Math.min(5, rawQ)) * 1.3) * 2 : isUnrated ? 14 : 16;
+    const xPct = Math.max(0, Math.min(100, ((p.x - xBounds.min) / xSpan) * 100));
+    const yPct = Math.max(0, Math.min(100, (1 - (p.y - yBounds.min) / ySpan) * 100));
+    const color = colorMap.get(p.v.variantId) || variantColorAt(i);
+    return { ...p, q: rawQ, isUnrated, diameter, xPct, yPct, color };
+  });
+  const hasUnrated = points.some((p) => p.isUnrated);
+
+  return { points, xBounds, yBounds, hasQuality, hasUnrated };
+}
+
+export function renderExperimentScatter(
+  summary,
+  { colorMap = buildVariantColorMap(summary?.variants), registerHud = () => '' } = {}
+) {
+  const layout = computeScatterLayout(summary, colorMap);
+  if (!layout) return '';
+  const { points, xBounds, yBounds, hasQuality, hasUnrated } = layout;
+
+  const dots = points
+    .toSorted((a, b) => b.diameter - a.diameter)
+    .map((p) => {
+      const qualBits = [];
+      if (Number.isFinite(p.v.judgeScore)) qualBits.push(`Judge ${p.v.judgeScore.toFixed(1)}/5`);
+      if (Number.isFinite(p.v.humanScore)) qualBits.push(`★ ${p.v.humanScore.toFixed(1)}/5`);
+      if (p.isUnrated) qualBits.push('Unrated');
+      const hid = registerHud({
+        title: p.v.label,
+        subtitle: `Pass ${p.v.passedRuns}/${p.v.completedRuns} · ${fmtDur(p.y)}${qualBits.length ? ` · ${qualBits.join(' · ')}` : ''}`,
+        stats: {
+          uncached: Math.max(0, (p.v.medianInput || 0) - (p.v.medianCached || 0)),
+          cached: p.v.medianCached || 0,
+          input: p.v.medianInput || 0,
+          cacheRate: p.v.cacheRate || 0,
+          visibleOutput: Math.max(0, (p.v.medianOutput || 0) - (p.v.medianReasoning || 0)),
+          reasoning: p.v.medianReasoning || 0,
+          total: p.v.medianTokens || 0
+        },
+        foot: `Est. ${usd(p.v.medianCostUsd)} · Tok/pass ${p.v.tokensPerSuccess ? fmt(p.v.tokensPerSuccess) : '—'}`
+      });
+      return `<button
+        type="button"
+        class="scatter-dot${p.v.isEffectiveBaseline ? ' is-baseline' : ''}${p.isUnrated ? ' is-unrated' : ''}"
+        data-scatter-variant="${esc(p.v.variantId)}"
+        ${hid ? `data-hud="${esc(hid)}"` : ''}
+        data-x-pct="${p.xPct.toFixed(2)}"
+        data-y-pct="${p.yPct.toFixed(2)}"
+        aria-label="${esc(`${p.v.label}: ${fmtDur(p.y)}, ${compact(p.x)} tok/pass${p.q !== null ? `, quality ${p.q.toFixed(1)}/5` : ''}`)}"
+        style="left:${p.xPct.toFixed(2)}%;top:${p.yPct.toFixed(2)}%;--dot-size:${p.diameter.toFixed(1)}px;--dot-color:${p.color}"
+      ></button>`;
+    })
+    .join('');
+
+  const xMid = (xBounds.min + xBounds.max) / 2;
+  const yMid = (yBounds.min + yBounds.max) / 2;
+  const legendParts = ['Lower-left = faster &amp; fewer tokens'];
+  if (hasQuality) legendParts.push('dot size = Human / AI Judge score');
+  if (hasUnrated) legendParts.push('hollow = unrated');
+  legendParts.push('dashed ring = baseline');
+  return `<div class="exp-scatter" data-scatter-chart>
+    <div class="panel-head" style="margin-bottom:8px">
+      <h3>Time vs Tokens trade-off</h3>
+      <span class="muted">${legendParts.join(' · ')}</span>
+    </div>
+    <div class="scatter-layout">
+      <div class="scatter-y-axis mono" aria-hidden="true">
+        <span>${esc(fmtDur(yBounds.max))}</span>
+        <span>${esc(fmtDur(yMid))}</span>
+        <span>${esc(fmtDur(yBounds.min))}</span>
+      </div>
+      <div class="scatter-plot" role="img" aria-label="Time vs Tokens trade-off scatter plot">
+        <div class="scatter-canvas">
+          <div class="scatter-grid-h" style="top:0%"></div>
+          <div class="scatter-grid-h" style="top:50%"></div>
+          <div class="scatter-grid-h" style="top:100%"></div>
+          <div class="scatter-grid-v" style="left:0%"></div>
+          <div class="scatter-grid-v" style="left:50%"></div>
+          <div class="scatter-grid-v" style="left:100%"></div>
+          <div class="scatter-crosshair-h" aria-hidden="true"></div>
+          <div class="scatter-crosshair-v" aria-hidden="true"></div>
+          ${dots}
+        </div>
+      </div>
+      <div class="scatter-x-axis mono" aria-hidden="true">
+        <span>${esc(xBounds.min === 0 ? '0' : compact(xBounds.min))}</span>
+        <span>${esc(compact(xMid))}</span>
+        <span>${esc(compact(xBounds.max))} tok/pass →</span>
+      </div>
+    </div>
+  </div>`;
+}
 
 function labelForCandidate(arena, candLabel, blindMode) {
   if (blindMode) return candLabel;
@@ -564,6 +743,7 @@ export function buildStandaloneReportHtml(exp, runDetailsById = new Map()) {
         <td>${x.passedRuns}/${x.completedRuns}</td>
         <td>${x.medianDurationMs != null ? fmtDur(x.medianDurationMs) : '—'}</td>
         <td>${x.medianTokens != null ? fmt(x.medianTokens) : '—'}</td>
+        <td>${esc(fmtCredits(x.medianCredits))}</td>
         <td>${x.medianCostUsd != null ? usd(x.medianCostUsd) : '—'}</td>
         <td>${x.medianDiffFiles != null ? `+${Math.round(x.medianDiffAdded || 0)}/-${Math.round(x.medianDiffDeleted || 0)} (${Math.round(x.medianDiffFiles)}f)` : '—'}</td>
         <td>${x.medianDiffOverlapPct != null ? `${x.medianDiffOverlapPct.toFixed(0)}%` : '—'}</td>
@@ -590,7 +770,7 @@ export function buildStandaloneReportHtml(exp, runDetailsById = new Map()) {
 <meta charset="utf-8"/>
 <title>${esc(exp.name)} — Token Lab Report</title>
 <style>
-  body{font-family:system-ui,-apple-system,sans-serif;background:#0e1318;color:#e6edf3;max-width:1100px;margin:28px auto;padding:0 18px;line-height:1.5}
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0e1318;color:#e6edf3;max-width:1600px;margin:28px auto;padding:0 18px;line-height:1.5}
   h1,h2,h3{margin:0 0 8px} .muted{color:#8b949e} .card{background:#161d24;border:1px solid #2b3540;border-radius:10px;padding:16px;margin:14px 0}
   table{width:100%;border-collapse:collapse;font-size:13px} th,td{text-align:left;padding:8px;border-bottom:1px solid #26303a}
   th{color:#8b949e;font-weight:600} pre{background:#0b0f14;padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-word}
@@ -612,7 +792,7 @@ export function buildStandaloneReportHtml(exp, runDetailsById = new Map()) {
   <div class="card">
     <h2>Scorecard</h2>
     <table>
-      <thead><tr><th>Contestant</th><th>Passed</th><th>Time</th><th>Tokens</th><th>Est. $</th><th>Diff</th><th>Overlap</th><th>Judge</th><th>Score/$</th></tr></thead>
+      <thead><tr><th>Contestant</th><th>Passed</th><th>Time</th><th>Tokens</th><th>Credits</th><th>Est. $</th><th>Diff</th><th>Overlap</th><th>Judge</th><th>Score/$</th></tr></thead>
       <tbody>${rowsHtml}</tbody>
     </table>
   </div>
@@ -1140,7 +1320,7 @@ export function createReplayWizardController({
       if (form.elements.verifyRetries) {
         form.elements.verifyRetries.value = sourceExp.verify_retries ?? 3;
       }
-      if (form.elements.concurrency) form.elements.concurrency.value = sourceExp.concurrency || 3;
+      if (form.elements.concurrency) form.elements.concurrency.value = sourceExp.concurrency || 1;
       form.elements.timeoutMin.value = Math.min(
         60,
         Math.max(1, Math.round((sourceExp.timeout_sec || 3600) / 60))
@@ -1193,6 +1373,7 @@ export function createReplayWizardController({
       lastAutoVerifyCmd = '';
       lastAutoSetupCmd = '';
       if (form.elements.verifyRetries) form.elements.verifyRetries.value = 3;
+      if (form.elements.concurrency) form.elements.concurrency.value = 1;
       form.elements.includeOriginal.checked = true;
       setComboValue('replay-pr-tests-combo', 'tdd');
       form.elements.verifyOriginal.checked = false;
@@ -1203,6 +1384,7 @@ export function createReplayWizardController({
     state.search = '';
     syncModalModeUi();
     syncHarnessUi();
+    syncConcurrencyWarning();
     renderModelsList();
     renderInspectedSummary();
 
@@ -1235,9 +1417,19 @@ export function createReplayWizardController({
     } catch {}
   }
 
+  function syncConcurrencyWarning() {
+    const form = document.getElementById('replayform');
+    const warn = document.getElementById('replay-concurrency-warn');
+    if (!form || !warn) return;
+    warn.hidden = !(Number(form.elements.concurrency?.value) > 1);
+  }
+
   function bindEvents() {
     const dlg = replayModalEl();
     if (!dlg) return;
+    const replayConc = document.getElementById('replayform')?.elements?.concurrency;
+    replayConc?.addEventListener('input', syncConcurrencyWarning);
+    replayConc?.addEventListener('change', syncConcurrencyWarning);
 
     initCombo('replay-repo-combo', {
       searchable: true,
@@ -1499,7 +1691,7 @@ export function createReplayWizardController({
           verifyCmd: form.elements.verifyCmd.value.trim(),
           verifyRetries: Number.isFinite(verifyRetries) ? verifyRetries : 3,
           repeats: isEdit && saveOnly ? state.editingRepeats || 1 : 1,
-          concurrency: Math.min(8, Math.max(1, Number(form.elements.concurrency?.value) || 3)),
+          concurrency: Math.min(8, Math.max(1, Number(form.elements.concurrency?.value) || 1)),
           timeoutSec: Math.round((Number(form.elements.timeoutMin.value) || 60) * 60),
           source: {
             kind: state.inspected.kind,
@@ -1603,7 +1795,7 @@ export function shouldRefreshRunDrawer({
   summaryRun
 }) {
   if (!wasRendered) return 'render';
-  if (isLive) return !wasLive || !hasLiveSnap ? 'render' : 'switcher';
+  if (isLive) return !wasLive || !hasLiveSnap ? 'render' : 'none';
   if (!cached) return 'reload';
   if (wasLive) return 'render';
   if (
@@ -1616,5 +1808,5 @@ export function shouldRefreshRunDrawer({
   ) {
     return 'reload';
   }
-  return 'switcher';
+  return 'none';
 }

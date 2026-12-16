@@ -735,3 +735,107 @@ test('freehand sessions parse journal model_call events, metadata, and previews'
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('copilot CLI and VS Code Copilot Chat extract reported credits', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'token-lab-credits-'));
+  try {
+    // 1. Copilot CLI session.usage_record totalNanoAiu -> credits
+    const cliFile = path.join(dir, 'events.jsonl');
+    await writeFile(
+      cliFile,
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: '2026-12-10T10:00:00Z',
+          data: {
+            sessionId: 'cli-cr-1',
+            context: { cwd: '/repo/a' },
+            selectedModel: 'gpt-6.1-terra'
+          }
+        }),
+        JSON.stringify({
+          type: 'session.usage_record',
+          timestamp: '2026-12-10T10:00:05Z',
+          data: {
+            usage: {
+              model: 'gpt-6.1-terra',
+              inputTokens: 10000,
+              cacheReadTokens: 2000,
+              outputTokens: 500,
+              copilotUsage: { totalNanoAiu: 2658635000 }
+            }
+          }
+        })
+      ].join('\n') + '\n'
+    );
+    const cliParsed = await parseCopilot(cliFile);
+    assert.equal(cliParsed.events.length, 1);
+    assert.ok(Math.abs(cliParsed.events[0].credits - 2.658635) < 1e-9);
+
+    // 2. Copilot CLI session.shutdown accountingSnapshot.modelMetrics fallback
+    const sdFile = path.join(dir, 'shutdown-events.jsonl');
+    await writeFile(
+      sdFile,
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: '2026-12-10T11:00:00Z',
+          data: { sessionId: 'cli-cr-2', context: { cwd: '/repo/a' } }
+        }),
+        JSON.stringify({
+          type: 'session.shutdown',
+          timestamp: '2026-12-10T11:02:00Z',
+          data: {
+            accountingSnapshot: {
+              modelMetrics: {
+                'claude-sonnet-5.5': {
+                  usage: { inputTokens: 50000, cacheReadTokens: 40000, outputTokens: 1000 },
+                  totalNanoAiu: 12500000000
+                }
+              }
+            }
+          }
+        })
+      ].join('\n') + '\n'
+    );
+    const sdParsed = await parseCopilot(sdFile);
+    assert.equal(sdParsed.events.length, 1);
+    assert.equal(sdParsed.events[0].credits, 12.5);
+
+    // 3. VS Code Copilot Chat .jsonl copilotCredits patch
+    const wsDir = path.join(dir, 'ws', 'chatSessions');
+    await mkdir(wsDir, { recursive: true });
+    const chatFile = path.join(wsDir, 'chat.jsonl');
+    await writeFile(
+      chatFile,
+      [
+        JSON.stringify({
+          kind: 0,
+          v: { sessionId: 'chat-cr-1', creationDate: 1765360800000, requests: [] }
+        }),
+        JSON.stringify({
+          kind: 2,
+          k: ['requests'],
+          v: [
+            { timestamp: 1765360801000, modelId: 'copilot/claude-sonnet-5-5' },
+            {
+              timestamp: 1765360802000,
+              modelId: 'copilot/gpt-4o',
+              promptTokens: 1000,
+              completionTokens: 200
+            }
+          ]
+        }),
+        JSON.stringify({ kind: 1, k: ['requests', 0, 'promptTokens'], v: 50000 }),
+        JSON.stringify({ kind: 1, k: ['requests', 0, 'completionTokens'], v: 2000 }),
+        JSON.stringify({ kind: 1, k: ['requests', 0, 'copilotCredits'], v: 18.80774 })
+      ].join('\n') + '\n'
+    );
+    const chatParsed = await parseVscodeCopilot(chatFile, '/repo/a');
+    assert.equal(chatParsed.events.length, 2);
+    assert.equal(chatParsed.events[0].credits, 18.80774);
+    assert.equal(chatParsed.events[1].credits, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

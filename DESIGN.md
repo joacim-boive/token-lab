@@ -136,7 +136,7 @@ Every button must use an existing class suited to its container. Never mix full-
 
 ## 8. Layout & Responsiveness
 
-- **Container**: `main` max-width `1360px`, centered, `28px 28px 44px` padding (`18px 14px 32px` at `<=720px`).
+- **Container**: `main` max-width `1920px` (fills laptop and 1080p screens edge-to-edge), centered, `24px 24px 44px` padding (`18px 14px 32px` at `<=720px`).
 - **Grids**:
   - `.grid`: 4-column KPI strip (`2` columns `<=1020px`, `1` column `<=440px`).
   - `.split`: `1.45fr 1fr` main chart + breakdown (`1fr` `<=1020px`).

@@ -30,6 +30,7 @@ import {
   runAdversarialArena
 } from './arena.mjs';
 import {
+  classifyConfigPath,
   getPersonalSkillRoots,
   getRepoSkillRoots,
   inspectConfigContext,
@@ -218,10 +219,13 @@ CREATE TABLE IF NOT EXISTS repo_prefs(
     db.exec('ALTER TABLE experiments ADD COLUMN arena_result_json TEXT');
   }
   if (!expCols.has('concurrency')) {
-    db.exec('ALTER TABLE experiments ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 3');
+    db.exec('ALTER TABLE experiments ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 1');
   }
   if (!expCols.has('verify_retries')) {
     db.exec('ALTER TABLE experiments ADD COLUMN verify_retries INTEGER NOT NULL DEFAULT 3');
+  }
+  if (!expCols.has('idle_timeout_sec')) {
+    db.exec('ALTER TABLE experiments ADD COLUMN idle_timeout_sec INTEGER NOT NULL DEFAULT 0');
   }
   if (!expCols.has('cancel_requested')) {
     db.exec('ALTER TABLE experiments ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0');
@@ -258,6 +262,9 @@ CREATE TABLE IF NOT EXISTS repo_prefs(
   }
   if (!runCols.has('trace_metrics_json')) {
     db.exec('ALTER TABLE experiment_runs ADD COLUMN trace_metrics_json TEXT');
+  }
+  if (!runCols.has('credits')) {
+    db.exec('ALTER TABLE experiment_runs ADD COLUMN credits REAL');
   }
 }
 
@@ -353,13 +360,21 @@ function clampVerifyRetries(value, fallback = 3) {
   return Number.isFinite(n) ? Math.min(10, Math.max(0, Math.round(n))) : fallback;
 }
 
+function clampIdleTimeoutSec(value, fallback = 0) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(3600, Math.max(15, Math.round(n)));
+}
+
 function hydrateExperimentRow(row) {
   if (!row) return null;
   return {
     ...row,
     mode: row.mode || 'ab',
-    concurrency: Math.min(8, Math.max(1, Math.round(Number(row.concurrency ?? 3) || 3))),
+    concurrency: Math.min(8, Math.max(1, Math.round(Number(row.concurrency ?? 1) || 1))),
     verify_retries: clampVerifyRetries(row.verify_retries, 3),
+    idle_timeout_sec: clampIdleTimeoutSec(row.idle_timeout_sec, 0),
     keep_worktrees: Boolean(row.keep_worktrees),
     variants: parseJsonSafe(row.variants_json, []),
     judge: parseJsonSafe(row.judge_json, { enabled: false }),
@@ -414,7 +429,7 @@ function hydrateRunFull(row) {
   };
 }
 
-const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,verify_attempts,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,config_snapshot_json,trace_metrics_json,human_score,human_notes,session_id,worktree_path,error,(length(diff_patch)>0) AS has_diff,(length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace,(length(final_response)>0) AS has_final_response`;
+const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,credits,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,verify_attempts,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,config_snapshot_json,trace_metrics_json,human_score,human_notes,session_id,worktree_path,error,(length(diff_patch)>0) AS has_diff,(length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace,(length(final_response)>0) AS has_final_response`;
 
 export function listExperiments(db) {
   const exps = db
@@ -540,6 +555,9 @@ export function normalizeExperimentSpec(raw) {
         .trim()
         .slice(0, 120) ||
       `${agent}${model ? ` · ${model}` : ''}${rtk !== 'off' ? ` · rtk:${rtk}` : ''}`;
+    const baseRef = String(v?.baseRef ?? '')
+      .trim()
+      .slice(0, 200);
     let id = String(v?.id ?? `v-${idx + 1}`).trim() || `v-${idx + 1}`;
     while (usedIds.has(id)) id = `${id}-${idx + 1}`;
     usedIds.add(id);
@@ -547,6 +565,7 @@ export function normalizeExperimentSpec(raw) {
       id,
       label,
       isBaseline: Boolean(v?.isBaseline),
+      ...(baseRef ? { baseRef } : {}),
       agent,
       model,
       effort,
@@ -563,12 +582,13 @@ export function normalizeExperimentSpec(raw) {
   if (!variants.some((v) => v.isBaseline)) variants[0].isBaseline = true;
 
   const repeats = Math.min(10, Math.max(1, Math.round(Number(raw.repeats ?? 1) || 1)));
-  const concurrency = Math.min(8, Math.max(1, Math.round(Number(raw.concurrency ?? 3) || 3)));
+  const concurrency = Math.min(8, Math.max(1, Math.round(Number(raw.concurrency ?? 1) || 1)));
   const verifyRetries = clampVerifyRetries(raw.verifyRetries, 3);
   const timeoutSec = Math.min(
     3600,
     Math.max(15, Math.round(Number(raw.timeoutSec ?? 3600) || 3600))
   );
+  const idleTimeoutSec = clampIdleTimeoutSec(raw.idleTimeoutSec, 0);
 
   const rawJudge = raw.judge && typeof raw.judge === 'object' ? raw.judge : {};
   const judge = {
@@ -652,6 +672,7 @@ export function normalizeExperimentSpec(raw) {
     concurrency,
     verifyRetries,
     timeoutSec,
+    idleTimeoutSec,
     keepWorktrees: Boolean(raw.keepWorktrees),
     variants,
     judge,
@@ -1028,8 +1049,8 @@ export function createExperimentRecord(db, spec, baseSha, { status = 'queued' } 
   const initialStatus = status === 'draft' ? 'draft' : 'queued';
 
   db.prepare(
-    `INSERT INTO experiments(id,name,mode,repo,base_ref,base_sha,prompt,setup_cmd,verify_cmd,repeats,concurrency,verify_retries,timeout_sec,keep_worktrees,variants_json,judge_json,source_json,arena_config_json,status,error,created_at,finished_at)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`
+    `INSERT INTO experiments(id,name,mode,repo,base_ref,base_sha,prompt,setup_cmd,verify_cmd,repeats,concurrency,verify_retries,timeout_sec,idle_timeout_sec,keep_worktrees,variants_json,judge_json,source_json,arena_config_json,status,error,created_at,finished_at)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)`
   ).run(
     id,
     spec.name,
@@ -1041,9 +1062,10 @@ export function createExperimentRecord(db, spec, baseSha, { status = 'queued' } 
     spec.setupCmd,
     spec.verifyCmd,
     spec.repeats,
-    spec.concurrency ?? 3,
+    spec.concurrency ?? 1,
     clampVerifyRetries(spec.verifyRetries, 3),
     spec.timeoutSec,
+    clampIdleTimeoutSec(spec.idleTimeoutSec, 0),
     spec.keepWorktrees ? 1 : 0,
     JSON.stringify(spec.variants),
     JSON.stringify(spec.judge),
@@ -1091,9 +1113,10 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
     spec.setupCmd,
     spec.verifyCmd,
     spec.repeats,
-    spec.concurrency ?? 3,
+    spec.concurrency ?? 1,
     clampVerifyRetries(spec.verifyRetries, 3),
     spec.timeoutSec,
+    clampIdleTimeoutSec(spec.idleTimeoutSec, 0),
     spec.keepWorktrees ? 1 : 0,
     JSON.stringify(spec.variants),
     JSON.stringify(spec.judge),
@@ -1109,7 +1132,7 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
       db.prepare(
         `UPDATE experiments
          SET name=?, mode=?, repo=?, base_ref=?, base_sha=?, prompt=?, setup_cmd=?, verify_cmd=?,
-             repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, keep_worktrees=?,
+             repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, idle_timeout_sec=?, keep_worktrees=?,
              variants_json=?, judge_json=?, source_json=?, arena_config_json=?,
              arena_result_json=NULL, status=?, cancel_requested=0, error='', finished_at=NULL
          WHERE id=?`
@@ -1120,7 +1143,7 @@ export function updateExperimentRecord(db, id, spec, baseSha, { rerun = false } 
       db.prepare(
         `UPDATE experiments
          SET name=?, mode=?, repo=?, base_ref=?, base_sha=?, prompt=?, setup_cmd=?, verify_cmd=?,
-             repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, keep_worktrees=?,
+             repeats=?, concurrency=?, verify_retries=?, timeout_sec=?, idle_timeout_sec=?, keep_worktrees=?,
              variants_json=?, judge_json=?, source_json=?, arena_config_json=?
          WHERE id=?`
       ).run(...cols);
@@ -1186,6 +1209,7 @@ export function startExperimentRecord(db, id, { reset = false } = {}) {
           prompt: exp.prompt,
           setupCmd: exp.setup_cmd,
           verifyCmd: exp.verify_cmd,
+          idleTimeoutSec: exp.idle_timeout_sec,
           repeats: exp.repeats,
           concurrency: exp.concurrency,
           verifyRetries: exp.verify_retries,
@@ -1253,6 +1277,7 @@ export function spawnManaged(
     cwd,
     env,
     timeoutMs = 600000,
+    idleTimeoutMs = 0,
     signal,
     onLine,
     killGraceMs = 4000,
@@ -1281,9 +1306,11 @@ export function spawnManaged(
     let outBuf = '';
     let errBuf = '';
     let timedOut = false;
+    let idleTimedOut = false;
     let aborted = false;
     let settled = false;
     let graceTimer = null;
+    let idleTimer = null;
 
     const killTree = (sig) => {
       if (!child.pid) return;
@@ -1323,7 +1350,20 @@ export function spawnManaged(
         : null;
     if (timer) timer.unref();
 
+    const resetIdleTimer = () => {
+      if (!(idleTimeoutMs > 0)) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleTimedOut = true;
+        timedOut = true;
+        terminate();
+      }, idleTimeoutMs);
+      idleTimer.unref();
+    };
+    resetIdleTimer();
+
     const feed = (chunk, stream) => {
+      resetIdleTimer();
       const text = chunk.toString('utf8');
       if (stream === 'stdout') {
         if (stdoutBytes < maxStdoutBytes) {
@@ -1355,6 +1395,7 @@ export function spawnManaged(
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
+      if (idleTimer) clearTimeout(idleTimer);
       if (graceTimer) clearTimeout(graceTimer);
       if (signal) signal.removeEventListener('abort', onAbort);
     };
@@ -1378,6 +1419,7 @@ export function spawnManaged(
         stdout,
         stderr,
         timedOut,
+        idleTimedOut,
         aborted
       });
     });
@@ -1593,6 +1635,36 @@ async function snapshotFiles(wtDir, relPaths) {
   return new Map(entries);
 }
 
+const WORKTREE_SKILL_RE = /(?:^|\/)\.(?:github|agents|claude)\/skills\/.+/i;
+const WORKTREE_README_RE = /(?:^|\/)README\.md$/i;
+
+async function discoverStripConfigPaths(wtDir, variant, gitBin = 'git') {
+  const stripInstr = variant.instructions === 'none';
+  const stripSkills = variant.skills?.mode === 'none';
+  if (!stripInstr && !stripSkills) return [];
+  try {
+    const { stdout } = await execFileAsync(gitBin, ['-C', wtDir, 'ls-files', '-z'], {
+      timeout: 10000,
+      maxBuffer: 8 * 1024 * 1024
+    });
+    const matched = [];
+    for (const rel of stdout.split('\0')) {
+      if (!rel) continue;
+      if (
+        stripInstr &&
+        (classifyConfigPath(rel)?.kind === 'instruction' || WORKTREE_README_RE.test(rel))
+      ) {
+        matched.push(rel);
+      } else if (stripSkills && WORKTREE_SKILL_RE.test(rel)) {
+        matched.push(rel);
+      }
+    }
+    return matched;
+  } catch {
+    return [];
+  }
+}
+
 export async function applyVariantHarness(
   wtDir,
   runTmp,
@@ -1601,6 +1673,7 @@ export async function applyVariantHarness(
   signal,
   { configSnapshot = null, discoveredSkills = [] } = {}
 ) {
+  const gitBin = bins?.git || 'git';
   const overlayEntries = [];
   if (configSnapshot && Array.isArray(configSnapshot.entries)) {
     for (const entry of configSnapshot.entries) {
@@ -1612,11 +1685,32 @@ export async function applyVariantHarness(
     }
   }
 
+  const stripPaths = await discoverStripConfigPaths(wtDir, variant, gitBin);
   const candidatePaths = [
-    ...new Set([...RTK_CANDIDATE_FILES, ...overlayEntries.map((e) => e.relPath)])
+    ...new Set([...RTK_CANDIDATE_FILES, ...overlayEntries.map((e) => e.relPath), ...stripPaths])
   ];
   const before = await snapshotFiles(wtDir, candidatePaths);
   const env = { ...process.env };
+
+  // Physically strip project instruction / skill files when disabled so agents cannot discover and read them on disk.
+  if (stripPaths.length) {
+    await execFileAsync(
+      gitBin,
+      [
+        '--literal-pathspecs',
+        '-C',
+        wtDir,
+        'update-index',
+        '--assume-unchanged',
+        '--',
+        ...stripPaths
+      ],
+      { timeout: 10000 }
+    ).catch(() => {});
+    for (const rel of stripPaths) {
+      await rm(path.join(wtDir, rel), { force: true });
+    }
+  }
 
   // Apply snapshotted working-tree overlays (modified, added, untracked, or deleted).
   const appliedOverlays = [];
@@ -1741,13 +1835,15 @@ export async function applyVariantHarness(
     skillsUseWorkingTree: Boolean(variant.skills?.useWorkingTree),
     mcp: variant.mcp || 'off',
     mcpServers: variant.mcp === 'select' ? variant.mcpServers || [] : [],
-    overlaidFiles: appliedOverlays
+    overlaidFiles: appliedOverlays,
+    ...(stripPaths.length ? { strippedFiles: stripPaths } : {})
   };
 
   return { harnessRecords, customInstrDir, stagedSkillsDir, configSnapshotMeta };
 }
 
-export async function restoreHarnessFiles(wtDir, harnessRecords) {
+export async function restoreHarnessFiles(wtDir, harnessRecords, gitBin = 'git') {
+  const restoredDeleted = [];
   for (const rec of harnessRecords) {
     const abs = path.join(wtDir, rec.rel);
     if (rec.deletedByHarness) {
@@ -1761,6 +1857,7 @@ export async function restoreHarnessFiles(wtDir, harnessRecords) {
         await mkdir(path.dirname(abs), { recursive: true });
         await writeFile(abs, rec.originalBytes);
       }
+      restoredDeleted.push(rec.rel);
       continue;
     }
     let curBuf;
@@ -1794,6 +1891,21 @@ export async function restoreHarnessFiles(wtDir, harnessRecords) {
         await writeFile(abs, cleaned, 'utf8');
       }
     }
+  }
+  if (restoredDeleted.length) {
+    await execFileAsync(
+      gitBin,
+      [
+        '--literal-pathspecs',
+        '-C',
+        wtDir,
+        'update-index',
+        '--no-assume-unchanged',
+        '--',
+        ...restoredDeleted
+      ],
+      { timeout: 10000 }
+    ).catch(() => {});
   }
 }
 
@@ -1926,6 +2038,18 @@ export async function buildAgentInvocation(
   return { bin: bins.codex, args, env, usageFile: null, isolatedHome: codexHome };
 }
 
+function extractCopilotCredits(u, container = null) {
+  const nano =
+    u?.copilotUsage?.totalNanoAiu ??
+    u?.totalNanoAiu ??
+    container?.totalNanoAiu ??
+    container?.accountingSnapshot?.totalNanoAiu;
+  if (Number.isFinite(nano) && nano >= 0) return nano / 1e9;
+  const direct = u?.copilotCredits ?? container?.copilotCredits ?? u?.credits;
+  if (Number.isFinite(direct) && direct >= 0) return direct;
+  return null;
+}
+
 export function extractTelemetryFromLines(agent, lines, modelHint = 'unknown') {
   let input = 0;
   let cached = 0;
@@ -1934,6 +2058,8 @@ export function extractTelemetryFromLines(agent, lines, modelHint = 'unknown') {
   let turns = 0;
   let toolCalls = 0;
   let nativeCost = null;
+  let credits = 0;
+  let hasCredits = false;
   let resolvedModel = modelHint || 'unknown';
   let sessionId = null;
 
@@ -1977,6 +2103,11 @@ export function extractTelemetryFromLines(agent, lines, modelHint = 'unknown') {
         cached += Math.min(inp, num(u.cacheReadTokens ?? u.cached_input_tokens));
         output += out;
         reasoning += Math.min(out, num(u.reasoningTokens ?? u.reasoning_output_tokens));
+        const cr = extractCopilotCredits(u, d);
+        if (cr !== null) {
+          credits += cr;
+          hasCredits = true;
+        }
         if (u.model || u.responseModel) resolvedModel = u.model || u.responseModel;
       } else if (obj.type === 'result' && obj.usage) {
         const u = obj.usage;
@@ -1984,6 +2115,11 @@ export function extractTelemetryFromLines(agent, lines, modelHint = 'unknown') {
         cached = Math.min(input, num(u.cacheReadTokens ?? u.cached_input_tokens));
         output = num(u.outputTokens ?? u.output_tokens);
         reasoning = Math.min(output, num(u.reasoningTokens ?? u.reasoning_output_tokens));
+        const cr = extractCopilotCredits(u, obj);
+        if (cr !== null) {
+          credits = cr;
+          hasCredits = true;
+        }
       }
     } else if (agent === 'freehand') {
       const kind = obj.kind || obj.type;
@@ -2051,6 +2187,7 @@ export function extractTelemetryFromLines(agent, lines, modelHint = 'unknown') {
     reasoning,
     total,
     estCostUsd,
+    credits: hasCredits ? credits : null,
     turns,
     toolCalls,
     model: resolvedModel,
@@ -2060,6 +2197,7 @@ export function extractTelemetryFromLines(agent, lines, modelHint = 'unknown') {
 
 async function readUsageFallback(agent, { usageFile, isolatedHome, modelHint }) {
   if (agent === 'copilot') {
+    let fromUsageFile = null;
     if (usageFile) {
       const u = parseJsonSafe(await readFile(usageFile, 'utf8').catch(() => ''), null);
       if (u && typeof u === 'object') {
@@ -2076,18 +2214,20 @@ async function readUsageFallback(agent, { usageFile, isolatedHome, modelHint }) 
             num(src.reasoningTokens ?? src.reasoningOutputTokens ?? src.reasoning_output_tokens)
           );
           const model = src.model || u.model || modelHint || 'unknown';
-          return {
+          fromUsageFile = {
             input: inp,
             cached,
             output: out,
             reasoning,
             total: inp + out,
             estCostUsd: eventCost({ model, input: inp, cached, output: out, reasoning }).cost,
+            credits: extractCopilotCredits(src, u),
             turns: num(src.turns ?? u.turns),
             toolCalls: num(src.toolCalls ?? u.toolCalls),
             model,
             sessionId: u.sessionId || null
           };
+          if (fromUsageFile.credits !== null) return fromUsageFile;
         }
       }
     }
@@ -2098,6 +2238,9 @@ async function readUsageFallback(agent, { usageFile, isolatedHome, modelHint }) 
         const parsed = await parseCopilot(f);
         if (parsed.events.length) {
           const s = sumEvents(parsed.events);
+          if (fromUsageFile) {
+            return { ...fromUsageFile, credits: s.credits };
+          }
           return {
             input: s.input,
             cached: s.cached,
@@ -2105,6 +2248,7 @@ async function readUsageFallback(agent, { usageFile, isolatedHome, modelHint }) 
             reasoning: s.reasoning,
             total: s.total,
             estCostUsd: s.cost,
+            credits: s.credits,
             turns: parsed.turns,
             toolCalls: 0,
             model: parsed.events.at(-1)?.model || modelHint || 'unknown',
@@ -2113,6 +2257,7 @@ async function readUsageFallback(agent, { usageFile, isolatedHome, modelHint }) 
         }
       }
     }
+    if (fromUsageFile) return fromUsageFile;
   } else if (agent === 'codex' && isolatedHome) {
     const sessDir = path.join(isolatedHome, 'sessions');
     for await (const f of walk(sessDir)) {
@@ -2127,6 +2272,7 @@ async function readUsageFallback(agent, { usageFile, isolatedHome, modelHint }) 
           reasoning: s.reasoning,
           total: s.total,
           estCostUsd: s.cost,
+          credits: null,
           turns: parsed.turns,
           toolCalls: 0,
           model: parsed.events.at(-1)?.model || modelHint || 'unknown',
@@ -2134,6 +2280,72 @@ async function readUsageFallback(agent, { usageFile, isolatedHome, modelHint }) 
         };
       }
     }
+  }
+  return null;
+}
+
+const COPILOT_LOG_NOISE_RE =
+  /rt_managed_settings_ingest|native_managed_settings|rt_auth_org_policy|rt_network::tls_certs|connectors::startup|Skill load warning|failed to remove SDK hook|LSP plugin config warning|server\/discover returned an unusable JSON response/;
+const COPILOT_LOG_DIAG_RE =
+  /\b(?:429|50[0-4]|rate[-_\s]?limit|too many requests|retr(?:y|ying|ied)|back[-_\s]?off|timed?\s*out|timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|socket hang up|overloaded|capacity|upstream)\b|\[ERROR\]/i;
+
+export async function extractCopilotLogDiagnostics(
+  isolatedHome,
+  { includeTailOnEmpty = false, maxLines = 40, maxBytesPerFile = 262144 } = {}
+) {
+  if (!isolatedHome) return null;
+  const logsDir = path.join(isolatedHome, 'logs');
+  let entries;
+  try {
+    entries = (await readdir(logsDir)).filter((f) => f.endsWith('.log')).sort();
+  } catch {
+    return null;
+  }
+  if (!entries.length) return null;
+
+  const matched = [];
+  let newestTail = [];
+  for (const name of entries) {
+    const filePath = path.join(logsDir, name);
+    let text = '';
+    try {
+      const info = await stat(filePath);
+      if (info.size > maxBytesPerFile) {
+        const fh = await open(filePath, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(maxBytesPerFile);
+          const { bytesRead } = await fh.read(buf, 0, maxBytesPerFile, info.size - maxBytesPerFile);
+          text = buf.subarray(0, bytesRead).toString('utf8');
+        } finally {
+          await fh.close();
+        }
+      } else {
+        text = await readFile(filePath, 'utf8');
+      }
+    } catch {
+      continue;
+    }
+    const rawLines = text.split(/\r?\n/).filter((l) => l.trim());
+    newestTail = rawLines.slice(-15);
+    for (const line of rawLines) {
+      if (COPILOT_LOG_NOISE_RE.test(line)) continue;
+      if (COPILOT_LOG_DIAG_RE.test(line)) matched.push(line);
+    }
+  }
+
+  if (matched.length) {
+    return {
+      matchedCount: matched.length,
+      lines: matched.slice(-maxLines),
+      logFiles: entries
+    };
+  }
+  if (includeTailOnEmpty && newestTail.length) {
+    return {
+      matchedCount: 0,
+      lines: newestTail,
+      logFiles: entries
+    };
   }
   return null;
 }
@@ -2277,15 +2489,50 @@ function createMutex() {
   };
 }
 
-async function runPool(items, concurrency, worker) {
+export async function runPool(items, concurrency, worker, { keyOf } = {}) {
   if (!items.length) return;
   const limit = Math.max(1, Math.min(items.length, Math.round(Number(concurrency) || 1)));
-  let cursor = 0;
+  if (!keyOf) {
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: limit }, async () => {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          await worker(items[idx], idx);
+        }
+      })
+    );
+    return;
+  }
+
+  const pending = items.map((item, idx) => ({ item, idx, key: keyOf(item) || null }));
+  const activeKeys = new Set();
+  const waiters = [];
+  let failed = false;
+  const notify = () => {
+    while (waiters.length) waiters.shift()();
+  };
+
   await Promise.all(
     Array.from({ length: limit }, async () => {
-      while (cursor < items.length) {
-        const idx = cursor++;
-        await worker(items[idx], idx);
+      while (!failed && pending.length > 0) {
+        const nextPos = pending.findIndex((entry) => !entry.key || !activeKeys.has(entry.key));
+        if (nextPos === -1) {
+          if (activeKeys.size === 0) break;
+          await new Promise((resolve) => waiters.push(resolve));
+          continue;
+        }
+        const [entry] = pending.splice(nextPos, 1);
+        if (entry.key) activeKeys.add(entry.key);
+        try {
+          await worker(entry.item, entry.idx);
+        } catch (err) {
+          failed = true;
+          throw err;
+        } finally {
+          if (entry.key) activeKeys.delete(entry.key);
+          notify();
+        }
       }
     })
   );
@@ -2541,11 +2788,13 @@ export function parseAgentStreamLine(agent, line, modelHint = 'unknown') {
       const inp = num(u.inputTokens ?? u.input_tokens);
       const out = num(u.outputTokens ?? u.output_tokens);
       model = u.model || u.responseModel || null;
+      const cr = extractCopilotCredits(u, d);
       usageDelta = {
         input: inp,
         cached: Math.min(inp, num(u.cacheReadTokens ?? u.cached_input_tokens)),
         output: out,
         reasoning: Math.min(out, num(u.reasoningTokens ?? u.reasoning_output_tokens)),
+        ...(cr !== null ? { credits: cr } : {}),
         model: model || modelHint
       };
     } else if (obj.type === 'session.error' && d.message) {
@@ -2564,11 +2813,13 @@ export function parseAgentStreamLine(agent, line, modelHint = 'unknown') {
       const inp = num(u.inputTokens ?? u.input_tokens);
       const out = num(u.outputTokens ?? u.output_tokens);
       if (inp || out) {
+        const cr = extractCopilotCredits(u, obj);
         usageTotal = {
           input: inp,
           cached: Math.min(inp, num(u.cacheReadTokens ?? u.cached_input_tokens)),
           output: out,
           reasoning: Math.min(out, num(u.reasoningTokens ?? u.reasoning_output_tokens)),
+          ...(cr !== null ? { credits: cr } : {}),
           model: model || modelHint
         };
       }
@@ -3636,6 +3887,13 @@ export async function preflightExperiment(spec, bins = {}) {
   const missing = [...needed].filter((k) => !caps[k]?.available);
   if (missing.length) throw new Error(`Missing required CLI tool(s): ${missing.join(', ')}`);
 
+  const resolvedBins = resolveBinaries(bins);
+  for (const v of spec.variants) {
+    if (v.baseRef) {
+      await resolveBaseCommit(spec.repo, v.baseRef, resolvedBins.git);
+    }
+  }
+
   const needsConfig = spec.variants.some(
     (v) =>
       v.instructions === 'working-tree' ||
@@ -3730,7 +3988,8 @@ export function createExperimentRunner(
         output: 0,
         reasoning: 0,
         total: 0,
-        estCostUsd: 0
+        estCostUsd: 0,
+        credits: null
       },
       priorCounters: {
         turns: 0,
@@ -3740,7 +3999,8 @@ export function createExperimentRunner(
         output: 0,
         reasoning: 0,
         total: 0,
-        estCostUsd: 0
+        estCostUsd: 0,
+        credits: null
       },
       usageTail: {
         files: new Map(),
@@ -3749,6 +4009,8 @@ export function createExperimentRunner(
         output: 0,
         reasoning: 0,
         cost: 0,
+        credits: 0,
+        hasCredits: false,
         model: ''
       },
       diffStats: { files: 0, added: 0, deleted: 0 },
@@ -3936,6 +4198,11 @@ export function createExperimentRunner(
                   output: out,
                   reasoning
                 }).cost;
+                const cr = extractCopilotCredits(u, d);
+                if (cr !== null) {
+                  live.usageTail.credits += cr;
+                  live.usageTail.hasCredits = true;
+                }
                 if (m && m !== 'unknown') live.usageTail.model = m;
                 updated = true;
               }
@@ -3955,6 +4222,9 @@ export function createExperimentRunner(
           live.counters.reasoning = base.reasoning + live.usageTail.reasoning;
           live.counters.total = live.counters.input + live.counters.output;
           live.counters.estCostUsd = base.estCostUsd + live.usageTail.cost;
+          if (live.usageTail.hasCredits || base.credits !== null) {
+            live.counters.credits = (base.credits || 0) + live.usageTail.credits;
+          }
           if (live.usageTail.model) live.model = live.usageTail.model;
           scheduleFlush();
         }
@@ -4023,6 +4293,9 @@ export function createExperimentRunner(
           output: u.output,
           reasoning: u.reasoning
         }).cost;
+        if (Number.isFinite(u.credits) && u.credits >= 0) {
+          live.counters.credits = (live.counters.credits || 0) + u.credits;
+        }
       }
       if (parsed.usageTotal) {
         const u = parsed.usageTotal;
@@ -4045,6 +4318,9 @@ export function createExperimentRunner(
                 output: u.output,
                 reasoning: u.reasoning
               }).cost);
+        if (Number.isFinite(u.credits) && u.credits >= 0) {
+          live.counters.credits = (base.credits || 0) + u.credits;
+        }
       }
 
       let sawFileMutation = false;
@@ -4154,7 +4430,8 @@ export function createExperimentRunner(
         output: baseCounters.output || 0,
         reasoning: baseCounters.reasoning || 0,
         total: baseCounters.total || 0,
-        estCostUsd: baseCounters.estCostUsd || 0
+        estCostUsd: baseCounters.estCostUsd || 0,
+        credits: baseCounters.credits ?? null
       };
       live.sawStdoutUsage = false;
       live.sessionId = null;
@@ -4165,6 +4442,8 @@ export function createExperimentRunner(
         output: 0,
         reasoning: 0,
         cost: 0,
+        credits: 0,
+        hasCredits: false,
         model: ''
       };
     };
@@ -4232,6 +4511,7 @@ export function createExperimentRunner(
     let preOverlayRes = { checkedOut: 0, removed: 0, checkedOutFiles: [] };
 
     try {
+      let variantBaseSha = experiment.base_sha;
       if (experiment.mode === 'replay') {
         preOverlayRes = await createIsolatedReplayRepo(
           experiment.repo,
@@ -4256,10 +4536,13 @@ export function createExperimentRunner(
           });
         }
       } else {
+        if (variant.baseRef) {
+          variantBaseSha = await resolveBaseCommit(experiment.repo, variant.baseRef, bins.git);
+        }
         await withWorktreeLock(experiment.repo, () =>
           execFileAsync(
             bins.git,
-            ['-C', experiment.repo, 'worktree', 'add', '--detach', wtDir, experiment.base_sha],
+            ['-C', experiment.repo, 'worktree', 'add', '--detach', wtDir, variantBaseSha],
             { timeout: 60000 }
           )
         );
@@ -4324,6 +4607,7 @@ export function createExperimentRunner(
         reasoning: 0,
         total: 0,
         estCostUsd: 0,
+        credits: null,
         turns: 0,
         toolCalls: 0,
         sessionId: null
@@ -4364,7 +4648,11 @@ export function createExperimentRunner(
           }
         );
         harnessRecords = applied.harnessRecords;
-        configSnapshotMeta = applied.configSnapshotMeta;
+        configSnapshotMeta = {
+          ...applied.configSnapshotMeta,
+          baseRef: variant.baseRef || experiment.base_ref,
+          baseSha: variantBaseSha
+        };
         tracker.live.harnessRecords = harnessRecords;
         tracker.live.worktreeReady = true;
 
@@ -4401,10 +4689,13 @@ export function createExperimentRunner(
             : `Retry ${attempt - 1}/${maxVerifyRetries}: fixing failing tests (${variant.agent}${variant.model ? ` · ${variant.model}` : ''})`
         );
 
+        const idleTimeoutMs =
+          experiment.idle_timeout_sec > 0 ? experiment.idle_timeout_sec * 1000 : 0;
         agentRes = await spawnManaged(inv.bin, inv.args, {
           cwd: wtDir,
           env: { ...inv.env, TOKEN_LAB_DATA: runEnv.TOKEN_LAB_DATA },
           timeoutMs: remainingMs,
+          idleTimeoutMs,
           signal: abortController.signal,
           killGraceMs,
           onLine: (line, stream) => {
@@ -4434,21 +4725,50 @@ export function createExperimentRunner(
         tracker.stopUsagePolling();
         await tracker.refreshUsageNow();
 
+        if (variant.agent === 'copilot' && inv.isolatedHome) {
+          const hadFailure = Boolean(
+            agentRes.timedOut || agentRes.idleTimedOut || agentRes.exitCode !== 0
+          );
+          const diag = await extractCopilotLogDiagnostics(inv.isolatedHome, {
+            includeTailOnEmpty: hadFailure
+          });
+          if (diag?.lines.length) {
+            tracker.pushEvent({
+              kind: 'phase',
+              tool: 'copilot-log',
+              summary:
+                diag.matchedCount > 0
+                  ? `Copilot log: ${diag.matchedCount} retry/error line(s)`
+                  : `Copilot log tail (${diag.lines.length} line(s))`,
+              detail: diag.lines.join('\n'),
+              status: diag.matchedCount > 0 || hadFailure ? 'error' : 'ok'
+            });
+          }
+        }
+
         let attemptTel = extractTelemetryFromLines(variant.agent, stdoutLines, variant.model);
-        if (!attemptTel.total) {
+        if (!attemptTel.total || (variant.agent === 'copilot' && attemptTel.credits === null)) {
           const fb = await readUsageFallback(variant.agent, {
             usageFile: inv.usageFile,
             isolatedHome: inv.isolatedHome,
             modelHint: variant.model
           });
           if (fb) {
-            attemptTel = {
-              ...fb,
-              turns: fb.turns || attemptTel.turns,
-              toolCalls: fb.toolCalls || attemptTel.toolCalls,
-              sessionId: fb.sessionId || attemptTel.sessionId
-            };
+            attemptTel = !attemptTel.total
+              ? {
+                  ...fb,
+                  turns: fb.turns || attemptTel.turns,
+                  toolCalls: fb.toolCalls || attemptTel.toolCalls,
+                  sessionId: fb.sessionId || attemptTel.sessionId
+                }
+              : {
+                  ...attemptTel,
+                  credits: fb.credits ?? attemptTel.credits
+                };
           }
+        }
+        if (attemptTel.credits === null && tracker.live.usageTail.hasCredits) {
+          attemptTel.credits = tracker.live.usageTail.credits;
         }
         telemetry.input += attemptTel.input;
         telemetry.cached += attemptTel.cached;
@@ -4456,6 +4776,9 @@ export function createExperimentRunner(
         telemetry.reasoning += attemptTel.reasoning;
         telemetry.total += attemptTel.total;
         telemetry.estCostUsd += attemptTel.estCostUsd;
+        if (attemptTel.credits !== null && Number.isFinite(attemptTel.credits)) {
+          telemetry.credits = (telemetry.credits || 0) + attemptTel.credits;
+        }
         telemetry.turns += attemptTel.turns;
         telemetry.toolCalls += attemptTel.toolCalls;
         if (attemptTel.sessionId) telemetry.sessionId = attemptTel.sessionId;
@@ -4467,6 +4790,7 @@ export function createExperimentRunner(
           tracker.live.counters.reasoning = telemetry.reasoning;
           tracker.live.counters.total = telemetry.total;
           tracker.live.counters.estCostUsd = telemetry.estCostUsd;
+          if (telemetry.credits !== null) tracker.live.counters.credits = telemetry.credits;
           if (telemetry.turns) tracker.live.counters.turns = telemetry.turns;
           if (telemetry.toolCalls) tracker.live.counters.toolCalls = telemetry.toolCalls;
           tracker.flush(false);
@@ -4595,18 +4919,21 @@ export function createExperimentRunner(
           : agentRes.exitCode === 0
             ? 'done'
             : 'failed';
-      const errMsg = agentRes.timedOut
-        ? `Agent timed out after ${experiment.timeout_sec % 60 === 0 ? `${experiment.timeout_sec / 60}m` : `${experiment.timeout_sec}s`}`
-        : agentRes.aborted
-          ? 'Cancelled'
-          : agentRes.exitCode !== 0
-            ? capTail(
-                agentRes.stderr.trim() ||
-                  extractCliErrorFromStdout(agentRes.stdout) ||
-                  `Agent exited with code ${agentRes.exitCode}`,
-                1000
-              )
-            : '';
+      const fmtDurationSec = (s) => (s % 60 === 0 ? `${s / 60}m` : `${s}s`);
+      const errMsg = agentRes.idleTimedOut
+        ? `Agent stalled (no output for ${fmtDurationSec(experiment.idle_timeout_sec)})`
+        : agentRes.timedOut
+          ? `Agent timed out after ${fmtDurationSec(experiment.timeout_sec)}`
+          : agentRes.aborted
+            ? 'Cancelled'
+            : agentRes.exitCode !== 0
+              ? capTail(
+                  agentRes.stderr.trim() ||
+                    extractCliErrorFromStdout(agentRes.stdout) ||
+                    `Agent exited with code ${agentRes.exitCode}`,
+                  1000
+                )
+              : '';
 
       const traceJson = serializeTrace(tracker.live.events);
       const traceMetrics = analyzeRunTrace(tracker.live.events, variant);
@@ -4615,7 +4942,7 @@ export function createExperimentRunner(
         `UPDATE experiment_runs SET
           status=?, finished_at=?, duration_ms=?, first_token_ms=?,
           input_tokens=?, cached_tokens=?, output_tokens=?, reasoning_tokens=?, total_tokens=?,
-          est_cost_usd=?, turns=?, tool_calls=?, rtk_stats_json=?,
+          est_cost_usd=?, credits=?, turns=?, tool_calls=?, rtk_stats_json=?,
           verify_exit_code=?, verify_duration_ms=?, verify_attempts=?, verify_output=?,
           diff_files=?, diff_added=?, diff_deleted=?, diff_overlap_pct=?, test_overlay_applied=?, diff_patch=?,
           trace_json=?, final_response=?, config_snapshot_json=?, trace_metrics_json=?,
@@ -4632,6 +4959,7 @@ export function createExperimentRunner(
         telemetry.reasoning,
         telemetry.total,
         telemetry.estCostUsd,
+        telemetry.credits,
         telemetry.turns,
         telemetry.toolCalls,
         rtkStats ? JSON.stringify(rtkStats) : null,
@@ -5036,15 +5364,27 @@ export function createExperimentRunner(
       }
     };
 
-    const concurrency = Math.min(8, Math.max(1, Number(exp.concurrency || 3)));
-    await runPool(queuedRuns, concurrency, async (runRow) => {
-      if (abortController.signal.aborted || closed) return;
-      if (runRow.is_reference) {
-        await executeReferenceVerify(exp, runRow, abortController, verifyGate);
-      } else {
-        await executeSingleRun(exp, runRow, abortController, verifyGate, expConfigCtx);
+    const concurrency = Math.min(8, Math.max(1, Number(exp.concurrency || 1)));
+    await runPool(
+      queuedRuns,
+      concurrency,
+      async (runRow) => {
+        if (abortController.signal.aborted || closed) return;
+        if (runRow.is_reference) {
+          await executeReferenceVerify(exp, runRow, abortController, verifyGate);
+        } else {
+          await executeSingleRun(exp, runRow, abortController, verifyGate, expConfigCtx);
+        }
+      },
+      {
+        // Cap same agent+model to 1 active run so parallel variants do not collide on one rate-limit bucket.
+        keyOf: (runRow) => {
+          if (runRow.is_reference) return null;
+          const cfg = parseJsonSafe(runRow.config_json, {});
+          return `${cfg.agent || 'copilot'}:${cfg.model || 'default'}`;
+        }
       }
-    });
+    );
 
     if (!abortController.signal.aborted && !closed && exp.arena?.enabled) {
       try {

@@ -280,21 +280,34 @@ export async function parseCopilot(file) {
       if (!input && !output) continue;
       const cached = Math.min(input, num(u.cacheReadTokens));
       const reasoning = Math.min(output, num(u.reasoningTokens));
+      const nano = u.copilotUsage?.totalNanoAiu ?? u.totalNanoAiu;
+      const credits =
+        Number.isFinite(nano) && nano >= 0
+          ? nano / 1e9
+          : Number.isFinite(u.copilotCredits) && u.copilotCredits >= 0
+            ? u.copilotCredits
+            : undefined;
       events.push({
         time,
         model: u.model || u.responseModel || defaultModel,
         input,
         cached,
         output,
-        reasoning
+        reasoning,
+        ...(credits !== undefined ? { credits } : {})
       });
-    } else if (
-      r.type === 'session.shutdown' &&
-      d.modelMetrics &&
-      typeof d.modelMetrics === 'object'
-    ) {
-      const time = Date.parse(r.timestamp);
-      lastShutdown = { time: Number.isFinite(time) ? time : 0, metrics: d.modelMetrics };
+    } else if (r.type === 'session.shutdown') {
+      const metrics =
+        d.modelMetrics && typeof d.modelMetrics === 'object'
+          ? d.modelMetrics
+          : d.accountingSnapshot?.modelMetrics &&
+              typeof d.accountingSnapshot.modelMetrics === 'object'
+            ? d.accountingSnapshot.modelMetrics
+            : null;
+      if (metrics) {
+        const time = Date.parse(r.timestamp);
+        lastShutdown = { time: Number.isFinite(time) ? time : 0, metrics };
+      }
     }
   }
   if (!events.length && lastShutdown) {
@@ -305,13 +318,16 @@ export async function parseCopilot(file) {
       const input = num(u.inputTokens),
         output = num(u.outputTokens);
       if (!input && !output) continue;
+      const nano = m?.totalNanoAiu;
+      const credits = Number.isFinite(nano) && nano >= 0 ? nano / 1e9 : undefined;
       events.push({
         time: t,
         model: model || defaultModel,
         input,
         cached: Math.min(input, num(u.cacheReadTokens)),
         output,
-        reasoning: Math.min(output, num(u.reasoningTokens))
+        reasoning: Math.min(output, num(u.reasoningTokens)),
+        ...(credits !== undefined ? { credits } : {})
       });
     }
   }
@@ -334,6 +350,8 @@ const reqStub = (r) => ({
   modelId: typeof r?.modelId === 'string' ? r.modelId : null,
   promptTokens: Number.isSafeInteger(r?.promptTokens) ? r.promptTokens : null,
   completionTokens: Number.isSafeInteger(r?.completionTokens) ? r.completionTokens : null,
+  copilotCredits:
+    Number.isFinite(r?.copilotCredits) && r.copilotCredits >= 0 ? r.copilotCredits : null,
   resolvedModel: r?.result?.metadata?.resolvedModel ?? null,
   metaPrompt: Number.isSafeInteger(r?.result?.metadata?.promptTokens)
     ? r.result.metadata.promptTokens
@@ -341,6 +359,10 @@ const reqStub = (r) => ({
   metaOutput: Number.isSafeInteger(r?.result?.metadata?.outputTokens)
     ? r.result.metadata.outputTokens
     : null,
+  metaCredits:
+    Number.isFinite(r?.result?.metadata?.copilotCredits) && r.result.metadata.copilotCredits >= 0
+      ? r.result.metadata.copilotCredits
+      : null,
   completedAt: Number.isFinite(r?.modelState?.completedAt) ? r.modelState.completedAt : 0
 });
 
@@ -414,6 +436,7 @@ export async function parseVscodeCopilot(file, projectOverride) {
         !line.includes('"k":["requests"]') &&
         !line.includes(',"promptTokens"]') &&
         !line.includes(',"completionTokens"]') &&
+        !line.includes(',"copilotCredits"]') &&
         !line.includes(',"result"]') &&
         !line.includes(',"modelState"]')
       )
@@ -461,6 +484,8 @@ export async function parseVscodeCopilot(file, projectOverride) {
         if (o.k[2] === 'promptTokens' && Number.isSafeInteger(o.v)) req.promptTokens = o.v;
         else if (o.k[2] === 'completionTokens' && Number.isSafeInteger(o.v))
           req.completionTokens = o.v;
+        else if (o.k[2] === 'copilotCredits' && Number.isFinite(o.v) && o.v >= 0)
+          req.copilotCredits = o.v;
         else if (o.k[2] === 'modelState' && Number.isFinite(o.v?.completedAt))
           req.completedAt = o.v.completedAt;
         else if (o.k[2] === 'result' && o.v && typeof o.v === 'object') {
@@ -468,6 +493,8 @@ export async function parseVscodeCopilot(file, projectOverride) {
           if (m?.resolvedModel) req.resolvedModel = m.resolvedModel;
           if (Number.isSafeInteger(m?.promptTokens)) req.metaPrompt = m.promptTokens;
           if (Number.isSafeInteger(m?.outputTokens)) req.metaOutput = m.outputTokens;
+          if (Number.isFinite(m?.copilotCredits) && m.copilotCredits >= 0)
+            req.metaCredits = m.copilotCredits;
         }
       }
     }
@@ -481,7 +508,16 @@ export async function parseVscodeCopilot(file, projectOverride) {
     if (!Number.isFinite(time) || time <= 0) continue;
     const model =
       req.resolvedModel || (req.modelId ? req.modelId.replace(/^copilot\//, '') : 'unknown');
-    events.push({ time, model, input, cached: 0, output, reasoning: 0 });
+    const credits = req.copilotCredits ?? req.metaCredits;
+    events.push({
+      time,
+      model,
+      input,
+      cached: 0,
+      output,
+      reasoning: 0,
+      ...(credits !== null ? { credits } : {})
+    });
   }
   let branch = '';
   try {

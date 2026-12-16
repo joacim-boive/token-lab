@@ -276,7 +276,9 @@ export function sumEvents(events) {
     visibleOutput = 0,
     reasoning = 0,
     cost = 0,
-    cacheSaved = 0;
+    cacheSaved = 0,
+    credits = 0,
+    hasCredits = false;
   for (const e of events) {
     const inp = e.input || 0;
     const c = Math.min(inp, e.cached || 0);
@@ -292,6 +294,10 @@ export function sumEvents(events) {
     const ec = eventCost(e);
     cost += ec.cost;
     cacheSaved += ec.saved;
+    if (Number.isFinite(e.credits) && e.credits >= 0) {
+      credits += e.credits;
+      hasCredits = true;
+    }
   }
   const total = input + output;
   return {
@@ -305,6 +311,7 @@ export function sumEvents(events) {
     total,
     cost,
     cacheSaved,
+    credits: hasCredits ? credits : null,
     cacheRate: cacheInput ? (cached / cacheInput) * 100 : null,
     reasoningRate: output ? (reasoning / output) * 100 : 0,
     count: events.length
@@ -456,6 +463,196 @@ export function writeSelections(storage, selections) {
   try {
     storage?.setItem?.(SELECTION_STORAGE_KEY, JSON.stringify(normalizeSelections(selections)));
   } catch {}
+}
+
+export const TABLE_SORTS_STORAGE_KEY = 'token-lab.table-sorts.v1';
+
+export const TABLE_SORT_CONFIG = {
+  sessions: {
+    defaultKey: 'started',
+    defaultDir: -1,
+    keys: new Set([
+      'started',
+      'provider',
+      'project',
+      'model',
+      'tokens',
+      'credits',
+      'cost',
+      'turns',
+      'perTurn',
+      'cache',
+      'strategy'
+    ]),
+    ascKeys: new Set(['provider', 'project', 'model', 'strategy'])
+  },
+  branches: {
+    defaultKey: 'cost',
+    defaultDir: -1,
+    keys: new Set([
+      'branch',
+      'credits',
+      'cost',
+      'saved',
+      'tokens',
+      'sessions',
+      'turns',
+      'perSession',
+      'cache'
+    ]),
+    ascKeys: new Set(['branch'])
+  },
+  highscores: {
+    defaultKey: 'score',
+    defaultDir: -1,
+    keys: new Set([
+      'model',
+      'score',
+      'passRate',
+      'arenaWinRate',
+      'quality',
+      'duration',
+      'tokens',
+      'credits',
+      'cost',
+      'runs'
+    ]),
+    ascKeys: new Set(['model', 'duration', 'tokens', 'credits', 'cost'])
+  },
+  strategy: {
+    defaultKey: 'tokens',
+    defaultDir: -1,
+    keys: new Set(['strategy', 'sessions', 'tokens', 'median', 'cache', 'credits', 'cost']),
+    ascKeys: new Set(['strategy'])
+  },
+  expVariants: {
+    defaultKey: 'order',
+    defaultDir: 1,
+    keys: new Set([
+      'order',
+      'label',
+      'passed',
+      'duration',
+      'speed',
+      'tokens',
+      'tokensPerPass',
+      'credits',
+      'cost',
+      'tools',
+      'rtk',
+      'quality'
+    ]),
+    ascKeys: new Set([
+      'order',
+      'label',
+      'duration',
+      'tokens',
+      'tokensPerPass',
+      'credits',
+      'cost',
+      'tools'
+    ])
+  },
+  expRuns: {
+    defaultKey: 'order',
+    defaultDir: 1,
+    keys: new Set([
+      'order',
+      'id',
+      'variant',
+      'status',
+      'verify',
+      'duration',
+      'speed',
+      'tokens',
+      'credits',
+      'cost',
+      'diff',
+      'judge',
+      'human'
+    ]),
+    ascKeys: new Set([
+      'order',
+      'id',
+      'variant',
+      'status',
+      'duration',
+      'tokens',
+      'credits',
+      'cost',
+      'diff'
+    ])
+  },
+  cohorts: {
+    defaultKey: 'strategy',
+    defaultDir: 1,
+    keys: new Set([
+      'strategy',
+      'runs',
+      'passed',
+      'duration',
+      'tokens',
+      'credits',
+      'cost',
+      'tokensPerPass',
+      'delta'
+    ]),
+    ascKeys: new Set([
+      'strategy',
+      'duration',
+      'tokens',
+      'credits',
+      'cost',
+      'tokensPerPass',
+      'delta'
+    ])
+  }
+};
+
+export function normalizeTableSorts(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  for (const [table, cfg] of Object.entries(TABLE_SORT_CONFIG)) {
+    const entry = obj[table];
+    const key =
+      entry && typeof entry.key === 'string' && cfg.keys.has(entry.key)
+        ? entry.key
+        : cfg.defaultKey;
+    const dir = entry && (entry.dir === 1 || entry.dir === -1) ? entry.dir : cfg.defaultDir;
+    out[table] = { key, dir };
+  }
+  return out;
+}
+
+export function readTableSorts(storage) {
+  try {
+    const raw = storage?.getItem?.(TABLE_SORTS_STORAGE_KEY);
+    if (!raw) return normalizeTableSorts(null);
+    return normalizeTableSorts(JSON.parse(raw));
+  } catch {
+    return normalizeTableSorts(null);
+  }
+}
+
+export function writeTableSorts(storage, sorts) {
+  try {
+    storage?.setItem?.(TABLE_SORTS_STORAGE_KEY, JSON.stringify(normalizeTableSorts(sorts)));
+  } catch {}
+}
+
+export function toggleTableSort(current, table, key) {
+  const cfg = TABLE_SORT_CONFIG[table];
+  if (!cfg || !cfg.keys.has(key)) return current;
+  const cur = current?.[table] || { key: cfg.defaultKey, dir: cfg.defaultDir };
+  const next =
+    cur.key === key
+      ? { key, dir: cur.dir === 1 ? -1 : 1 }
+      : { key, dir: cfg.ascKeys.has(key) ? 1 : -1 };
+  return { ...current, [table]: next };
+}
+
+export function compareText(a, b, dir = 1) {
+  return String(a ?? '').localeCompare(String(b ?? ''), undefined, { sensitivity: 'base' }) * dir;
 }
 
 export function selectData(
@@ -916,6 +1113,8 @@ export function computeBranchCosts(sessions) {
         ...stats,
         costPerSession: sessionsCount ? stats.cost / sessionsCount : 0,
         costPerTurn: g.turns ? stats.cost / g.turns : 0,
+        creditsPerSession:
+          stats.credits !== null && sessionsCount ? stats.credits / sessionsCount : null,
         firstTime: Number.isFinite(g.firstTime) ? g.firstTime : 0,
         lastTime: g.lastTime,
         topModels
@@ -926,6 +1125,8 @@ export function computeBranchCosts(sessions) {
   const totalCost = items.reduce((a, b) => a + b.cost, 0);
   const totalSaved = items.reduce((a, b) => a + b.cacheSaved, 0);
   const totalTokens = items.reduce((a, b) => a + b.total, 0);
+  const creditItems = items.filter((x) => x.credits !== null);
+  const totalCredits = creditItems.length ? creditItems.reduce((a, b) => a + b.credits, 0) : null;
   for (const item of items) {
     item.costShare = totalCost ? (item.cost / totalCost) * 100 : 0;
   }
@@ -935,6 +1136,7 @@ export function computeBranchCosts(sessions) {
     totalCost,
     totalSaved,
     totalTokens,
+    totalCredits,
     unattributedSessions,
     unattributedCost
   };
@@ -1189,6 +1391,7 @@ export function computeSessionXray(session) {
       cumTotal,
       cacheRate: (e.cacheReported !== false || cached > 0) && input ? (cached / input) * 100 : null,
       cost,
+      credits: Number.isFinite(e.credits) && e.credits >= 0 ? e.credits : null,
       cacheSaved: saved
     };
   });
@@ -1764,9 +1967,30 @@ export function analyzeRunTrace(trace = [], variantConfig = {}) {
   let errorCount = 0;
   let duplicateCalls = 0;
   let firstEditMs = null;
+  let prevAgentEndMs = null;
+  let maxTurnGapMs = null;
+  let stallCount = 0;
 
   for (const ev of events) {
-    if (!ev || ev.kind !== 'tool_call') continue;
+    if (!ev) continue;
+    if (ev.kind === 'phase') {
+      if (ev.tool === 'agent' && Number.isFinite(ev.elapsedMs)) {
+        prevAgentEndMs = Math.max(0, Math.round(ev.elapsedMs));
+      }
+      continue;
+    }
+    if (Number.isFinite(ev.elapsedMs)) {
+      const startMs = Math.max(0, Math.round(ev.elapsedMs));
+      if (prevAgentEndMs !== null) {
+        const gap = Math.max(0, startMs - prevAgentEndMs);
+        if (maxTurnGapMs === null || gap > maxTurnGapMs) maxTurnGapMs = gap;
+        if (gap >= 60_000) stallCount++;
+      }
+      const durMs =
+        Number.isFinite(ev.durationMs) && ev.durationMs > 0 ? Math.round(ev.durationMs) : 0;
+      prevAgentEndMs = Math.max(prevAgentEndMs ?? 0, startMs + durMs);
+    }
+    if (ev.kind !== 'tool_call') continue;
     totalCalls++;
     if (ev.status === 'error') errorCount++;
 
@@ -1843,6 +2067,8 @@ export function analyzeRunTrace(trace = [], variantConfig = {}) {
     errorRatePct: totalCalls ? Math.round((errorCount / totalCalls) * 1000) / 10 : 0,
     duplicateCalls,
     firstEditMs,
+    maxTurnGapMs,
+    stallCount,
     categories,
     invokedSkills,
     invokedMcpServers,
@@ -1945,6 +2171,9 @@ export function computeExperimentSummary(experiment, runs = []) {
       const costs = completed
         .map((r) => r.est_cost_usd)
         .filter((x) => Number.isFinite(x) && x >= 0);
+      const creditsList = completed
+        .map((r) => r.credits)
+        .filter((x) => Number.isFinite(x) && x >= 0);
       const turns = completed.map((r) => r.turns).filter((x) => Number.isFinite(x) && x >= 0);
       const toolCalls = completed
         .map((r) => r.tool_calls)
@@ -2032,9 +2261,11 @@ export function computeExperimentSummary(experiment, runs = []) {
 
       const totalTokensSum = totals.reduce((a, b) => a + b, 0);
       const totalCostSum = costs.reduce((a, b) => a + b, 0);
+      const totalCreditsSum = creditsList.reduce((a, b) => a + b, 0);
       const inputSum = inputs.reduce((a, b) => a + b, 0);
       const cachedSum = cacheds.reduce((a, b) => a + b, 0);
       const medCostUsd = median(costs);
+      const medCredits = median(creditsList);
       const avgJudge = mean(judgeScores);
 
       return {
@@ -2067,6 +2298,9 @@ export function computeExperimentSummary(experiment, runs = []) {
         tokensPerSuccess: passed.length ? totalTokensSum / passed.length : null,
         medianCostUsd: medCostUsd,
         costPerSuccess: passed.length && costs.length ? totalCostSum / passed.length : null,
+        medianCredits: medCredits,
+        creditsPerSuccess:
+          passed.length && creditsList.length ? totalCreditsSum / passed.length : null,
         qualityPerDollar:
           avgJudge != null && medCostUsd != null && medCostUsd > 0
             ? Math.round((avgJudge / medCostUsd) * 10) / 10
@@ -2105,6 +2339,7 @@ export function computeExperimentSummary(experiment, runs = []) {
       ? 0
       : ratioDelta(v.tokensPerSuccess, baseline?.tokensPerSuccess);
     v.deltaCostPct = isRef ? 0 : ratioDelta(v.medianCostUsd, baseline?.medianCostUsd);
+    v.deltaCreditsPct = isRef ? 0 : ratioDelta(v.medianCredits, baseline?.medianCredits);
     v.deltaToolCallsPct = isRef ? 0 : ratioDelta(v.medianToolCalls, baseline?.medianToolCalls);
     v.deltaToolErrors = isRef
       ? 0
@@ -2151,6 +2386,9 @@ export function computeManualCohorts(sessions, { crossModel = false } = {}) {
     const stats = [...stratGroups].map(([name, rs]) => {
       const totals = rs.map((s) => sumEvents(s.events).total);
       const costs = rs.map((s) => sumEvents(s.events).cost);
+      const creditsList = rs
+        .map((s) => sumEvents(s.events).credits)
+        .filter((x) => x !== null && Number.isFinite(x));
       const durations = rs
         .map((s) => {
           const times = (s.events || []).map((e) => e.time).filter(Number.isFinite);
@@ -2171,6 +2409,7 @@ export function computeManualCohorts(sessions, { crossModel = false } = {}) {
         min: Math.min(...totals),
         max: Math.max(...totals),
         medCost: median(costs),
+        medCredits: median(creditsList),
         medDurationMs: median(durations),
         per: passed ? totals.reduce((a, b) => a + b, 0) / passed : null
       };
@@ -2434,7 +2673,7 @@ function highscoreBucketKey(cfg, groupBy) {
   };
 }
 
-function compareNullable(a, b, dir) {
+export function compareNullable(a, b, dir) {
   const aNil = a === null || a === undefined || !Number.isFinite(a);
   const bNil = b === null || b === undefined || !Number.isFinite(b);
   if (aNil && bNil) return 0;
@@ -2500,6 +2739,7 @@ export function computeExperimentHighscores(
           durations: [],
           totals: [],
           costs: [],
+          credits: [],
           judgeScores: [],
           humanScores: [],
           arenaScores: [],
@@ -2519,6 +2759,7 @@ export function computeExperimentHighscores(
       if (Number.isFinite(r.duration_ms) && r.duration_ms >= 0) b.durations.push(r.duration_ms);
       if (Number.isFinite(r.total_tokens) && r.total_tokens >= 0) b.totals.push(r.total_tokens);
       if (Number.isFinite(r.est_cost_usd) && r.est_cost_usd >= 0) b.costs.push(r.est_cost_usd);
+      if (Number.isFinite(r.credits) && r.credits >= 0) b.credits.push(r.credits);
       if (Number.isFinite(r.judge_score)) b.judgeScores.push(r.judge_score);
       if (Number.isFinite(r.human_score)) b.humanScores.push(r.human_score);
       if (r.id) runToBucketKey.set(r.id, info.key);
@@ -2556,11 +2797,15 @@ export function computeExperimentHighscores(
     const qualityScore = mean(allQuality);
     const sumTokens = b.totals.reduce((s, x) => s + x, 0);
     const sumCost = b.costs.reduce((s, x) => s + x, 0);
+    const sumCredits = b.credits.reduce((s, x) => s + x, 0);
     const medianDurationMs = median(b.durations);
     const medianTokens = median(b.totals);
     const medianCostUsd = median(b.costs);
+    const medianCredits = median(b.credits);
     const tokensPerSuccess = b.passedRuns > 0 && b.totals.length ? sumTokens / b.passedRuns : null;
     const costPerSuccess = b.passedRuns > 0 && b.costs.length ? sumCost / b.passedRuns : null;
+    const creditsPerSuccess =
+      b.passedRuns > 0 && b.credits.length ? sumCredits / b.passedRuns : null;
     const qualityPerDollar =
       qualityScore !== null && medianCostUsd !== null && medianCostUsd > 0
         ? qualityScore / medianCostUsd
@@ -2589,8 +2834,11 @@ export function computeExperimentHighscores(
       medianTokens,
       medianCostUsd,
       totalCostUsd: sumCost,
+      medianCredits,
+      totalCredits: b.credits.length ? sumCredits : null,
       tokensPerSuccess,
       costPerSuccess,
+      creditsPerSuccess,
       qualityPerDollar,
       score: 0
     };
@@ -2677,6 +2925,10 @@ export function computeExperimentHighscores(
     else if (sortKey === 'tokens') cmp = compareNullable(a.medianTokens, b.medianTokens, sortDir);
     else if (sortKey === 'tokensPerPass')
       cmp = compareNullable(a.tokensPerSuccess, b.tokensPerSuccess, sortDir);
+    else if (sortKey === 'credits')
+      cmp =
+        compareNullable(a.creditsPerSuccess, b.creditsPerSuccess, sortDir) ||
+        compareNullable(a.medianCredits, b.medianCredits, sortDir);
     else if (sortKey === 'cost') cmp = compareNullable(a.costPerSuccess, b.costPerSuccess, sortDir);
     else if (sortKey === 'runs') cmp = (a.runs - b.runs) * sortDir;
     else if (sortKey === 'experiments') cmp = (a.experiments - b.experiments) * sortDir;

@@ -345,13 +345,17 @@
           </label>
           <label
             >Parallel agents
-            <input name="concurrency" type="number" min="1" max="8" value="3" />
+            <input name="concurrency" type="number" min="1" max="8" value="1" />
           </label>
           <label
             >Timeout (minutes / run)
             <input name="timeoutMin" type="number" min="1" max="60" value="60" />
           </label>
         </div>
+        <p class="warning muted exp-concurrency-warn" id="exp-concurrency-warn" hidden>
+          Running parallel agents (&gt; 1) can trigger API rate limits, upstream stalls, and noisier
+          timing.
+        </p>
 
         <label
           >Task prompt
@@ -604,13 +608,17 @@
             </label>
             <label
               >Parallel agents
-              <input name="concurrency" type="number" min="1" max="8" value="3" />
+              <input name="concurrency" type="number" min="1" max="8" value="1" />
             </label>
             <label
               >Timeout (minutes / run)
               <input name="timeoutMin" type="number" min="1" max="60" value="60" />
             </label>
           </div>
+          <p class="warning muted exp-concurrency-warn" id="replay-concurrency-warn" hidden>
+            Running parallel agents (&gt; 1) can trigger API rate limits, upstream stalls, and
+            noisier timing.
+          </p>
           <label
             >Task prompt (editable — sent to recreating models)
             <textarea

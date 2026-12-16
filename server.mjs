@@ -185,10 +185,12 @@ CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, strategy TEXT, task TEXT, o
   const uv = db.prepare('PRAGMA user_version').get()?.user_version ?? 0;
   if (uv < 3) {
     db.exec('UPDATE sessions SET modified = -1;');
+  } else if (uv < 6) {
+    db.exec("UPDATE sessions SET modified = -1 WHERE provider IN ('copilot', 'copilot-chat');");
   }
   initExperimentSchema(db);
-  if (uv < 5) {
-    db.exec('PRAGMA user_version = 5;');
+  if (uv < 6) {
+    db.exec('PRAGMA user_version = 6;');
   }
 
   const saved = db.prepare('SELECT modified,size FROM sessions WHERE file=?');

@@ -141,6 +141,7 @@ function formatRunDebug(
     toolCalls: run.tool_calls || 0,
     totalTokens: run.total_tokens || 0,
     estCostUsd: run.est_cost_usd ?? null,
+    credits: run.credits ?? null,
     setupCmd: exp?.setup_cmd || '',
     verifyCmd: exp?.verify_cmd || '',
     verifyExitCode: run.verify_exit_code ?? null,
@@ -206,6 +207,8 @@ function printSummary(exp) {
         medianDurationMs: v.medianDurationMs,
         medianCostUsd: v.medianCostUsd,
         costPerSuccess: v.costPerSuccess,
+        medianCredits: v.medianCredits,
+        creditsPerSuccess: v.creditsPerSuccess,
         judgeScore: v.judgeScore,
         runs: v.runs.map((r) => ({
           id: r.id,
@@ -272,9 +275,13 @@ async function loadValidatedSpec(file) {
   return { spec, baseSha };
 }
 
+const PARALLEL_CONCURRENCY_WARNING =
+  'Parallel agents (concurrency > 1) can trigger API rate limits, upstream stalls, and noisier timing.';
+
 function buildPlan(spec, baseSha, ctx) {
   const scheduledRuns = spec.variants.length * spec.repeats;
   const retries = spec.verifyCmd ? spec.verifyRetries : 0;
+  const warnings = spec.concurrency > 1 ? [PARALLEL_CONCURRENCY_WARNING] : [];
   return {
     valid: true,
     name: spec.name,
@@ -283,22 +290,26 @@ function buildPlan(spec, baseSha, ctx) {
     variants: spec.variants,
     repeats: spec.repeats,
     concurrency: spec.concurrency,
+    idleTimeoutSec: spec.idleTimeoutSec,
     scheduledRuns,
     maxAgentAttempts: scheduledRuns * (1 + retries),
     judge: spec.judge,
     arena: spec.arena,
     setupCmd: spec.setupCmd,
     verifyCmd: spec.verifyCmd,
-    dirtyFiles: ctx?.dirtyFiles || []
+    dirtyFiles: ctx?.dirtyFiles || [],
+    ...(warnings.length ? { warnings } : {})
   };
 }
 
 async function executeExperiment(db, exp) {
   if (json) console.error(JSON.stringify({ experimentId: exp.id }));
-  else
+  else {
     console.log(
       `Running experiment ${exp.id}: "${exp.name}" (${exp.runs.length} runs @ ${exp.base_sha.slice(0, 8)})`
     );
+    if ((exp.concurrency || 1) > 1) console.warn(`Warning: ${PARALLEL_CONCURRENCY_WARNING}`);
+  }
 
   const runner = createExperimentRunner(db, {
     emit: (ev) => {
@@ -376,6 +387,9 @@ async function createDraft(file) {
     console.log(
       `Saved draft experiment ${exp.id}: "${exp.name}" (${exp.runs.length} runs @ ${baseSha.slice(0, 8)})`
     );
+    if (plan.warnings?.length) {
+      for (const w of plan.warnings) console.warn(`Warning: ${w}`);
+    }
     console.log(`Visible in Token Lab UI. Start later with: token-lab start ${exp.id}`);
   } finally {
     db.close();
@@ -411,6 +425,9 @@ async function updateDraft(id, file) {
     console.log(
       `Updated experiment ${exp.id} [${exp.status}]: "${exp.name}" (${exp.runs.length} runs @ ${baseSha.slice(0, 8)})`
     );
+    if (plan.warnings?.length) {
+      for (const w of plan.warnings) console.warn(`Warning: ${w}`);
+    }
   } finally {
     db.close();
   }

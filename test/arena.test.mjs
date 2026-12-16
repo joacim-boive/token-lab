@@ -7,7 +7,13 @@ import {
   extractJsonObject,
   runAdversarialArena
 } from '../arena.mjs';
-import { renderArenaSection, resolveArenaConfig } from '../public/experiments.js';
+import {
+  buildVariantColorMap,
+  computeScatterLayout,
+  renderArenaSection,
+  renderExperimentScatter,
+  resolveArenaConfig
+} from '../public/experiments.js';
 
 const sampleExp = {
   id: 'exp-1',
@@ -410,4 +416,109 @@ test('renderArenaSection honors uiState.detailsOpen for config and verify detail
   assert.match(html, /data-details-key="arena-config:exp-det"[^>]* open>/);
   assert.match(html, /data-details-key="arena-verify:r-1" open>/);
   assert.match(html, /data-details-key="arena-verify:r-2">/);
+});
+
+test('scatter chart assigns unique colors per variant, fills full bounds, and omits dot text labels', () => {
+  const many = Array.from({ length: 20 }, (_, i) => ({ variantId: `v-${i}`, label: `V${i}` }));
+  const colors = buildVariantColorMap(many);
+  assert.equal(colors.size, 20);
+  assert.equal(new Set(colors.values()).size, 20);
+
+  const summary = {
+    variants: [
+      {
+        variantId: 'v-fast',
+        label: 'Astra 6.3 - Bare',
+        isEffectiveBaseline: true,
+        passedRuns: 1,
+        completedRuns: 1,
+        tokensPerSuccess: 1_200_000,
+        medianTokens: 1_200_000,
+        medianDurationMs: 120_000,
+        judgeScore: 4.5,
+        humanScore: null,
+        medianCostUsd: 0.25
+      },
+      {
+        variantId: 'v-slow',
+        label: 'Sol 6.2 - Main',
+        isEffectiveBaseline: false,
+        passedRuns: 1,
+        completedRuns: 1,
+        tokensPerSuccess: 5_200_000,
+        medianTokens: 5_200_000,
+        medianDurationMs: 600_000,
+        judgeScore: 2.0,
+        humanScore: 5.0,
+        medianCostUsd: 0.9
+      }
+    ]
+  };
+
+  const colorMap = buildVariantColorMap(summary.variants);
+  const layout = computeScatterLayout(summary, colorMap);
+  assert.equal(layout.points.length, 2);
+  // Uses tight data bounds so dots span the full plot width & height (0%..100%)
+  assert.equal(layout.points[0].xPct, 0);
+  assert.equal(layout.points[0].yPct, 100);
+  assert.equal(layout.points[1].xPct, 100);
+  assert.equal(layout.points[1].yPct, 0);
+  // humanScore overrides judgeScore for dot diameter
+  assert.ok(layout.points[1].diameter > layout.points[0].diameter);
+
+  const html = renderExperimentScatter(summary, {
+    colorMap,
+    registerHud: () => 'hud-1'
+  });
+  assert.match(html, /class="scatter-dot is-baseline"[\s\S]*?data-scatter-variant="v-fast"/);
+  assert.match(html, /data-scatter-variant="v-slow"/);
+  assert.match(html, new RegExp(`--dot-color:${colorMap.get('v-fast')}`));
+  assert.match(html, new RegExp(`--dot-color:${colorMap.get('v-slow')}`));
+  // Buttons are empty circles with no visible text labels inside them
+  assert.doesNotMatch(html, /<button[^>]*class="scatter-dot[^>]*>[^<]+<\/button>/);
+
+  // Equal X/Y values must not produce NaN coordinates
+  const tied = computeScatterLayout({
+    variants: [
+      { variantId: 'a', label: 'A', tokensPerSuccess: 1000, medianDurationMs: 5000 },
+      { variantId: 'b', label: 'B', tokensPerSuccess: 1000, medianDurationMs: 5000 }
+    ]
+  });
+  assert.ok(tied.points.every((p) => Number.isFinite(p.xPct) && Number.isFinite(p.yPct)));
+  // Unscored experiments use uniform neutral dots and omit fake quality legend
+  assert.equal(tied.hasQuality, false);
+  assert.equal(tied.points[0].q, null);
+  assert.equal(tied.points[0].diameter, tied.points[1].diameter);
+  const unscoredHtml = renderExperimentScatter({
+    variants: [
+      { variantId: 'a', label: 'A', tokensPerSuccess: 1000, medianDurationMs: 5000 },
+      { variantId: 'b', label: 'B', tokensPerSuccess: 2000, medianDurationMs: 8000 }
+    ]
+  });
+  assert.doesNotMatch(unscoredHtml, /dot size =/);
+  assert.doesNotMatch(unscoredHtml, /is-unrated/);
+
+  // Mixed scored + unrated marks unrated dots hollow instead of assuming 3.5
+  const mixedHtml = renderExperimentScatter({
+    variants: [
+      {
+        variantId: 'rated',
+        label: 'Rated',
+        tokensPerSuccess: 1000,
+        medianDurationMs: 5000,
+        judgeScore: 4.0
+      },
+      {
+        variantId: 'unrated',
+        label: 'Unrated',
+        tokensPerSuccess: 2000,
+        medianDurationMs: 8000,
+        judgeScore: null,
+        humanScore: null
+      }
+    ]
+  });
+  assert.match(mixedHtml, /dot size = Human \/ AI Judge score/);
+  assert.match(mixedHtml, /hollow = unrated/);
+  assert.match(mixedHtml, /class="scatter-dot is-unrated"[\s\S]*?data-scatter-variant="unrated"/);
 });
