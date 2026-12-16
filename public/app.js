@@ -165,7 +165,7 @@ const ui = {
   drawerSessionId: null,
   drawerRunId: null,
   expandedPromptImages: new Set(),
-  runDrawerTab: 'diff',
+  runDrawerTab: 'activity',
   runActivityFilter: 'all',
   xrayMode: 'turn',
   sessionSearch: '',
@@ -1304,11 +1304,11 @@ function statusPill(status) {
 
 function renderCapsPills(caps) {
   if (!caps) return '';
-  return ['copilot', 'claude', 'codex', 'freehand', 'rtk']
+  return ['copilot', 'claude', 'codex', 'freehand', 'rtk', 'graphify']
     .map((k) => {
       const c = caps[k];
       const ok = Boolean(c?.available);
-      const optional = ['claude', 'codex', 'freehand'].includes(k);
+      const optional = ['claude', 'codex', 'freehand', 'graphify'].includes(k);
       const error = c?.error;
       const reason =
         error === 'ENOENT'
@@ -1362,6 +1362,9 @@ function renderSettingChips(cfg = {}, isBase = false, { skillActivation, mcpActi
   }
   if (cfg.rtk && cfg.rtk !== 'off') {
     chips.push(`<span class="setting-chip rtk">rtk:${esc(cfg.rtk)}</span>`);
+  }
+  if (cfg.graphify && cfg.graphify !== 'off') {
+    chips.push(`<span class="setting-chip graphify">graphify:${esc(cfg.graphify)}</span>`);
   }
   if (cfg.instructions && cfg.instructions !== 'project') {
     const lbl = cfg.instructions === 'working-tree' ? 'local' : cfg.instructions;
@@ -2206,7 +2209,7 @@ function highscoresView(project) {
         .map((ag) => `<span class="pill-badge ${esc(ag)}">${esc(ag)}</span>`)
         .join(' ');
       const settingBadges = e.settingsTags.length
-        ? `<div class="setting-chips">${e.settingsTags.map((t) => `<span class="setting-chip ${t.startsWith('rtk:') ? 'rtk' : ''}">${esc(t)}</span>`).join('')}</div>`
+        ? `<div class="setting-chips">${e.settingsTags.map((t) => `<span class="setting-chip ${t.startsWith('rtk:') ? 'rtk' : t.startsWith('graphify:') ? 'graphify' : ''}">${esc(t)}</span>`).join('')}</div>`
         : '';
       const passCls = e.passRate >= 80 ? 'copilot' : e.passRate >= 50 ? 'warn' : 'fail';
       const openAttr = e.hasExplicitModel
@@ -2901,6 +2904,7 @@ async function loadRunDetail(runId) {
     const data = await r.json();
     runDetailCache.set(runId, data.run);
     if (data.run?.status === 'running') {
+      if (ui.drawerRunId === runId) ui.runDrawerTab = 'activity';
       await loadLiveRunSnapshot(runId);
       return;
     }
@@ -3113,7 +3117,11 @@ function renderRunDrawer() {
   const isLive = Boolean(liveSummary || summaryRun?.status === 'running');
   const cached = runDetailCache.get(runId);
 
-  if (isLive && !liveSnap) {
+  if (isLive && (drawer.dataset.runId !== runId || drawer.dataset.runLive !== '1')) {
+    ui.runDrawerTab = 'activity';
+  }
+  if (isLive && !liveSnap && !cached?.error) void loadLiveRunSnapshot(runId);
+  if (isLive && !liveSnap && cached?.error) {
     drawer.dataset.runId = runId;
     drawer.dataset.runLoaded = '0';
     drawer.dataset.runLive = '1';
@@ -3126,10 +3134,9 @@ function renderRunDrawer() {
         <button type="button" class="mini-btn run-id-btn" data-copy="${esc(runId)}" title="Copy run ID">⌘ ${esc(runId)}</button>
         <button type="button" id="drawer-close">Close</button>
       </div>
-    </div><div class="empty">${cached?.error ? esc(cached.error) : 'Loading live agent activity…'}</div>`;
+    </div><div class="empty">${esc(cached.error)}</div>`;
     drawer.hidden = false;
     backdrop.hidden = false;
-    void loadLiveRunSnapshot(runId);
     return;
   }
 
@@ -3325,7 +3332,7 @@ function renderRunDrawer() {
       }
     </div>`;
 
-  const diffTabHtml = `<div class="xray-diff-toolbar">
+  const diffTabHtml = ui.runDrawerTab !== 'diff' ? '' : `<div class="xray-diff-toolbar">
       <span class="muted mono" style="font-size:11.5px">${isLive ? 'Live read-only worktree snapshot (auto-updates on file edits)' : `Captured diff · ${diffFilesCount} file${diffFilesCount === 1 ? '' : 's'}`}</span>
       <div class="exp-presets">
         ${isLive ? `<button type="button" class="mini-btn" data-refresh-live-diff="${esc(runId)}">↻ Refresh diff</button>` : ''}
@@ -3815,6 +3822,7 @@ async function loadExpConfigContext(repoPath, baseRef = 'HEAD') {
 function buildPresetVariants(kind) {
   const ag = defaultAgent();
   const rtkAvail = Boolean(expState.capabilities?.rtk?.available);
+  const graphifyAvail = Boolean(expState.capabilities?.graphify?.available);
   const baseVariant = (overrides = {}) => ({
     label: 'Variant',
     isBaseline: false,
@@ -3822,6 +3830,7 @@ function buildPresetVariants(kind) {
     model: '',
     effort: 'default',
     rtk: 'off',
+    graphify: 'off',
     instructions: 'project',
     customInstructions: '',
     includePersonalInstructions: false,
@@ -3915,6 +3924,12 @@ function buildPresetVariants(kind) {
       baseVariant({ label: 'RTK Ultra', rtk: rtkAvail ? 'ultra' : 'off' })
     ];
   }
+  if (kind === 'graphify') {
+    return [
+      baseVariant({ label: 'Baseline (Graphify off)', isBaseline: true, graphify: 'off' }),
+      baseVariant({ label: 'Graphify On', graphify: graphifyAvail ? 'on' : 'off' })
+    ];
+  }
   if (kind === 'models') {
     return [
       baseVariant({
@@ -3984,6 +3999,7 @@ function syncDraftVariantsFromDom() {
       model: card.querySelector('[data-vf="model"]')?.value || '',
       effort: card.querySelector('[data-vf="effort"]')?.value || 'default',
       rtk: card.querySelector('[data-vf="rtk"]')?.value || 'off',
+      graphify: card.querySelector('[data-vf="graphify"]')?.value || 'off',
       instructions: card.querySelector('[data-vf="instructions"]')?.value || 'project',
       customInstructions: card.querySelector('[data-vf="customInstructions"]')?.value || '',
       includePersonalInstructions: personalEl
@@ -4130,6 +4146,10 @@ function renderDraftVariants() {
         ['off', 'RTK: off'],
         ['on', 'RTK: on'],
         ['ultra', 'RTK: ultra']
+      ]),
+      makeSelect('graphify', 'Graphify knowledge graph', v.graphify || 'off', [
+        ['off', 'Graphify: off'],
+        ['on', 'Graphify: on']
       ]),
       makeSelect('instructions', 'Instructions mode', v.instructions, [
         ['project', 'instr: HEAD'],
@@ -5458,6 +5478,7 @@ document.addEventListener('click', (e) => {
       model: '',
       effort: 'default',
       rtk: 'off',
+      graphify: 'off',
       instructions: 'project',
       customInstructions: '',
       includePersonalInstructions: false,

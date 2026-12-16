@@ -1,6 +1,7 @@
 import {
   VALID_AGENTS,
   VALID_EFFORT,
+  VALID_GRAPHIFY,
   VALID_INSTRUCTIONS,
   VALID_MCP,
   VALID_PR_TESTS,
@@ -23,6 +24,7 @@ const variant = object({
   baseRef: { ...string, maxLength: 200 },
   effort: choice(VALID_EFFORT),
   rtk: choice(VALID_RTK),
+  graphify: choice(VALID_GRAPHIFY),
   instructions: choice(VALID_INSTRUCTIONS),
   customInstructions: { ...string, maxLength: 16000 },
   includePersonalInstructions: boolean,

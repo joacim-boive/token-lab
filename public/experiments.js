@@ -868,6 +868,7 @@ export function createReplayWizardController({
   };
   const EFFORT_OPTS = ['default', 'low', 'medium', 'high', 'xhigh'].map((e) => [e, `effort: ${e}`]);
   const RTK_OPTS = ['off', 'on', 'ultra'].map((r) => [r, `rtk: ${r}`]);
+  const GRAPHIFY_OPTS = ['off', 'on'].map((g) => [g, `graphify: ${g}`]);
   const ARENA_MODE_OPTS = [
     ['battle', 'Full Battle (Critique + Rebuttal + Judge)'],
     ['quick', 'Quick (Parallel Critics + Judge)'],
@@ -946,6 +947,13 @@ export function createReplayWizardController({
           ariaLabel: 'RTK',
           inputAttrs: { 'data-rm': 'rtk' }
         }),
+        createCombo({
+          value: m.graphify || 'off',
+          options: GRAPHIFY_OPTS,
+          title: 'Graphify',
+          ariaLabel: 'Graphify',
+          inputAttrs: { 'data-rm': 'graphify' }
+        }),
         del
       );
       row.append(...cells);
@@ -965,7 +973,8 @@ export function createReplayWizardController({
         : fallbackAgent,
       model: row.querySelector('[data-rm="model"]').value.trim(),
       effort: row.querySelector('[data-rm="effort"]').value,
-      rtk: row.querySelector('[data-rm="rtk"]').value
+      rtk: row.querySelector('[data-rm="rtk"]').value,
+      graphify: row.querySelector('[data-rm="graphify"]')?.value || 'off'
     }));
   }
 
@@ -1288,9 +1297,10 @@ export function createReplayWizardController({
             agent: v.agent || first,
             model: v.model || '',
             effort: v.effort || 'default',
-            rtk: v.rtk || 'off'
+            rtk: v.rtk || 'off',
+            graphify: v.graphify || 'off'
           }))
-        : [{ id: '', agent: first, model: '', effort: 'default', rtk: 'off' }];
+        : [{ id: '', agent: first, model: '', effort: 'default', rtk: 'off', graphify: 'off' }];
       state.advancedHarness =
         first !== 'copilot' ||
         state.models.some((m) => (m.agent || 'copilot') !== first) ||
@@ -1358,7 +1368,9 @@ export function createReplayWizardController({
     } else {
       const models = getKnownModels(first);
       state.advancedHarness = first !== 'copilot';
-      state.models = [{ id: '', agent: first, model: '', effort: 'default', rtk: 'off' }];
+      state.models = [
+        { id: '', agent: first, model: '', effort: 'default', rtk: 'off', graphify: 'off' }
+      ];
       setComboOptions('replay-r1-model-combo', models);
       setComboOptions('replay-r2-model-combo', models);
       setComboOptions('replay-judge-model-combo', models);
@@ -1503,7 +1515,8 @@ export function createReplayWizardController({
         agent,
         model: sharedModel,
         effort: state.models[0]?.effort || 'default',
-        rtk: state.models[0]?.rtk || 'off'
+        rtk: state.models[0]?.rtk || 'off',
+        graphify: state.models[0]?.graphify || 'off'
       }));
       syncHarnessUi();
       renderModelsList();
@@ -1520,7 +1533,8 @@ export function createReplayWizardController({
         agent,
         model: getKnownModels(agent).find((m) => m && m !== 'auto') || '',
         effort: 'default',
-        rtk: 'off'
+        rtk: 'off',
+        graphify: 'off'
       }));
       syncHarnessUi();
       renderModelsList();
@@ -1586,7 +1600,8 @@ export function createReplayWizardController({
           agent: defaultAgent(),
           model: '',
           effort: 'default',
-          rtk: 'off'
+          rtk: 'off',
+          graphify: 'off'
         });
         renderModelsList();
         return;
@@ -1720,12 +1735,13 @@ export function createReplayWizardController({
             usedIds.add(id);
             return {
               id,
-              label: `${agent}${m.model ? ` · ${m.model}` : ''}${m.effort !== 'default' ? ` · ${m.effort}` : ''}${m.rtk !== 'off' ? ` · rtk:${m.rtk}` : ''}`,
+              label: `${agent}${m.model ? ` · ${m.model}` : ''}${m.effort !== 'default' ? ` · ${m.effort}` : ''}${m.rtk !== 'off' ? ` · rtk:${m.rtk}` : ''}${m.graphify === 'on' ? ' · graphify' : ''}`,
               isBaseline: idx === 0 && !form.elements.includeOriginal.checked,
               agent,
               model: m.model,
               effort: m.effort,
               rtk: m.rtk,
+              graphify: m.graphify || 'off',
               instructions: 'project',
               mcp: 'off'
             };

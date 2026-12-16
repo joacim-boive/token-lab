@@ -1970,6 +1970,7 @@ export function analyzeRunTrace(trace = [], variantConfig = {}) {
   let prevAgentEndMs = null;
   let maxTurnGapMs = null;
   let stallCount = 0;
+  let graphifyCalls = 0;
 
   for (const ev of events) {
     if (!ev) continue;
@@ -1984,7 +1985,7 @@ export function analyzeRunTrace(trace = [], variantConfig = {}) {
       if (prevAgentEndMs !== null) {
         const gap = Math.max(0, startMs - prevAgentEndMs);
         if (maxTurnGapMs === null || gap > maxTurnGapMs) maxTurnGapMs = gap;
-        if (gap >= 60_000) stallCount++;
+        if (gap >= 120_000) stallCount++;
       }
       const durMs =
         Number.isFinite(ev.durationMs) && ev.durationMs > 0 ? Math.round(ev.durationMs) : 0;
@@ -1999,6 +2000,16 @@ export function analyzeRunTrace(trace = [], variantConfig = {}) {
     const mcpServer = inferMcpFromEvent(ev, expectedMcps);
     const cat = categorizeTool(tool, skillName, mcpServer);
     categories[cat] = (categories[cat] || 0) + 1;
+
+    if (
+      (cat === 'shell' && /\bgraphify\b/i.test(`${ev.summary || ''} ${ev.detail || ''}`)) ||
+      (cat === 'read' &&
+        (/graphify-out\//i.test(String(ev.summary || '')) ||
+          (Array.isArray(ev.filePaths) &&
+            ev.filePaths.some((p) => /graphify-out\//i.test(String(p))))))
+    ) {
+      graphifyCalls++;
+    }
 
     if (skillName) {
       invokedSkills[skillName] = (invokedSkills[skillName] || 0) + 1;
@@ -2069,6 +2080,7 @@ export function analyzeRunTrace(trace = [], variantConfig = {}) {
     firstEditMs,
     maxTurnGapMs,
     stallCount,
+    graphifyCalls,
     categories,
     invokedSkills,
     invokedMcpServers,
@@ -2582,6 +2594,7 @@ function highscoreSettingsTags(cfg) {
   const tags = [];
   if (cfg.effort && cfg.effort !== 'default') tags.push(`effort:${cfg.effort}`);
   if (cfg.rtk && cfg.rtk !== 'off') tags.push(`rtk:${cfg.rtk}`);
+  if (cfg.graphify && cfg.graphify !== 'off') tags.push(`graphify:${cfg.graphify}`);
   if (cfg.instructions && cfg.instructions !== 'project') {
     tags.push(`instr:${cfg.instructions === 'working-tree' ? 'local' : cfg.instructions}`);
   }
@@ -2612,9 +2625,11 @@ function highscoreBucketKey(cfg, groupBy) {
   if (groupBy === 'config') {
     const effort = String(cfg.effort || 'default').toLowerCase();
     const rtk = String(cfg.rtk || 'off').toLowerCase();
+    const graphify = String(cfg.graphify || 'off').toLowerCase();
     const instructions = String(cfg.instructions || 'project').toLowerCase();
     const mcp = String(cfg.mcp || 'off').toLowerCase();
     const extra = [];
+    if (graphify !== 'off') extra.push(`gr:${graphify}`);
     if (cfg.includePersonalInstructions) extra.push('pi:1');
     const sk = cfg.skills && typeof cfg.skills === 'object' ? cfg.skills : null;
     if (sk) {
@@ -2656,6 +2671,7 @@ function highscoreBucketKey(cfg, groupBy) {
         model: rawModel,
         effort,
         rtk,
+        graphify,
         instructions,
         includePersonalInstructions: Boolean(cfg.includePersonalInstructions),
         skills: sk || null,

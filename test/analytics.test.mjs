@@ -2368,7 +2368,72 @@ test('analyzeRunTrace computes maxTurnGapMs and stallCount while ignoring setup/
     { kind: 'message', tool: '', summary: 'retry', status: 'ok', elapsedMs: 470_000 }
   ];
   const m = analyzeRunTrace(trace, {});
-  // Gap 1: 95s - 90s = 5s; Gap 2: 290s - (95s + 2s) = 193s (stall); Gap 3: 470s - 405s = 65s (stall)
+  // Gap 1: 95s - 90s = 5s; Gap 2: 290s - (95s + 2s) = 193s (stall >=120s); Gap 3: 470s - 405s = 65s (not stall)
   assert.equal(m.maxTurnGapMs, 193_000);
-  assert.equal(m.stallCount, 2);
+  assert.equal(m.stallCount, 1);
+});
+
+test('analyzeRunTrace counts graphifyCalls and highscores separate graphify configs', () => {
+  const trace = [
+    {
+      kind: 'tool_call',
+      tool: 'bash',
+      summary: 'graphify query "useOrders"',
+      status: 'ok',
+      elapsedMs: 1000
+    },
+    {
+      kind: 'tool_call',
+      tool: 'view',
+      summary: 'graphify-out/GRAPH_REPORT.md',
+      status: 'ok',
+      elapsedMs: 2000
+    },
+    { kind: 'tool_call', tool: 'grep', summary: 'useOrders', status: 'ok', elapsedMs: 3000 }
+  ];
+  const m = analyzeRunTrace(trace, {});
+  assert.equal(m.graphifyCalls, 2);
+
+  const hs = computeExperimentHighscores(
+    [
+      {
+        id: 'e-gr',
+        mode: 'ab',
+        repo: '/tmp/demo',
+        verify_cmd: '',
+        runs: [
+          {
+            id: 'r1',
+            status: 'done',
+            duration_ms: 20000,
+            total_tokens: 10000,
+            config: {
+              agent: 'copilot',
+              model: 'm1',
+              rtk: 'off',
+              graphify: 'off',
+              instructions: 'project'
+            }
+          },
+          {
+            id: 'r2',
+            status: 'done',
+            duration_ms: 14000,
+            total_tokens: 7000,
+            config: {
+              agent: 'copilot',
+              model: 'm1',
+              rtk: 'off',
+              graphify: 'on',
+              instructions: 'project'
+            }
+          }
+        ]
+      }
+    ],
+    { groupBy: 'config' }
+  );
+  assert.equal(hs.entries.length, 2);
+  const grEntry = hs.entries.find((e) => e.settingsTags.includes('graphify:on'));
+  assert.ok(grEntry);
 });

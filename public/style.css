@@ -2008,7 +2008,7 @@ dialog .check {
 }
 .var-knobs {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 6px;
   align-items: center;
 }
@@ -2538,6 +2538,10 @@ body.is-marquee-selecting * {
 .setting-chip.rtk {
   border-color: rgba(143, 232, 173, 0.35);
   color: var(--accent);
+}
+.setting-chip.graphify {
+  border-color: rgba(167, 139, 250, 0.42);
+  color: #c4b5fd;
 }
 .setting-chip.base {
   border-color: rgba(122, 176, 228, 0.45);
@@ -3127,12 +3131,12 @@ button.scatter-dot.is-highlighted {
 }
 .replay-model-row {
   display: grid;
-  grid-template-columns: 0.75fr 1.6fr 0.85fr 0.75fr auto;
+  grid-template-columns: 0.72fr 1.45fr 0.78fr 0.7fr 0.8fr auto;
   gap: 6px;
   align-items: center;
 }
 .replay-model-row.no-harness {
-  grid-template-columns: 1.9fr 0.85fr 0.75fr auto;
+  grid-template-columns: 1.75fr 0.8fr 0.72fr 0.82fr auto;
 }
 .replay-model-row select,
 .replay-model-row input {

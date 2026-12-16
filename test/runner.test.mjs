@@ -4038,3 +4038,76 @@ test('concurrency defaults to 1 and CLI validate warns when concurrency > 1', as
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('graphify variant stages graphify-out and instructions then restores cleanly out of diff', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-graphify-'));
+  try {
+    const repo = await initTempRepo(tmp);
+    const wtDir = path.join(tmp, 'wt');
+    await execFileAsync('git', ['-C', repo, 'worktree', 'add', '--detach', wtDir, 'HEAD']);
+
+    // Create pre-built graphify-out in host repoRoot (simulating gitignored local graph)
+    await mkdir(path.join(repo, 'graphify-out'), { recursive: true });
+    await writeFile(path.join(repo, 'graphify-out', 'graph.json'), '{"nodes":[],"edges":[]}');
+    await writeFile(path.join(repo, 'graphify-out', 'GRAPH_REPORT.md'), '# Report\n');
+
+    const spec = normalizeExperimentSpec({
+      name: 'Graphify A/B',
+      repo,
+      prompt: 'Fix add()',
+      variants: [
+        { label: 'Off', agent: 'copilot', graphify: 'off' },
+        { label: 'On', agent: 'copilot', graphify: 'on' }
+      ]
+    });
+    assert.equal(spec.variants[0].graphify, 'off');
+    assert.equal(spec.variants[1].graphify, 'on');
+
+    const runTmp = path.join(tmp, 'run-tmp');
+    await mkdir(runTmp, { recursive: true });
+    const applied = await applyVariantHarness(
+      wtDir,
+      runTmp,
+      spec.variants[1],
+      { git: 'git' },
+      null,
+      {
+        repoRoot: repo
+      }
+    );
+    assert.equal(applied.configSnapshotMeta.graphify, 'on');
+    assert.equal(
+      await readFile(path.join(wtDir, 'graphify-out', 'graph.json'), 'utf8'),
+      '{"nodes":[],"edges":[]}'
+    );
+    assert.ok(applied.customInstrDir);
+    const instrText = await readFile(
+      path.join(applied.customInstrDir, '.github', 'instructions', 'graphify.instructions.md'),
+      'utf8'
+    );
+    assert.match(instrText, /applyTo: '\*\*'/);
+    assert.match(instrText, /graphify query/);
+
+    // Claude receives Graphify instructions via --append-system-prompt
+    const claudeInv = await buildAgentInvocation(
+      { ...spec.variants[1], agent: 'claude' },
+      'Fix add()',
+      { wtDir, runTmp, bins: { claude: 'claude' } }
+    );
+    const appendIdx = claudeInv.args.indexOf('--append-system-prompt');
+    assert.notEqual(appendIdx, -1);
+    assert.match(claudeInv.args[appendIdx + 1], /graphify query/);
+
+    // Restoring harness removes staged graphify-out so diff stays clean
+    await restoreHarnessFiles(wtDir, applied.harnessRecords, 'git');
+    const { stdout: statusOut } = await execFileAsync('git', [
+      '-C',
+      wtDir,
+      'status',
+      '--porcelain'
+    ]);
+    assert.equal(statusOut.trim(), '');
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

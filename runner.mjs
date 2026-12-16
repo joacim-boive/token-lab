@@ -50,11 +50,21 @@ const HARNESS_START = '<!-- token-lab-harness:start -->';
 const HARNESS_END = '<!-- token-lab-harness:end -->';
 export const VALID_AGENTS = new Set(['copilot', 'claude', 'codex', 'freehand']);
 export const VALID_RTK = new Set(['off', 'on', 'ultra']);
+export const VALID_GRAPHIFY = new Set(['off', 'on']);
 export const VALID_INSTRUCTIONS = new Set(['none', 'project', 'working-tree', 'custom']);
 export const VALID_SKILLS_MODE = new Set(['none', 'default', 'select']);
 export const VALID_MCP = new Set(['off', 'default', 'select']);
 export const VALID_EFFORT = new Set(['default', 'low', 'medium', 'high', 'xhigh']);
 export const VALID_PR_TESTS = new Set(['tdd', 'after', 'off']);
+
+const GRAPHIFY_INSTRUCTIONS_BLOCK = `## graphify
+
+A pre-built codebase knowledge graph exists at \`graphify-out/graph.json\`.
+Before broad grep/glob searches about architecture, symbols, hooks, components, or file relationships, query it first:
+- \`graphify query "<question>" --budget 1200\` (scoped subgraph of matching symbols and files)
+- \`graphify path "<A>" "<B>"\` (shortest path between two concepts/symbols)
+- \`graphify explain "<concept>"\` (node summary and neighbors)
+Read \`graphify-out/GRAPH_REPORT.md\` only for broad architecture orientation, and read source files directly when editing or when the graph lacks detail.`;
 
 const JUDGE_JSON_SCHEMA = JSON.stringify({
   type: 'object',
@@ -532,6 +542,7 @@ export function normalizeExperimentSpec(raw) {
       .slice(0, 120);
     const effort = pickEnum(v?.effort, VALID_EFFORT, 'default');
     const rtk = pickEnum(v?.rtk, VALID_RTK, 'off');
+    const graphify = pickEnum(v?.graphify, VALID_GRAPHIFY, 'off');
     const instructions = pickEnum(v?.instructions, VALID_INSTRUCTIONS, 'project');
     const customInstructions =
       instructions === 'custom'
@@ -554,7 +565,7 @@ export function normalizeExperimentSpec(raw) {
       String(v?.label ?? '')
         .trim()
         .slice(0, 120) ||
-      `${agent}${model ? ` · ${model}` : ''}${rtk !== 'off' ? ` · rtk:${rtk}` : ''}`;
+      `${agent}${model ? ` · ${model}` : ''}${rtk !== 'off' ? ` · rtk:${rtk}` : ''}${graphify !== 'off' ? ' · graphify' : ''}`;
     const baseRef = String(v?.baseRef ?? '')
       .trim()
       .slice(0, 200);
@@ -570,6 +581,7 @@ export function normalizeExperimentSpec(raw) {
       model,
       effort,
       rtk,
+      graphify,
       instructions,
       customInstructions,
       includePersonalInstructions,
@@ -712,6 +724,7 @@ export function resolveBinaries(overrides = {}) {
     codex: overrides.codex || process.env.TOKEN_LAB_CODEX_BIN || 'codex',
     freehand: overrides.freehand || process.env.TOKEN_LAB_FREEHAND_BIN || defaultFreehandBin(),
     rtk: overrides.rtk || process.env.TOKEN_LAB_RTK_BIN || 'rtk',
+    graphify: overrides.graphify || process.env.TOKEN_LAB_GRAPHIFY_BIN || 'graphify',
     git: overrides.git || 'git'
   };
 }
@@ -928,12 +941,13 @@ async function probeFreehandModels(bin) {
 
 export async function detectCapabilities(binOverrides = {}, { includeModels = false } = {}) {
   const bins = resolveBinaries(binOverrides);
-  const [copilot, claude, codex, freehand, rtk] = await Promise.all([
+  const [copilot, claude, codex, freehand, rtk, graphify] = await Promise.all([
     probeBinary(bins.copilot),
     probeBinary(bins.claude),
     probeBinary(bins.codex),
     probeBinary(bins.freehand),
-    probeBinary(bins.rtk)
+    probeBinary(bins.rtk),
+    probeBinary(bins.graphify)
   ]);
   if (includeModels) {
     const [copilotModels, codexModels, freehandModels] = await Promise.all([
@@ -945,7 +959,7 @@ export async function detectCapabilities(binOverrides = {}, { includeModels = fa
     if (codex.available) codex.models = codexModels;
     if (freehand.available) freehand.models = freehandModels;
   }
-  return { copilot, claude, codex, freehand, rtk };
+  return { copilot, claude, codex, freehand, rtk, graphify };
 }
 
 export async function resolveBaseCommit(repo, baseRef = 'HEAD', gitBin = 'git') {
@@ -1671,7 +1685,7 @@ export async function applyVariantHarness(
   variant,
   bins,
   signal,
-  { configSnapshot = null, discoveredSkills = [] } = {}
+  { configSnapshot = null, discoveredSkills = [], repoRoot = null } = {}
 ) {
   const gitBin = bins?.git || 'git';
   const overlayEntries = [];
@@ -1754,8 +1768,13 @@ export async function applyVariantHarness(
   if (variant.instructions === 'custom' && variant.customInstructions) {
     if (variant.agent === 'copilot') {
       customInstrDir = path.join(runTmp, 'custom-instructions');
-      await mkdir(customInstrDir, { recursive: true });
-      await writeFile(path.join(customInstrDir, 'AGENTS.md'), variant.customInstructions, 'utf8');
+      const ghInstrDir = path.join(customInstrDir, '.github', 'instructions');
+      await mkdir(ghInstrDir, { recursive: true });
+      await writeFile(
+        path.join(ghInstrDir, 'custom.instructions.md'),
+        `---\napplyTo: '**'\n---\n${variant.customInstructions}\n`,
+        'utf8'
+      );
     } else if (variant.agent === 'codex') {
       const agentsPath = path.join(wtDir, 'AGENTS.md');
       let existing = '';
@@ -1763,6 +1782,59 @@ export async function applyVariantHarness(
         existing = await readFile(agentsPath, 'utf8');
       } catch {}
       const block = `\n${HARNESS_START}\n${variant.customInstructions}\n${HARNESS_END}\n`;
+      await writeFile(agentsPath, existing + block, 'utf8');
+    }
+  }
+
+  let graphifyDirCreated = false;
+  if (variant.graphify === 'on') {
+    const wtGraphDir = path.join(wtDir, 'graphify-out');
+    const wtGraphJson = path.join(wtGraphDir, 'graph.json');
+    if (!existsSync(wtGraphJson)) {
+      const srcGraphDir = repoRoot ? path.join(repoRoot, 'graphify-out') : null;
+      const srcGraphJson = srcGraphDir ? path.join(srcGraphDir, 'graph.json') : null;
+      if (srcGraphJson && existsSync(srcGraphJson)) {
+        await mkdir(wtGraphDir, { recursive: true });
+        await copyFile(srcGraphJson, wtGraphJson);
+        await copyIfExists(
+          path.join(srcGraphDir, 'GRAPH_REPORT.md'),
+          path.join(wtGraphDir, 'GRAPH_REPORT.md')
+        );
+        await copyDirIfExists(path.join(srcGraphDir, 'wiki'), path.join(wtGraphDir, 'wiki'));
+      } else {
+        const res = await spawnManaged(bins?.graphify || 'graphify', ['update', '.'], {
+          cwd: wtDir,
+          env,
+          timeoutMs: 180000,
+          signal
+        });
+        if (res.exitCode !== 0) {
+          throw new Error(
+            `graphify update failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim()}`
+          );
+        }
+      }
+      graphifyDirCreated = true;
+    }
+
+    if (variant.agent === 'copilot') {
+      if (!customInstrDir) {
+        customInstrDir = path.join(runTmp, 'custom-instructions');
+      }
+      const ghInstrDir = path.join(customInstrDir, '.github', 'instructions');
+      await mkdir(ghInstrDir, { recursive: true });
+      await writeFile(
+        path.join(ghInstrDir, 'graphify.instructions.md'),
+        `---\napplyTo: '**'\n---\n${GRAPHIFY_INSTRUCTIONS_BLOCK}\n`,
+        'utf8'
+      );
+    } else if (variant.agent === 'codex' || variant.agent === 'freehand') {
+      const agentsPath = path.join(wtDir, 'AGENTS.md');
+      let existing = '';
+      try {
+        existing = await readFile(agentsPath, 'utf8');
+      } catch {}
+      const block = `\n${HARNESS_START}\n${GRAPHIFY_INSTRUCTIONS_BLOCK}\n${HARNESS_END}\n`;
       await writeFile(agentsPath, existing + block, 'utf8');
     }
   }
@@ -1822,9 +1894,21 @@ export async function applyVariantHarness(
     }
   }
 
+  if (graphifyDirCreated) {
+    harnessRecords.push({
+      rel: 'graphify-out',
+      isDir: true,
+      existed: false,
+      originalBytes: null,
+      postSetupHash: null,
+      deletedByHarness: false
+    });
+  }
+
   const configSnapshotMeta = {
     instructions: variant.instructions || 'project',
     includePersonalInstructions: Boolean(variant.includePersonalInstructions),
+    graphify: variant.graphify || 'off',
     skillsMode: variant.skills?.mode || 'default',
     skillsEnabled:
       variant.skills?.mode === 'select'
@@ -1846,6 +1930,10 @@ export async function restoreHarnessFiles(wtDir, harnessRecords, gitBin = 'git')
   const restoredDeleted = [];
   for (const rec of harnessRecords) {
     const abs = path.join(wtDir, rec.rel);
+    if (rec.isDir && !rec.existed) {
+      await rm(abs, { recursive: true, force: true });
+      continue;
+    }
     if (rec.deletedByHarness) {
       let existsNow = false;
       try {
@@ -1956,7 +2044,9 @@ export async function buildAgentInvocation(
     if (variant.effort && variant.effort !== 'default') {
       args.push('--reasoning-effort', variant.effort);
     }
-    if (variant.instructions === 'none') args.push('--no-custom-instructions');
+    if (variant.instructions === 'none' && variant.graphify !== 'on') {
+      args.push('--no-custom-instructions');
+    }
     const wantBuiltinMcp =
       variant.mcp === 'default' ||
       (variant.mcp === 'select' && (variant.mcpServers || []).includes('github-mcp-server'));
@@ -1992,8 +2082,15 @@ export async function buildAgentInvocation(
     // Never include "user" setting source so ~/.claude/settings.json RTK hooks cannot leak.
     const sources = variant.instructions === 'none' && variant.rtk === 'off' ? 'local' : 'project';
     args.push('--setting-sources', sources);
+    const claudeAppendParts = [];
     if (variant.instructions === 'custom' && variant.customInstructions) {
-      args.push('--append-system-prompt', variant.customInstructions);
+      claudeAppendParts.push(variant.customInstructions);
+    }
+    if (variant.graphify === 'on') {
+      claudeAppendParts.push(GRAPHIFY_INSTRUCTIONS_BLOCK);
+    }
+    if (claudeAppendParts.length) {
+      args.push('--append-system-prompt', claudeAppendParts.join('\n\n'));
     }
     if (variant.mcp === 'off') {
       args.push('--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}');
@@ -2032,7 +2129,9 @@ export async function buildAgentInvocation(
   if (variant.effort && variant.effort !== 'default') {
     args.push('-c', `model_reasoning_effort=${variant.effort}`);
   }
-  if (variant.instructions === 'none') args.push('-c', 'project_doc_max_bytes=0');
+  if (variant.instructions === 'none' && variant.graphify !== 'on') {
+    args.push('-c', 'project_doc_max_bytes=0');
+  }
   if (variant.mcp === 'off') args.push('-c', 'mcp_servers={}');
   args.push('--', prompt);
   return { bin: bins.codex, args, env, usageFile: null, isolatedHome: codexHome };
@@ -3878,6 +3977,7 @@ export async function preflightExperiment(spec, bins = {}) {
   const caps = await detectCapabilities(bins);
   const needed = new Set(spec.variants.map((v) => v.agent));
   if (spec.variants.some((v) => v.rtk !== 'off')) needed.add('rtk');
+  if (spec.variants.some((v) => v.graphify === 'on')) needed.add('graphify');
   if (spec.judge?.enabled) needed.add(spec.judge.agent || 'copilot');
   if (spec.arena?.enabled) {
     for (const party of [spec.arena.reviewer1, spec.arena.reviewer2, spec.arena.judge]) {
@@ -4644,7 +4744,8 @@ export function createExperimentRunner(
           abortController.signal,
           {
             configSnapshot: expConfigCtx?.snapshot || null,
-            discoveredSkills: expConfigCtx?.ctx?.skills || []
+            discoveredSkills: expConfigCtx?.ctx?.skills || [],
+            repoRoot: experiment.repo
           }
         );
         harnessRecords = applied.harnessRecords;
