@@ -1,89 +1,79 @@
-# Graph Report - token-lab  (2026-12-15)
+# Graph Report - token-lab  (2026-12-16)
 
 ## Corpus Check
-- 33 files · ~127,937 words
+- 33 files · ~134,102 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
-- 787 nodes · 2107 edges · 33 communities (31 shown, 2 thin omitted)
-- Extraction: 99% EXTRACTED · 1% INFERRED · 0% AMBIGUOUS · INFERRED: 28 edges (avg confidence: 0.85)
+- 812 nodes · 2209 edges · 27 communities (25 shown, 2 thin omitted)
+- Extraction: 99% EXTRACTED · 1% INFERRED · 0% AMBIGUOUS · INFERRED: 30 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `61918ad3`
+- Built from commit: `802514d0`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
 - analytics.js
-- server.mjs
 - Config A/B Testing for Instructions, Skills & MCP
 - scripts
 - Experiments Runner & A/B Comparison Design
-- collector.mjs
+- server.mjs
 - connectStream
 - plugins
 - PR/Branch Replay & Adversarial Arena Design
 - esc
-- config-context.mjs
 - .oxfmtrc.json
-- renderRunDrawer
+- renderSelectedExperiment
 - Token Lab — v0.1
 - copilot-instructions.md
-- createLiveTracker
 - doctor.config.json
 - Parallel Agent Execution & Live Agent X-Ray Design
 - scm.mjs
+- combo.js
+- public/app.js
 - experiments.js
 - runner.mjs
-- public/app.js
-- arena.mjs
-- createExperimentRunner
-- executeSingleRun
 - Token Lab Design System
-- renderSessionRows
+- projectName
 - bench.mjs
-- syncOpenRunDrawerAfterExperimentsUpdate
 - experimentsView
 - render
 - [0.1.0] - 2026-12-07 to 2026-12-14
 
 ## God Nodes (most connected - your core abstractions)
-1. `esc()` - 40 edges
+1. `esc()` - 39 edges
 2. `createApp()` - 35 edges
-3. `executeSingleRun()` - 32 edges
-4. `renderRunDrawer()` - 28 edges
-5. `renderSelectedExperiment()` - 26 edges
-6. `createExperimentRunner()` - 24 edges
-7. `render()` - 24 edges
+3. `executeSingleRun()` - 34 edges
+4. `renderSelectedExperiment()` - 31 edges
+5. `renderRunDrawer()` - 27 edges
+6. `render()` - 24 edges
+7. `createExperimentRunner()` - 24 edges
 8. `main()` - 23 edges
-9. `projectName()` - 22 edges
-10. `inspectTarget()` - 21 edges
+9. `projectName()` - 23 edges
+10. `overviewView()` - 21 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `createApp()` --calls--> `initExperimentSchema()`  [EXTRACTED]
-  server.mjs → runner.mjs
-- `createApp()` --calls--> `getRepoPrefs()`  [EXTRACTED]
-  server.mjs → runner.mjs
-- `lookupBranchHistory()` --calls--> `sumEvents()`  [EXTRACTED]
-  runner.mjs → public/analytics.js
-- `hydrateRunFull()` --calls--> `analyzeRunTrace()`  [EXTRACTED]
-  runner.mjs → public/analytics.js
-- `main()` --calls--> `listExperiments()`  [EXTRACTED]
+- `openDb()` --calls--> `initExperimentSchema()`  [EXTRACTED]
   bench.mjs → runner.mjs
+- `printSummary()` --calls--> `computeExperimentSummary()`  [EXTRACTED]
+  bench.mjs → public/analytics.js
+- `loadValidatedSpec()` --calls--> `normalizeExperimentSpec()`  [EXTRACTED]
+  bench.mjs → runner.mjs
+- `loadValidatedSpec()` --calls--> `resolveBaseCommit()`  [EXTRACTED]
+  bench.mjs → runner.mjs
+- `loadValidatedSpec()` --calls--> `inspectTarget()`  [EXTRACTED]
+  bench.mjs → scm.mjs
 
 ## Import Cycles
 - None detected.
 
-## Communities (33 total, 2 thin omitted)
+## Communities (27 total, 2 thin omitted)
 
 ### Community 0 - "analytics.js"
 Cohesion: 0.07
-Nodes (70): analyzeRunTrace(), attributePromptCosts(), buildTimeSeries(), buildVerifyScriptOptions(), categorizeTool(), collectExperimentModels(), collectProjectOptions(), compareNullable() (+62 more)
-
-### Community 1 - "server.mjs"
-Cohesion: 0.12
-Nodes (24): appendRepeatRound(), buildRunSchedule(), canonicalRepoPath(), clampVerifyRetries(), createExperimentRecord(), deleteExperiment(), getExperiment(), getExperimentRun() (+16 more)
+Nodes (61): analyzeRunTrace(), attributePromptCosts(), buildTimeSeries(), categorizeTool(), collectExperimentModels(), COMPLETED_RUN_STATUSES, computeBranchCosts(), computeBranchTotalForSession() (+53 more)
 
 ### Community 2 - "Config A/B Testing for Instructions, Skills & MCP"
 Cohesion: 0.06
@@ -97,13 +87,13 @@ Nodes (24): oxfmt, oxlint, bin, token-lab, devDependencies, oxfmt, oxlint, react
 Cohesion: 0.11
 Nodes (18): API, SSE & UI Design, Chosen Architecture: Native Embedded Runner, CLI Adapters & Anti-Leak Configuration, CLI Usage (`bench.mjs`), Current Constraints & Gaps, Data Model (SQLite), Execution Lifecycle, Metrics & Quality Pipeline, Experiments Runner & A/B Comparison Design (+10 more)
 
-### Community 5 - "collector.mjs"
-Cohesion: 0.12
-Nodes (39): addTouched(), asText(), cleanText(), collect(), cursorBranch(), cursorProject(), EDIT_TOOLS, escapeRegex() (+31 more)
+### Community 5 - "server.mjs"
+Cohesion: 0.10
+Nodes (42): addTouched(), asText(), cleanText(), collect(), cursorBranch(), cursorProject(), EDIT_TOOLS, escapeRegex() (+34 more)
 
 ### Community 6 - "connectStream"
-Cohesion: 0.14
-Nodes (18): connectStream(), hotSwapCss(), isLivePeriod(), isLiveView(), load(), loadLiveRunSnapshot(), loadRunDetail(), mergeTraceEvents() (+10 more)
+Cohesion: 0.15
+Nodes (17): connectStream(), hotSwapCss(), isLivePeriod(), isLiveView(), load(), loadLiveRunSnapshot(), mergeTraceEvents(), opts() (+9 more)
 
 ### Community 7 - "plugins"
 Cohesion: 0.13
@@ -114,28 +104,20 @@ Cohesion: 0.13
 Nodes (14): Architecture Overview, Automated Tests (`node --test`), Contestant Flow, Data Model Extensions (SQLite), Error Handling & Security, Goal, Metrics Collected, PR/Branch Replay & Adversarial Arena Design (+6 more)
 
 ### Community 9 - "esc"
-Cohesion: 0.17
-Nodes (33): animateKpis(), branchesView(), clearHudPrefix(), compact(), deltaBadge(), esc(), fmt(), fmtTime() (+25 more)
-
-### Community 10 - "config-context.mjs"
-Cohesion: 0.21
-Nodes (17): classifyConfigPath(), discoverMcpServers(), execFileAsync, extractMcpMap(), getPersonalSkillRoots(), getRepoSkillRoots(), inferMcpType(), inspectConfigContext() (+9 more)
+Cohesion: 0.16
+Nodes (36): sessionDrawerSignature(), animateKpis(), branchesView(), compact(), deltaBadge(), esc(), fmt(), fmtCredits() (+28 more)
 
 ### Community 11 - ".oxfmtrc.json"
 Cohesion: 0.18
 Nodes (10): ignorePatterns, printWidth, $schema, semi, singleQuote, tabWidth, trailingComma, useTabs (+2 more)
 
-### Community 12 - "renderRunDrawer"
-Cohesion: 0.19
-Nodes (23): calcTokPerSec(), captureDetailsPreScrolls(), detailsOpenAttr(), extractFilesFromPatch(), fmtDeltaBadge(), fmtDur(), fmtSpeed(), liveAgentElapsedMs() (+15 more)
+### Community 12 - "renderSelectedExperiment"
+Cohesion: 0.16
+Nodes (27): calcTokPerSec(), captureDetailsPreScrolls(), detailsOpenAttr(), extractFilesFromPatch(), findRunSummaryById(), fmtDeltaBadge(), fmtDur(), fmtSpeed() (+19 more)
 
 ### Community 13 - "Token Lab — v0.1"
 Cohesion: 0.12
 Nodes (15): Automated A/B Experiments (`Experiments` tab & `bench.mjs`), First benchmark (manual session tagging), Run experiments from any repository, Scope, Start on macOS, Tests & checks, Token accounting, Token Lab — v0.1 (+7 more)
-
-### Community 15 - "createLiveTracker"
-Cohesion: 0.24
-Nodes (14): buildBlindJudgePrompt(), capText(), cleanStringList(), clipBlock(), clipText(), close(), createLiveTracker(), extractFilePathsFromArgs() (+6 more)
 
 ### Community 17 - "Parallel Agent Execution & Live Agent X-Ray Design"
 Cohesion: 0.12
@@ -143,79 +125,67 @@ Nodes (16): Architecture Overview, Cancellation, Timeouts & Schema, Concurrency 
 
 ### Community 18 - "scm.mjs"
 Cohesion: 0.09
-Nodes (54): buildRunCmd(), buildSuggestedPrompt(), capText(), classifyScript(), detectDefaultBranch(), detectPackageManager(), detectRepoScripts(), detectScm() (+46 more)
+Nodes (55): buildRunCmd(), buildSuggestedPrompt(), capText(), classifyScript(), detectDefaultBranch(), detectPackageManager(), detectRepoScripts(), detectScm() (+47 more)
 
-### Community 19 - "experiments.js"
-Cohesion: 0.10
-Nodes (62): assessArenaEligibility(), filterOptions(), bindComboGlobalEvents(), buildComboEntries(), closeAllCombos(), closeCombo(), createCombo(), entriesFor() (+54 more)
-
-### Community 20 - "runner.mjs"
-Cohesion: 0.08
-Nodes (41): agent, boolean, experimentSchema, string, strings, variant, captureLiveWorktreeDiff(), captureRtkStats() (+33 more)
+### Community 19 - "combo.js"
+Cohesion: 0.14
+Nodes (46): buildVerifyScriptOptions(), filterOptions(), loadExpRepoScripts(), bindComboGlobalEvents(), buildComboEntries(), closeAllCombos(), closeCombo(), createCombo() (+38 more)
 
 ### Community 21 - "public/app.js"
-Cohesion: 0.08
-Nodes (39): AGENT_OPTIONS, agentOptions(), buildPresetVariants(), defaultAgent(), defaultSkillsObj(), draftVariants, expDrag, expState (+31 more)
+Cohesion: 0.07
+Nodes (47): downsample(), modelsForAgent(), activeScatterHighlight, AGENT_OPTIONS, agentOptions(), buildPresetVariants(), defaultAgent(), defaultSkillsObj() (+39 more)
 
-### Community 22 - "arena.mjs"
-Cohesion: 0.17
-Nodes (23): blindCandidates(), buildJudgePrompt(), buildRebuttalPrompt(), buildRound1Prompt(), buildSpecSynthesisPrompt(), callWithJsonRetry(), capTail(), capText() (+15 more)
+### Community 22 - "experiments.js"
+Cohesion: 0.09
+Nodes (50): blindCandidates(), buildJudgePrompt(), buildRebuttalPrompt(), buildRound1Prompt(), buildSpecSynthesisPrompt(), callWithJsonRetry(), capTail(), capText() (+42 more)
 
-### Community 23 - "createExperimentRunner"
-Cohesion: 0.22
-Nodes (15): createExperimentRunner(), cancel(), enqueue(), executeReferenceVerify(), finishCancelled(), getLiveRun(), listLiveRuns(), pump() (+7 more)
-
-### Community 24 - "executeSingleRun"
-Cohesion: 0.12
-Nodes (31): extractNdjsonAssistantCandidate(), computeFileOverlapPct(), applyVariantHarness(), buildAgentInvocation(), buildTddPrompt(), buildVerifyRetryPrompt(), capTail(), clampJudgeScore() (+23 more)
+### Community 24 - "runner.mjs"
+Cohesion: 0.05
+Nodes (119): extractNdjsonAssistantCandidate(), computeFileOverlapPct(), eventCost(), appendRepeatRound(), applyVariantHarness(), buildAgentInvocation(), buildBlindJudgePrompt(), buildRunSchedule() (+111 more)
 
 ### Community 25 - "Token Lab Design System"
 Cohesion: 0.13
 Nodes (14): 1. Visual Direction & Principles, 2. Color Tokens, 3. Typography, 4. Surfaces, Borders & Elevation, 5. Buttons & Interactive Controls, 6. Badges, Pills & Status Indicators, 7. Icons & Symbols Policy, 8. Layout & Responsiveness (+6 more)
 
-### Community 26 - "renderSessionRows"
-Cohesion: 0.25
-Nodes (9): downsample(), modelOf(), fmtDate(), openEdit(), renderSessionRows(), rowSparkSvg(), sessionsView(), sortedFilteredSessions() (+1 more)
+### Community 26 - "projectName"
+Cohesion: 0.27
+Nodes (10): compareNullable(), compareText(), computeInsights(), computeManualCohorts(), computeRecentFeed(), median(), modelOf(), projectName() (+2 more)
 
 ### Community 27 - "bench.mjs"
-Cohesion: 0.20
-Nodes (24): buildPlan(), clipText(), createDraft(), executeExperiment(), fmtDelta(), fmtDur(), formatRunDebug(), json (+16 more)
-
-### Community 29 - "syncOpenRunDrawerAfterExperimentsUpdate"
-Cohesion: 0.50
-Nodes (5): findRunSummaryById(), patchOpenRunDrawerSwitcher(), renderRunSwitcherHtml(), syncOpenRunDrawerAfterExperimentsUpdate(), shouldRefreshRunDrawer()
+Cohesion: 0.07
+Nodes (50): buildPlan(), clipText(), createDraft(), executeExperiment(), fmtDelta(), fmtDur(), formatRunDebug(), json (+42 more)
 
 ### Community 30 - "experimentsView"
-Cohesion: 0.38
-Nodes (7): experimentsView(), renderCapsPills(), renderExpBulkBar(), renderExpTopActions(), statusPill(), syncExpDragDom(), visibleExperiments()
+Cohesion: 0.21
+Nodes (12): collectProjectOptions(), filterExperimentsByProject(), sameProjectPath(), stripTrailingSlashes(), experimentsView(), renderCapsPills(), renderExpBulkBar(), renderExpTopActions() (+4 more)
 
 ### Community 31 - "render"
 Cohesion: 0.15
-Nodes (18): alignProjectFilterToRepo(), bulkDeleteExperiments(), captureDetailsState(), currentFilters(), finishExpDrag(), getStorage(), hideHud(), loadExperiments() (+10 more)
+Nodes (18): alignProjectFilterToRepo(), bulkDeleteExperiments(), captureDetailsState(), clearHudPrefix(), currentFilters(), finishExpDrag(), hideHud(), loadExperiments() (+10 more)
 
 ### Community 32 - "[0.1.0] - 2026-12-07 to 2026-12-14"
 Cohesion: 0.15
 Nodes (12): [0.1.0] - 2026-12-07 to 2026-12-14, [0.2.0] - 2026-12-14, 2026-12-07, 2026-12-08, 2026-12-09, 2026-12-10, 2026-12-11, 2026-12-14 (+4 more)
 
 ## Knowledge Gaps
-- **178 isolated node(s):** `JUDGE_JSON_SCHEMA`, `RTK_CANDIDATE_FILES`, `./app.js`, `COMPLETED_RUN_STATUSES`, `DEFAULT_RATE` (+173 more)
+- **182 isolated node(s):** `1. Visual Direction & Principles`, `Translucent Surface Patterns`, `Type Scale`, `Radius Scale`, `Focus & Disabled States` (+177 more)
   These have ≤1 connection - possible missing edges or undocumented components.
 - **2 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `analyzeRunTrace()` connect `analytics.js` to `renderRunDrawer`, `createLiveTracker`, `runner.mjs`, `public/app.js`, `executeSingleRun`?**
+- **Why does `analyzeRunTrace()` connect `analytics.js` to `runner.mjs`, `renderSelectedExperiment`, `public/app.js`?**
   _High betweenness centrality (0.032) - this node is a cross-community bridge._
-- **Why does `computeExperimentSummary()` connect `analytics.js` to `renderRunDrawer`, `experiments.js`, `public/app.js`, `arena.mjs`, `bench.mjs`, `experimentsView`?**
+- **Why does `computeExperimentSummary()` connect `experiments.js` to `analytics.js`, `renderSelectedExperiment`, `public/app.js`, `projectName`, `bench.mjs`, `experimentsView`?**
   _High betweenness centrality (0.030) - this node is a cross-community bridge._
-- **Why does `assessArenaEligibility()` connect `experiments.js` to `analytics.js`, `renderRunDrawer`, `runner.mjs`, `public/app.js`, `arena.mjs`, `createExperimentRunner`?**
-  _High betweenness centrality (0.028) - this node is a cross-community bridge._
-- **What connects `JUDGE_JSON_SCHEMA`, `RTK_CANDIDATE_FILES`, `./app.js` to the rest of the system?**
-  _178 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Why does `assessArenaEligibility()` connect `experiments.js` to `analytics.js`, `runner.mjs`, `renderSelectedExperiment`, `public/app.js`?**
+  _High betweenness centrality (0.029) - this node is a cross-community bridge._
+- **What connects `1. Visual Direction & Principles`, `Translucent Surface Patterns`, `Type Scale` to the rest of the system?**
+  _182 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `analytics.js` be split into smaller, more focused modules?**
-  _Cohesion score 0.07063063063063063 - nodes in this community are weakly interconnected._
-- **Should `server.mjs` be split into smaller, more focused modules?**
-  _Cohesion score 0.125 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.0703962703962704 - nodes in this community are weakly interconnected._
 - **Should `Config A/B Testing for Instructions, Skills & MCP` be split into smaller, more focused modules?**
   _Cohesion score 0.0625 - nodes in this community are weakly interconnected._
+- **Should `scripts` be split into smaller, more focused modules?**
+  _Cohesion score 0.08 - nodes in this community are weakly interconnected._
