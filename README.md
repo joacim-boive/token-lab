@@ -65,6 +65,14 @@ token-lab cancel <id> --json
 - `run --json` writes the experiment ID to stderr on creation and one JSON result to stdout on completion. Monitor or request cancellation from another terminal sharing the same `TOKEN_LAB_DATA`. Confirm cancellation with `status`; the owning runner must still be alive.
 - Invalid input, cancellation and runner failures produce nonzero exits. Verification failures are benchmark data, not CLI failures. Check `verificationConfigured`, `passedRuns` and individual `verifyExitCode` values; `done` alone does not imply correctness.
 
+### Recovering candidate changes
+
+New experiments keep temporary candidate worktrees by default. Uncheck **Keep temporary worktrees on disk after runs** or set `"keepWorktrees": false` to clean them up. Existing experiments retain their saved setting. Retained worktrees consume disk space and can be removed by OS temporary-file cleanup.
+
+`token-lab debug <runId> --full --json` returns `worktreePath` and the complete `diffPatch`. Apply the patch to the same base **after setup** (including any preloaded replay tests), not necessarily to a clean checkout of HEAD. For example, pipe the JSON through `jq -jr '.diffPatch'` to preserve the patch's final newline. Capture or storage failure marks the run failed and retains the worktree even with cleanup enabled.
+
+Preview limits do not truncate storage. Arena (32 KiB per candidate after lockfile filtering) and individual judges (48 KiB) refuse missing, previously truncated or over-budget patches rather than scoring partial changes.
+
 ## First benchmark (manual session tagging)
 
 1. Run a small fixed coding task in a fresh Codex session with no optimisation, from a known commit. Record the model and reasoning level. Run acceptance tests and close the session.

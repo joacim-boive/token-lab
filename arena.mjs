@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { runPassed } from './public/analytics.js';
+import { patchIssue, runPassed } from './public/analytics.js';
 
 const MAX_CANDIDATE_DIFF_BYTES = 32 * 1024;
 const MAX_CANDIDATE_VERIFY_BYTES = 6 * 1024;
@@ -164,6 +164,11 @@ export function isCandidateEligible(run, experiment) {
 
 export function blindCandidates(runs, experiment, { shuffle = defaultShuffle } = {}) {
   const ordered = shuffle(runs);
+  const patches = ordered.map((run) => stripLockfileHunks(run.diff_patch || ''));
+  const issues = ordered
+    .map((run, i) => patchIssue(run, MAX_CANDIDATE_DIFF_BYTES, patches[i]))
+    .filter(Boolean);
+  if (issues.length) throw new Error(`Cannot judge incomplete patches: ${issues.join('; ')}`);
   const blindingMap = {};
   const blinded = ordered.map((run, idx) => {
     const label = LABELS[idx] || `Candidate ${idx + 1}`;
@@ -189,7 +194,6 @@ export function blindCandidates(runs, experiment, { shuffle = defaultShuffle } =
       verifyStatus
     };
 
-    const cleanedDiff = stripLockfileHunks(run.diff_patch || '');
     return {
       label,
       eligible,
@@ -199,7 +203,7 @@ export function blindCandidates(runs, experiment, { shuffle = defaultShuffle } =
       diffFiles: run.diff_files || 0,
       diffAdded: run.diff_added || 0,
       diffDeleted: run.diff_deleted || 0,
-      diffPatch: capText(cleanedDiff || '(no changes)', MAX_CANDIDATE_DIFF_BYTES)
+      diffPatch: patches[idx] || '(no changes)'
     };
   });
 

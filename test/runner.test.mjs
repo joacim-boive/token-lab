@@ -1,9 +1,9 @@
-import { test } from 'node:test';
+import { after as afterSuite, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -36,9 +36,20 @@ import {
   spawnManaged
 } from '../runner.mjs';
 import { extractJsonObject } from '../arena.mjs';
+import { assessArenaEligibility } from '../public/analytics.js';
 import { createApp } from '../server.mjs';
 
 const execFileAsync = promisify(execFile);
+
+// Collect worktrees kept by default, including those created by CLI subprocesses.
+const previousTmp = process.env.TMPDIR;
+const testTmp = await mkdtemp(path.join(os.tmpdir(), 'lab-'));
+process.env.TMPDIR = testTmp;
+afterSuite(async () => {
+  if (previousTmp === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = previousTmp;
+  await rm(testTmp, { recursive: true, force: true });
+});
 
 async function initTempRepo(baseDir) {
   const repo = path.join(baseDir, 'repo');
@@ -577,6 +588,7 @@ test('full A/B runner isolates RTK/MCP/instructions, strips harness diff, verifi
       baseRef: 'HEAD',
       prompt: 'Fix add(a, b) in app.js so it adds instead of subtracts.',
       setupCmd: 'touch .setup-done',
+      keepWorktrees: false,
       verifyCmd: 'node check.mjs',
       repeats: 1,
       timeoutSec: 30,
@@ -744,6 +756,7 @@ test('cancellation aborts active process group, cancels queued runs and removes 
 
     const spec = normalizeExperimentSpec({
       name: 'Cancel test',
+      keepWorktrees: false,
       repo,
       prompt: 'Do slow work',
       variants: [
@@ -2468,7 +2481,7 @@ test('PUT /api/experiments/:id edits A/B and replay experiments (save-only vs sa
   }
 });
 
-test('replay isolates git repo from target branches/remotes and computes full diff_overlap_pct past 256KB patch cap', async () => {
+test('replay isolates git repo from target branches/remotes and computes full diff_overlap_pct past 256KB', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-replay-iso-'));
   const repo = await initTempRepo(tmp);
 
@@ -2482,7 +2495,7 @@ test('replay isolates git repo from target branches/remotes and computes full di
   ]);
   await execFileAsync('git', ['-C', repo, 'checkout', '-b', 'feature/secret-solution']);
 
-  // Create >300KB file sorting before z-feature.js so the 256KB stored patch truncates before z-feature.js.
+  // Put z-feature.js beyond the preview limit.
   const bigBody = `${'x'.repeat(100)}\n`.repeat(3200);
   await writeFile(path.join(repo, 'a-large.txt'), bigBody, 'utf8');
   await writeFile(path.join(repo, 'z-feature.js'), 'export const answer = 42;\n', 'utf8');
@@ -2604,11 +2617,7 @@ test('replay isolates git repo from target branches/remotes and computes full di
     assert.equal(run.verify_exit_code, 0, 'overlaid PR test from parent repo must pass');
     assert.equal(run.test_overlay_applied, true);
     assert.equal(run.diff_files, 3);
-    assert.equal(
-      run.diff_overlap_pct,
-      100,
-      'diff_overlap_pct must use full numstat file list even when diff_patch is truncated at 256KB'
-    );
+    assert.equal(run.diff_overlap_pct, 100);
   } finally {
     await app.close();
     await rm(tmp, { recursive: true, force: true });
@@ -3696,6 +3705,107 @@ test('freehand harness parses models, stream events, telemetry, and isolates FRE
   }
 });
 
+test('runs retain worktrees by default and save reapplicable agent-only patches after setup', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-patch-'));
+  const repo = await initTempRepo(tmp);
+  const db = new DatabaseSync(':memory:');
+  initExperimentSchema(db);
+  try {
+    const copilot = await writeStub(
+      tmp,
+      'patch-copilot',
+      `
+      import { writeFileSync } from 'node:fs';
+      if (process.argv.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      writeFileSync('app.js', 'agent\\n');
+      writeFileSync('setup.txt', 'edited\\n');
+      writeFileSync('new.bin', Buffer.from([0, 255, 1]));
+      writeFileSync('large.txt', 'x'.repeat(300000));
+    `
+    );
+    const runner = createExperimentRunner(db, { bins: { copilot } });
+    const spec = normalizeExperimentSpec({
+      repo,
+      name: 'Capture patch',
+      prompt: 'Edit files',
+      setupCmd:
+        'echo setup > app.js && git add app.js && echo setup > setup.txt && echo setup >> check.mjs',
+      variants: [{ label: 'test', agent: 'copilot', model: 'm-1' }]
+    });
+    const exp = createExperimentRecord(db, spec, await resolveBaseCommit(repo, 'HEAD'));
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+    const run = getExperimentRun(db, getExperiment(db, exp.id).runs[0].id);
+    const worktree = run.worktree_path;
+    assert.equal(run.status, 'done', run.error);
+    assert.ok(worktree);
+    assert.deepEqual(await readdir(path.dirname(worktree)), ['worktree']);
+    assert.equal(run.diff_files, 4);
+    assert.doesNotMatch(run.diff_patch, /check\.mjs|…\[truncated\]/);
+    const patch = path.join(tmp, 'changes.patch');
+    await writeFile(patch, run.diff_patch);
+    await execFileAsync('git', ['-C', worktree, 'apply', '--reverse', patch]);
+    assert.equal(await readFile(path.join(worktree, 'app.js'), 'utf8'), 'setup\n');
+    assert.equal(await readFile(path.join(worktree, 'setup.txt'), 'utf8'), 'setup\n');
+    await execFileAsync('git', ['-C', worktree, 'apply', patch]);
+    assert.deepEqual(await readFile(path.join(worktree, 'new.bin')), Buffer.from([0, 255, 1]));
+    assert.throws(() => buildBlindJudgePrompt(exp, run), /patch.*limit/i);
+
+    db.prepare('UPDATE experiment_runs SET diff_patch=? WHERE id=?').run(
+      '+legacy\n…[truncated]',
+      run.id
+    );
+    const summary = getExperiment(db, exp.id);
+    const eligibility = assessArenaEligibility(summary.runs, summary);
+    assert.equal(eligibility.canComparePassing, false);
+    assert.match(eligibility.skipReason, /stored patch is truncated/);
+    assert.ok(eligibility.skipReason.includes(run.id));
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('failed patch persistence retains worktree even when cleanup was requested', async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-save-failure-'));
+  const db = new DatabaseSync(':memory:');
+  initExperimentSchema(db);
+  try {
+    const repo = await initTempRepo(tmp);
+    const copilot = await writeStub(
+      tmp,
+      'save-copilot',
+      `
+      import { writeFileSync } from 'node:fs';
+      if (process.argv.includes('--version')) { console.log('copilot 1.0'); process.exit(0); }
+      writeFileSync('recover.txt', 'agent work');
+    `
+    );
+    const runner = createExperimentRunner(db, { bins: { copilot } });
+    const spec = normalizeExperimentSpec({
+      repo,
+      name: 'Save fails',
+      prompt: 'Edit files',
+      keepWorktrees: false,
+      variants: [{ label: 'test', agent: 'copilot', model: 'm-1' }]
+    });
+    const exp = createExperimentRecord(db, spec, await resolveBaseCommit(repo));
+    db.exec(`CREATE TRIGGER reject_patch BEFORE UPDATE OF diff_patch ON experiment_runs
+      BEGIN SELECT RAISE(ABORT, 'patch write failed'); END`);
+    await runner.enqueue(exp.id);
+    await runner.waitForIdle();
+    const run = getExperiment(db, exp.id).runs[0];
+    const worktree = run.worktree_path;
+    assert.equal(run.status, 'failed');
+    assert.match(run.error, /Worktree retained.*patch write failed/);
+    assert.ok(worktree);
+    assert.equal(await readFile(path.join(worktree, 'recover.txt'), 'utf8'), 'agent work');
+  } finally {
+    db.close();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test('captureWorktreeDiff restores untracked files out of index before verifyCmd runs', async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'token-lab-untracked-verify-'));
   const repo = await initTempRepo(tmp);
@@ -3724,6 +3834,7 @@ test('captureWorktreeDiff restores untracked files out of index before verifyCmd
 
     const spec = normalizeExperimentSpec({
       name: 'Untracked index cleanup',
+      keepWorktrees: false,
       repo,
       baseRef: baseSha,
       prompt: 'Write PROPOSAL.md without modifying tracked files',
@@ -3745,6 +3856,7 @@ test('captureWorktreeDiff restores untracked files out of index before verifyCmd
     assert.equal(run.diff_added, 2);
     assert.match(run.diff_patch, /PROPOSAL\.md/);
     assert.match(run.diff_patch, /\[id\]\.md/);
+    assert.equal(run.worktree_path, '');
   } finally {
     db.close();
     await rm(tmp, { recursive: true, force: true });

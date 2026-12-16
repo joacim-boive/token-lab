@@ -1820,6 +1820,17 @@ export function runPassed(run, experiment = null) {
   return run.verify_exit_code == null || run.verify_exit_code === 0;
 }
 
+export function patchIssue(run, limit, patch = run.diff_patch) {
+  const label = run.variant_label ? `${run.variant_label} (${run.id})` : run.id;
+  if (run.patch_truncated || run.diff_patch?.endsWith('\n…[truncated]'))
+    return `${label}: stored patch is truncated`;
+  if (run.diff_files > 0 && !(run.diff_patch ?? run.has_diff))
+    return `${label}: missing patch for ${run.diff_files} changed files`;
+  if (limit && patch && new TextEncoder().encode(patch).length > limit)
+    return `${label}: patch exceeds ${limit / 1024} KiB judge limit`;
+  return '';
+}
+
 export function assessArenaEligibility(runs, experiment = null) {
   const latestByVariant = new Map();
   for (const r of runs || []) {
@@ -1834,12 +1845,15 @@ export function assessArenaEligibility(runs, experiment = null) {
   const passingReference = passing.some((r) => Boolean(r.is_reference));
   const passingCandidates = passing.filter((r) => !r.is_reference);
   const failedCandidates = failed.filter((r) => !r.is_reference);
-  const canComparePassing = passing.length >= 2;
+  const issues = passing.map((run) => patchIssue(run)).filter(Boolean);
+  const canComparePassing = passing.length >= 2 && !issues.length;
   const allPassed = failed.length === 0 && passing.length >= 2;
-  const canComparePartial = failed.length > 0 && passing.length >= 2;
+  const canComparePartial = failed.length > 0 && canComparePassing;
 
   let skipReason = '';
-  if (!canComparePassing) {
+  if (issues.length) {
+    skipReason = `Cannot judge incomplete patches: ${issues.join('; ')}`;
+  } else if (!canComparePassing) {
     if (hasReference && !passingReference) {
       skipReason = 'Original PR failed verification; need at least 2 passing runs to compare.';
     } else if (passingReference && passingCandidates.length === 0 && failedCandidates.length > 0) {

@@ -22,6 +22,7 @@ import {
   assessArenaEligibility,
   computeFileOverlapPct,
   eventCost,
+  patchIssue,
   sumEvents
 } from './public/analytics.js';
 import {
@@ -156,7 +157,7 @@ CREATE TABLE IF NOT EXISTS experiments(
   verify_cmd TEXT NOT NULL DEFAULT '',
   repeats INTEGER NOT NULL DEFAULT 1,
   timeout_sec INTEGER NOT NULL DEFAULT 3600,
-  keep_worktrees INTEGER NOT NULL DEFAULT 0,
+  keep_worktrees INTEGER NOT NULL DEFAULT 1,
   variants_json TEXT NOT NULL,
   judge_json TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL DEFAULT 'queued',
@@ -439,7 +440,9 @@ function hydrateRunFull(row) {
   };
 }
 
-const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,credits,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,verify_attempts,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,config_snapshot_json,trace_metrics_json,human_score,human_notes,session_id,worktree_path,error,(length(diff_patch)>0) AS has_diff,(length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace,(length(final_response)>0) AS has_final_response`;
+const RUN_SUMMARY_COLS = `id,experiment_id,variant_id,variant_label,is_baseline,is_reference,repeat_index,order_index,config_json,status,started_at,finished_at,duration_ms,first_token_ms,input_tokens,cached_tokens,output_tokens,reasoning_tokens,total_tokens,est_cost_usd,credits,turns,tool_calls,rtk_stats_json,verify_exit_code,verify_duration_ms,verify_attempts,diff_files,diff_added,diff_deleted,diff_overlap_pct,test_overlay_applied,judge_score,judge_json,config_snapshot_json,trace_metrics_json,human_score,human_notes,session_id,worktree_path,error,(octet_length(diff_patch)>0) AS has_diff,
+  (substr(diff_patch,-13)=char(10)||'…[truncated]') AS patch_truncated,
+  (length(verify_output)>0) AS has_verify_output,(length(trace_json)>0) AS has_trace,(length(final_response)>0) AS has_final_response`;
 
 export function listExperiments(db) {
   const exps = db
@@ -645,7 +648,7 @@ export function normalizeExperimentSpec(raw) {
           diffFiles: num(rawSource.diffFiles),
           diffAdded: num(rawSource.diffAdded),
           diffDeleted: num(rawSource.diffDeleted),
-          diffPatch: capText(rawSource.diffPatch ?? '', MAX_STORE_BYTES),
+          diffPatch: String(rawSource.diffPatch ?? ''),
           prTests: pickEnum(rawSource.prTests, VALID_PR_TESTS, 'tdd'),
           includeOriginal: rawSource.includeOriginal !== false,
           verifyOriginal: Boolean(rawSource.verifyOriginal)
@@ -685,7 +688,7 @@ export function normalizeExperimentSpec(raw) {
     verifyRetries,
     timeoutSec,
     idleTimeoutSec,
-    keepWorktrees: Boolean(raw.keepWorktrees),
+    keepWorktrees: raw.keepWorktrees ?? true,
     variants,
     judge,
     source,
@@ -2490,60 +2493,86 @@ async function captureRtkStats(wtDir, rtkBin) {
   }
 }
 
-async function listUntracked(wtDir, gitBin = 'git') {
+// A private index keeps setup changes and new files visible without staging anything for the agent.
+async function withSnapshotIndex(wtDir, gitBin, objectEnv, capture) {
+  const index = path.join(path.dirname(wtDir), `${randomUUID()}.index`);
+  const env = { ...process.env, ...objectEnv, GIT_INDEX_FILE: index };
+  const git = async (...args) => {
+    const { stdout } = await execFileAsync(gitBin, ['-C', wtDir, ...args], {
+      env,
+      timeout: 60000,
+      maxBuffer: 64 * 1024 * 1024,
+      encoding: 'buffer'
+    });
+    return new TextDecoder('utf-8', { fatal: true }).decode(stdout);
+  };
   try {
-    const { stdout } = await execFileAsync(
-      gitBin,
-      ['-C', wtDir, 'ls-files', '--others', '--exclude-standard', '-z'],
-      { timeout: 10000, maxBuffer: 4 * 1024 * 1024 }
-    );
-    return new Set(stdout.split('\0').filter(Boolean));
-  } catch {
-    return new Set();
+    const { stdout } = await execFileAsync(gitBin, [
+      '-C',
+      wtDir,
+      'rev-parse',
+      '--git-path',
+      'index'
+    ]);
+    await copyFile(path.resolve(wtDir, stdout.trimEnd()), index);
+    return await capture(git);
+  } finally {
+    await rm(index, { force: true });
   }
+}
+
+async function snapshotSetup(wtDir, gitBin, scratch) {
+  // Never write setup-generated files into the source repository's object database.
+  const objects = path.join(scratch, 'objects');
+  await mkdir(objects, { recursive: true });
+  const { stdout } = await execFileAsync(gitBin, [
+    '-C',
+    wtDir,
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-path',
+    'objects'
+  ]);
+  const objectEnv = {
+    GIT_OBJECT_DIRECTORY: objects,
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(stdout.trimEnd())
+  };
+  return withSnapshotIndex(wtDir, gitBin, objectEnv, async (git) => {
+    await git('add', '-A', '--', '.');
+    return { tree: (await git('write-tree')).trim(), objectEnv };
+  });
 }
 
 async function captureWorktreeDiff(
   wtDir,
   gitBin = 'git',
-  ignoreUntracked = new Set(),
-  excludePaths = null
+  baseline,
+  excludePaths = null,
+  includePatch = true
 ) {
-  let agentNew = [];
-  try {
-    // Mark only agent-created untracked files with intent-to-add so setup_cmd artifacts stay out of the diff.
-    const untracked = await listUntracked(wtDir, gitBin);
-    agentNew = [...untracked].filter(
-      (f) => !ignoreUntracked.has(f) && !(excludePaths && excludePaths.has(f))
-    );
-    if (agentNew.length) {
-      await execFileAsync(
-        gitBin,
-        ['--literal-pathspecs', '-C', wtDir, 'add', '-N', '--', ...agentNew],
-        {
-          timeout: 10000
-        }
-      );
-    }
+  return withSnapshotIndex(wtDir, gitBin, baseline.objectEnv, async (git) => {
+    await git('add', '-N', '--', '.');
     const pathspecArgs =
       excludePaths && excludePaths.size
         ? ['--', '.', ...[...excludePaths].map((p) => `:(exclude,literal)${p}`)]
         : [];
-    const [{ stdout: numstat }, { stdout: patch }] = await Promise.all([
-      execFileAsync(
-        gitBin,
-        ['-C', wtDir, 'diff', '--numstat', '--no-renames', '-z', 'HEAD', ...pathspecArgs],
-        {
-          timeout: 15000,
-          maxBuffer: 4 * 1024 * 1024
-        }
-      ),
-      execFileAsync(gitBin, ['-C', wtDir, 'diff', 'HEAD', ...pathspecArgs], {
-        timeout: 15000,
-        maxBuffer: 8 * 1024 * 1024
-      }).catch((e) => ({ stdout: typeof e?.stdout === 'string' ? e.stdout : '' }))
+    const diff = (...args) =>
+      git(
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-renames',
+        ...args,
+        baseline.tree,
+        ...pathspecArgs
+      );
+    const [numstat, patch, status] = await Promise.all([
+      diff('--numstat', '-z'),
+      includePatch ? diff('--binary', '--src-prefix=a/', '--dst-prefix=b/') : '',
+      diff('--name-status', '-z')
     ]);
-    const changedFiles = [];
+    const statuses = status.split('\0');
+    const entries = [];
     let added = 0;
     let deleted = 0;
     for (const entry of numstat.split('\0')) {
@@ -2552,43 +2581,30 @@ async function captureWorktreeDiff(
       const a = parts[0];
       const d = parts[1];
       const file = parts.slice(2).join('\t');
-      if (file) changedFiles.push(file);
+      const fileStatus = statuses[entries.length * 2];
+      if (file)
+        entries.push({
+          path: file,
+          status: fileStatus,
+          added: Number(a) || 0,
+          deleted: Number(d) || 0
+        });
       if (/^\d+$/.test(a)) added += Number(a);
       if (/^\d+$/.test(d)) deleted += Number(d);
     }
     return {
-      files: changedFiles.length,
+      files: entries.length,
       added,
       deleted,
-      changedFiles,
-      patch: capText(patch, MAX_STORE_BYTES)
+      changedFiles: entries.map((entry) => entry.path),
+      entries,
+      patch
     };
-  } catch {
-    return { files: 0, added: 0, deleted: 0, changedFiles: [], patch: '' };
-  } finally {
-    if (agentNew.length) {
-      await execFileAsync(
-        gitBin,
-        [
-          '--literal-pathspecs',
-          '-C',
-          wtDir,
-          'rm',
-          '--cached',
-          '--ignore-unmatch',
-          '-q',
-          '--',
-          ...agentNew
-        ],
-        { timeout: 10000 }
-      ).catch(() => {});
-    }
-  }
+  });
 }
 
 const MAX_TRACE_EVENTS = 400;
 const MAX_EVENT_DETAIL_CHARS = 2000;
-const MAX_UNTRACKED_DIFF_BYTES = 128 * 1024;
 const FILE_MUTATING_TOOL_RE =
   /(?:edit|write|create|patch|replace|delete|remove|rename|move|bash|shell|exec|command|terminal|file_change)/i;
 
@@ -3154,18 +3170,6 @@ function serializeTrace(events) {
   return raw;
 }
 
-function filterPatchExcludeFiles(patch, excludeSet) {
-  if (!patch || !excludeSet.size) return patch;
-  const chunks = String(patch).split(/(?=^diff --git )/m);
-  const kept = [];
-  for (const chunk of chunks) {
-    const m = /^diff --git a\/(.+?) b\/(.+?)\r?\n/.exec(chunk);
-    if (m && (excludeSet.has(m[2]) || excludeSet.has(m[1]))) continue;
-    kept.push(chunk);
-  }
-  return kept.join('');
-}
-
 async function computeHarnessIgnoreSet(wtDir, harnessRecords = []) {
   const ignore = new Set();
   for (const rec of harnessRecords) {
@@ -3195,154 +3199,25 @@ async function computeHarnessIgnoreSet(wtDir, harnessRecords = []) {
   return ignore;
 }
 
-async function synthesizeUntrackedDiff(wtDir, relPath) {
-  const abs = path.join(wtDir, relPath);
-  try {
-    const st = await stat(abs);
-    if (!st.isFile()) return { added: 0, patch: '' };
-    if (st.size > MAX_UNTRACKED_DIFF_BYTES) {
-      return {
-        added: 0,
-        patch: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\nBinary or large file (${st.size} bytes)\n`
-      };
-    }
-    const buf = await readFile(abs);
-    if (buf.includes(0)) {
-      return {
-        added: 0,
-        patch: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\nBinary file ${relPath}\n`
-      };
-    }
-    const text = buf.toString('utf8');
-    const rawLines = text.length ? text.replace(/\r\n/g, '\n').split('\n') : [];
-    if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
-    const added = rawLines.length;
-    const body = rawLines.map((l) => `+${l}`).join('\n');
-    const hunkHeader = added ? `@@ -0,0 +1,${added} @@\n${body}\n` : '';
-    return {
-      added,
-      patch: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n${hunkHeader}`
-    };
-  } catch {
-    return { added: 0, patch: '' };
-  }
-}
-
 export async function captureLiveWorktreeDiff(
   wtDir,
   gitBin = 'git',
-  { ignoreUntracked = new Set(), harnessRecords = [], includePatch = true } = {}
+  { baseline = { tree: 'HEAD' }, harnessRecords = [], includePatch = true } = {}
 ) {
-  try {
-    const harnessIgnore = await computeHarnessIgnoreSet(wtDir, harnessRecords);
-    const cmds = [
-      execFileAsync(gitBin, ['-C', wtDir, 'status', '--porcelain=v1', '-uall', '-z'], {
-        timeout: 10000,
-        maxBuffer: 4 * 1024 * 1024
-      }),
-      execFileAsync(gitBin, ['-C', wtDir, 'diff', '--numstat', 'HEAD'], {
-        timeout: 10000,
-        maxBuffer: 4 * 1024 * 1024
-      })
-    ];
-    if (includePatch) {
-      cmds.push(
-        execFileAsync(gitBin, ['-C', wtDir, 'diff', 'HEAD'], {
-          timeout: 15000,
-          maxBuffer: 8 * 1024 * 1024
-        })
-      );
-    }
-    const results = await Promise.all(cmds);
-    const statusRaw = results[0].stdout;
-    const numstatRaw = results[1].stdout;
-    const trackedPatchRaw = includePatch ? results[2].stdout : '';
-
-    const numstatMap = new Map();
-    for (const line of numstatRaw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const parts = line.split('\t');
-      if (parts.length < 3) continue;
-      const [a, d, ...rest] = parts;
-      const p = rest.join('\t');
-      numstatMap.set(p, {
-        added: /^\d+$/.test(a) ? Number(a) : 0,
-        deleted: /^\d+$/.test(d) ? Number(d) : 0
-      });
-    }
-
-    const entries = statusRaw.split('\0').filter(Boolean);
-    const files = [];
-    const untrackedToRead = [];
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      if (entry.length < 4) continue;
-      const xy = entry.slice(0, 2);
-      const filePath = entry.slice(3);
-      if (xy.startsWith('R') || xy.startsWith('C')) i++; // skip original path in -z format
-      if (harnessIgnore.has(filePath)) continue;
-      if (xy === '??') {
-        if (ignoreUntracked.has(filePath)) continue;
-        untrackedToRead.push(filePath);
-        continue;
-      }
-      const statEntry = numstatMap.get(filePath) || { added: 0, deleted: 0 };
-      const st = xy.includes('D') ? 'D' : xy.includes('A') ? 'A' : xy.includes('R') ? 'R' : 'M';
-      files.push({
-        path: filePath,
-        status: st,
-        added: statEntry.added,
-        deleted: statEntry.deleted
-      });
-    }
-
-    const untrackedPatches = [];
-    if (untrackedToRead.length) {
-      const synthesized = await Promise.all(
-        untrackedToRead.slice(0, 80).map(async (rel) => ({
-          rel,
-          res: await synthesizeUntrackedDiff(wtDir, rel)
-        }))
-      );
-      for (const { rel, res } of synthesized) {
-        files.push({ path: rel, status: 'A', added: res.added, deleted: 0 });
-        if (includePatch && res.patch) untrackedPatches.push(res.patch);
-      }
-    }
-
-    files.sort((a, b) => a.path.localeCompare(b.path));
-    let added = 0;
-    let deleted = 0;
-    for (const f of files) {
-      added += f.added;
-      deleted += f.deleted;
-    }
-
-    let patch = '';
-    if (includePatch) {
-      const cleanTracked = filterPatchExcludeFiles(trackedPatchRaw, harnessIgnore);
-      patch = capText(
-        [cleanTracked.trimEnd(), ...untrackedPatches].filter(Boolean).join('\n') +
-          (cleanTracked || untrackedPatches.length ? '\n' : ''),
-        MAX_STORE_BYTES
-      );
-    }
-
-    return {
-      files,
-      stats: { files: files.length, added, deleted },
-      patch
-    };
-  } catch {
-    return {
-      files: [],
-      stats: { files: 0, added: 0, deleted: 0 },
-      patch: ''
-    };
-  }
+  const ignore = await computeHarnessIgnoreSet(wtDir, harnessRecords);
+  const { entries, files, added, deleted, patch } = await captureWorktreeDiff(
+    wtDir,
+    gitBin,
+    baseline,
+    ignore,
+    includePatch
+  );
+  return { files: entries, stats: { files, added, deleted }, patch: capText(patch) };
 }
 
 export function buildBlindJudgePrompt(experiment, run) {
+  const issue = patchIssue(run, MAX_JUDGE_DIFF_BYTES);
+  if (issue) throw new Error(`Cannot judge incomplete patch: ${issue}`);
   // Strictly omit variant_label, agent, model, effort, rtk, instructions, skills, mcp so the judge stays blind.
   const verifySection = experiment.verify_cmd
     ? `Verification command: ${experiment.verify_cmd}\nExit code: ${run.verify_exit_code ?? 'not run'}\nOutput tail:\n${capTail(run.verify_output || '(empty)', MAX_JUDGE_VERIFY_BYTES)}`
@@ -3421,7 +3296,7 @@ export function buildBlindJudgePrompt(experiment, run) {
     verifySection,
     '',
     `=== GIT DIFF (${run.diff_files} files, +${run.diff_added} / -${run.diff_deleted}) ===`,
-    capText(run.diff_patch || '(no changes)', MAX_JUDGE_DIFF_BYTES),
+    run.diff_patch || '(no changes)',
     ...(finalResp
       ? ['', '=== FINAL ASSISTANT RESPONSE ===', capText(finalResp, MAX_JUDGE_RESPONSE_BYTES)]
       : [])
@@ -4127,7 +4002,7 @@ export function createExperimentRunner(
       sessionId: null,
       sawStdoutUsage: false,
       worktreeReady: false,
-      setupUntracked: new Set(),
+      baseline: { tree: 'HEAD' },
       harnessRecords: [],
       counters: {
         turns: 0,
@@ -4249,7 +4124,7 @@ export function createExperimentRunner(
       live.diffScanInFlight = true;
       try {
         const res = await captureLiveWorktreeDiff(live.wtDir, bins.git, {
-          ignoreUntracked: live.setupUntracked,
+          baseline: live.baseline,
           harnessRecords: live.harnessRecords,
           includePatch: false
         });
@@ -4258,6 +4133,9 @@ export function createExperimentRunner(
           live.filesChanged = res.files;
           scheduleFlush();
         }
+      } catch (err) {
+        if (!live.destroyed)
+          pushEvent({ kind: 'phase', tool: 'diff', summary: formatRunError(err), status: 'error' });
       } finally {
         live.diffScanInFlight = false;
       }
@@ -4638,9 +4516,12 @@ export function createExperimentRunner(
 
     const runTmp = await mkdtemp(path.join(os.tmpdir(), `token-lab-run-${runRow.id}-`));
     const wtDir = path.join(runTmp, 'worktree');
-    const runEnv = { ...process.env, TOKEN_LAB_DATA: path.join(runTmp, 'token-lab-data') };
+    const scratch = path.join(runTmp, 'scratch');
+    const runEnv = { ...process.env, TOKEN_LAB_DATA: path.join(scratch, 'token-lab-data') };
     tracker.live.wtDir = wtDir;
     let worktreeCreated = false;
+    let patchPending = false;
+    let keepWorktree = experiment.keep_worktrees;
     let harnessRecords = [];
     let lastEmit = 0;
 
@@ -4726,10 +4607,10 @@ export function createExperimentRunner(
         }
       }
 
-      const setupUntracked = experiment.setup_cmd
-        ? await listUntracked(wtDir, bins.git)
-        : new Set();
-      tracker.live.setupUntracked = setupUntracked;
+      const baseline = experiment.setup_cmd
+        ? await snapshotSetup(wtDir, bins.git, scratch)
+        : { tree: await resolveBaseCommit(wtDir, 'HEAD', bins.git) };
+      tracker.live.baseline = baseline;
 
       const preOverlayApplied = preOverlayRes.checkedOut > 0 || preOverlayRes.removed > 0;
       const initialPrompt =
@@ -4779,11 +4660,9 @@ export function createExperimentRunner(
           break;
         }
 
-        const attemptTmp = attempt === 1 ? runTmp : path.join(runTmp, `retry-${attempt - 1}`);
-        if (attempt > 1) {
-          await mkdir(attemptTmp, { recursive: true });
-          tracker.beginAttempt(telemetry);
-        }
+        const attemptTmp = path.join(scratch, `attempt-${attempt}`);
+        await mkdir(attemptTmp, { recursive: true });
+        if (attempt > 1) tracker.beginAttempt(telemetry);
 
         const applied = await applyVariantHarness(
           wtDir,
@@ -4950,13 +4829,14 @@ export function createExperimentRunner(
           rtkStats = await captureRtkStats(wtDir, bins.rtk);
         }
 
+        patchPending = true;
         await restoreHarnessFiles(wtDir, harnessRecords);
         harnessRecords = [];
         tracker.live.harnessRecords = [];
         diff = await captureWorktreeDiff(
           wtDir,
           bins.git,
-          setupUntracked,
+          baseline,
           afterOverlayApplied ? afterOverlayExcludes : null
         );
         tracker.live.diffStats = { files: diff.files, added: diff.added, deleted: diff.deleted };
@@ -5088,8 +4968,9 @@ export function createExperimentRunner(
       const traceJson = serializeTrace(tracker.live.events);
       const traceMetrics = analyzeRunTrace(tracker.live.events, variant);
       const finalResponse = capText(tracker.live.finalResponse || '', MAX_FINAL_RESPONSE_BYTES);
-      db.prepare(
-        `UPDATE experiment_runs SET
+      const saved = db
+        .prepare(
+          `UPDATE experiment_runs SET
           status=?, finished_at=?, duration_ms=?, first_token_ms=?,
           input_tokens=?, cached_tokens=?, output_tokens=?, reasoning_tokens=?, total_tokens=?,
           est_cost_usd=?, credits=?, turns=?, tool_calls=?, rtk_stats_json=?,
@@ -5098,40 +4979,43 @@ export function createExperimentRunner(
           trace_json=?, final_response=?, config_snapshot_json=?, trace_metrics_json=?,
           session_id=?, worktree_path=?, error=?
          WHERE id=?`
-      ).run(
-        status,
-        Date.now(),
-        durationMs,
-        firstTokenMs,
-        telemetry.input,
-        telemetry.cached,
-        telemetry.output,
-        telemetry.reasoning,
-        telemetry.total,
-        telemetry.estCostUsd,
-        telemetry.credits,
-        telemetry.turns,
-        telemetry.toolCalls,
-        rtkStats ? JSON.stringify(rtkStats) : null,
-        verifyExitCode,
-        verifyDurationMs,
-        verifyAttempts,
-        verifyOutput,
-        diff.files,
-        diff.added,
-        diff.deleted,
-        diffOverlapPct,
-        testOverlayApplied,
-        diff.patch,
-        traceJson,
-        finalResponse,
-        configSnapshotMeta ? JSON.stringify(configSnapshotMeta) : null,
-        JSON.stringify(traceMetrics),
-        telemetry.sessionId,
-        experiment.keep_worktrees ? wtDir : '',
-        errMsg,
-        runRow.id
-      );
+        )
+        .run(
+          status,
+          Date.now(),
+          durationMs,
+          firstTokenMs,
+          telemetry.input,
+          telemetry.cached,
+          telemetry.output,
+          telemetry.reasoning,
+          telemetry.total,
+          telemetry.estCostUsd,
+          telemetry.credits,
+          telemetry.turns,
+          telemetry.toolCalls,
+          rtkStats ? JSON.stringify(rtkStats) : null,
+          verifyExitCode,
+          verifyDurationMs,
+          verifyAttempts,
+          verifyOutput,
+          diff.files,
+          diff.added,
+          diff.deleted,
+          diffOverlapPct,
+          testOverlayApplied,
+          diff.patch,
+          traceJson,
+          finalResponse,
+          configSnapshotMeta ? JSON.stringify(configSnapshotMeta) : null,
+          JSON.stringify(traceMetrics),
+          telemetry.sessionId,
+          keepWorktree ? wtDir : '',
+          errMsg,
+          runRow.id
+        );
+      if (saved.changes !== 1) throw new Error(`Run ${runRow.id} was not saved`);
+      patchPending = false;
 
       if (experiment.judge?.enabled && status === 'done' && !abortController.signal.aborted) {
         tracker.setPhase(
@@ -5170,24 +5054,32 @@ export function createExperimentRunner(
       emit({ kind: 'run_done', experimentId: experiment.id, runId: runRow.id, status });
     } catch (err) {
       const st = err.cancelled ? 'cancelled' : err.timedOut ? 'timeout' : 'failed';
-      const errText = formatRunError(err);
+      if (patchPending) keepWorktree = true;
+      const retainedPath = keepWorktree && existsSync(wtDir) ? wtDir : '';
+      const errText = patchPending
+        ? `Could not save complete patch. Worktree retained at ${wtDir}: ${formatRunError(err)}`
+        : formatRunError(err);
+      if (patchPending) console.warn(errText);
       tracker.pushEvent({ kind: 'phase', tool: 'error', summary: errText, status: 'error' });
       db.prepare(
-        'UPDATE experiment_runs SET status=?, finished_at=?, trace_json=?, error=? WHERE id=?'
-      ).run(st, Date.now(), serializeTrace(tracker.live.events), errText, runRow.id);
+        'UPDATE experiment_runs SET status=?, finished_at=?, trace_json=?, error=?, worktree_path=? WHERE id=?'
+      ).run(st, Date.now(), serializeTrace(tracker.live.events), errText, retainedPath, runRow.id);
       tracker.flush(true);
       emit({ kind: 'run_done', experimentId: experiment.id, runId: runRow.id, status: st });
     } finally {
       tracker.destroy();
-      if (worktreeCreated && !experiment.keep_worktrees) {
+      if (worktreeCreated && !keepWorktree) {
         await withWorktreeLock(experiment.repo, () =>
           execFileAsync(bins.git, ['-C', experiment.repo, 'worktree', 'remove', '--force', wtDir], {
             timeout: 30000
           })
         ).catch(() => {});
       }
-      if (!experiment.keep_worktrees) {
+      if (!keepWorktree || !existsSync(wtDir)) {
         await rm(runTmp, { recursive: true, force: true }).catch(() => {});
+      } else {
+        // Isolated CLI homes can contain authentication files; retain only the worktree.
+        await rm(scratch, { recursive: true, force: true });
       }
     }
   }
@@ -5660,6 +5552,8 @@ export function createExperimentRunner(
       .all(experimentId)
       .map(hydrateRunFull);
 
+    const issues = doneRuns.map((run) => patchIssue(run, MAX_JUDGE_DIFF_BYTES)).filter(Boolean);
+    if (issues.length) throw new Error(`Cannot judge incomplete patches: ${issues.join('; ')}`);
     const results = [];
     for (const r of doneRuns) {
       const verdict = await runBlindJudge(exp, r, cfg, { bins, killGraceMs });
@@ -5703,7 +5597,7 @@ export function createExperimentRunner(
     let files = live.filesChanged.slice(0, 80);
     if (includeDiff && live.worktreeReady && live.wtDir) {
       const snap = await captureLiveWorktreeDiff(live.wtDir, bins.git, {
-        ignoreUntracked: live.setupUntracked,
+        baseline: live.baseline,
         harnessRecords: live.harnessRecords,
         includePatch: true
       });

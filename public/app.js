@@ -2674,6 +2674,8 @@ function extractFilesFromPatch(patch) {
 
 function renderDiffHtml(patch) {
   if (!patch) return '<div class="empty">No file changes recorded yet.</div>';
+  const limit = 256 * 1024;
+  if (patch.length > limit) patch = `${patch.slice(0, limit)}\n…[preview truncated]`;
   let fileIdx = 0;
   const lines = patch.split(/\r?\n/).map((line) => {
     const isDiffHdr = line.startsWith('diff --git ');

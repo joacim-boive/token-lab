@@ -55,7 +55,7 @@ export const experimentSchema = {
     verifyRetries: { ...integer(0, 10), default: 3 },
     timeoutSec: integer(15, 3600),
     idleTimeoutSec: integer(0, 3600),
-    keepWorktrees: boolean,
+    keepWorktrees: { ...boolean, default: true },
     variants: { type: 'array', minItems: 1, maxItems: 16, items: variant },
     judge: object({ enabled: boolean, ...agent }),
     arena: object({

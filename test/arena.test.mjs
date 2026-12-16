@@ -52,6 +52,26 @@ const sampleRuns = [
   }
 ];
 
+test('Arena refuses incomplete candidate patches before spending credits', async () => {
+  for (const diff_patch of ['', '+partial\n…[truncated]', 'x'.repeat(33000)]) {
+    const runs = [sampleRuns[0], { ...sampleRuns[1], diff_patch }];
+    let calls = 0;
+    await assert.rejects(
+      runAdversarialArena({
+        experiment: sampleExp,
+        runs,
+        arenaConfig: {},
+        invokePrompt: async () => {
+          calls++;
+          return { stdout: '{}' };
+        }
+      }),
+      /run-model-a/
+    );
+    assert.equal(calls, 0);
+  }
+});
+
 test('blindCandidates strips identifying labels and omits lockfile hunks', () => {
   const { blinded, blindingMap } = blindCandidates(sampleRuns, sampleExp, {
     shuffle: (arr) => arr.toReversed()

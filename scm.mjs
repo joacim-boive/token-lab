@@ -5,15 +5,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-const MAX_DIFF_BYTES = 256 * 1024;
 const DEFAULT_TIMEOUT_MS = 20000;
-
-function capText(str, maxBytes = MAX_DIFF_BYTES) {
-  const s = String(str ?? '');
-  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
-  const buf = Buffer.from(s, 'utf8');
-  return buf.subarray(0, maxBytes).toString('utf8') + '\n…[truncated]';
-}
 
 function safeRef(ref) {
   const s = String(ref ?? '').trim();
@@ -1397,7 +1389,16 @@ export async function inspectTarget(
       baseSha,
       sourceSha
     ]),
-    runCmd(bins.git, ['-C', scm.repo, 'diff', baseSha, sourceSha]),
+    runCmd(bins.git, [
+      '-C',
+      scm.repo,
+      'diff',
+      '--binary',
+      '--no-ext-diff',
+      '--no-textconv',
+      baseSha,
+      sourceSha
+    ]),
     runCmd(bins.git, [
       '-C',
       scm.repo,
@@ -1514,7 +1515,7 @@ export async function inspectTarget(
     diffFiles: changedFiles.length,
     diffAdded,
     diffDeleted,
-    diffPatch: capText(patch, MAX_DIFF_BYTES),
+    diffPatch: patch,
     suggestedName:
       kind === 'pr' && pr
         ? `PR #${pr.id}: ${pr.title}`.slice(0, 120)
